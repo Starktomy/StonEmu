@@ -187,6 +187,9 @@ class Workspace:
         for key, elf, base in self.images:
             loader.add(key, elf, base)
         loader.relocate()
+        if self.adapter and self.adapter.get("runtime_library_patches"):
+            from .runtime_patches import apply_library_patches
+            apply_library_patches(machine, loader, self.adapter["runtime_library_patches"])
         for row in self.vfs_files:
             if row["path"] in android.files:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])

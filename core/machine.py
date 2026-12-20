@@ -54,6 +54,7 @@ class Machine:
         self.allocations = {}
         self.free_blocks = []
         self.boundary_allocations = {}
+        self.tail_target = None
         self.reservations = []
         self.mmap_next = 0x500000000000
         self.mmap_limit = 0x600000000000
@@ -135,6 +136,38 @@ class Machine:
             self.protect(address, size, permissions)
         return address
 
+    def mmap_fixed(self, address, size, permissions, *, label="mmap-fixed"):
+        """Replace the reserved range with fresh anonymous pages, matching MAP_FIXED inside one reservation."""
+        if permissions & ~7:
+            raise ExecutionError("invalid mmap permissions")
+        if (type(address) is not int or type(size) is not int or address <= 0 or size <= 0 or
+                address % PAGE or size % PAGE or address + size >= 1 << 64):
+            raise ExecutionError("invalid fixed mmap range")
+        if self._reservation(address, size) is None:
+            raise ExecutionError("MAP_FIXED outside an mmap reservation")
+        end = address + size
+        updated, removed = [], []
+        for region in self.regions:
+            start, stop = region.address, region.address + region.size
+            if stop <= address or start >= end:
+                updated.append(region)
+                continue
+            first, last = max(start, address), min(stop, end)
+            removed.append((first, last - first))
+            if start < first:
+                updated.append(Region(start, first - start, region.permissions, region.label))
+            if last < stop:
+                updated.append(Region(last, stop - last, region.permissions, region.label))
+        if permissions and sum(region.size for region in updated) + size > self.max_memory:
+            raise ExecutionError("machine memory budget exceeded by fixed mmap")
+        for first, length in removed:
+            self.uc.mem_unmap(first, length)
+        self.regions = sorted(updated, key=lambda r: r.address)
+        self.flush()
+        if permissions:
+            self.map(address, size, permissions, label)
+        return address
+
     def _protect_mapped(self, address, size, permissions):
         end = address + size
         updated = []
@@ -204,6 +237,19 @@ class Machine:
             self.uc.mem_unmap(first, length)
         self.regions = sorted(updated, key=lambda r: r.address)
         self.flush()
+
+    def discard_pages(self, address, size):
+        """Zero anonymous pages inside an mmap reservation (MADV_DONTNEED semantics)."""
+        if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or
+                address % PAGE or size % PAGE or address + size >= 1 << 64):
+            raise ExecutionError("invalid discard range")
+        if self._reservation(address, size) is None:
+            raise ExecutionError("discard outside an mmap reservation")
+        if not self.contains(address, size, 3):
+            raise ExecutionError("discard range is not fully readable/writable")
+        for offset in range(0, size, 1024 * 1024):
+            chunk = min(1024 * 1024, size - offset)
+            self.write(address + offset, bytes(chunk))
 
     def read(self, address, size):
         if not self.contains(address, size, 1):
@@ -333,7 +379,15 @@ class Machine:
 
         def invoke(machine):
             machine.event("import", name=name, lr=hex(machine.reg(30)), provenance=provenance)
+            machine.tail_target = None
             result = function(machine)
+            target = machine.tail_target
+            machine.tail_target = None
+            if target is not None:
+                if not isinstance(target, int) or not 0 <= target < 1 << 64:
+                    raise ArtifactError("tail call target must be an unsigned 64-bit address")
+                machine.uc.reg_write(a.UC_ARM64_REG_PC, target)
+                return
             if result is not None:
                 machine.set_reg(0, result)
             machine.uc.reg_write(a.UC_ARM64_REG_PC, machine.reg(30))
@@ -341,6 +395,12 @@ class Machine:
         self.callbacks[address] = invoke
         self.flush()
         return address
+
+    def tail_call(self, address):
+        """Request the active import stub to branch to address (preserving LR)."""
+        if not isinstance(address, int) or not 0 <= address < 1 << 64 or address % 4:
+            raise ArtifactError("tail call target must be an aligned 64-bit address")
+        self.tail_target = address
 
     def _watch(self, address):
         if self.trace or address in self.address_hooks:

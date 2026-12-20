@@ -173,23 +173,18 @@ class RuntimeHooks:
     def names(self):
         return sorted(set(self._rewrites) | set(self._actions))
 
-    def _module_base(self, spec):
-        key = (spec["magic"], spec["total"])
-        cached = self._modules.get(key)
-        if cached is not None and cached in self.m.allocations:
-            return cached
-        for address, size in sorted(self.m.allocations.items()):
-            if size < 12:
-                continue
-            try:
-                head = self.m.read(address, 12)
-            except ExecutionError:
-                continue
-            if head[:4].hex() != spec["magic"] or struct.unpack_from("<I", head, 8)[0] != spec["total"]:
-                continue
-            self._modules[key] = address
-            return address
-        return None
+    def _module_at(self, address, spec):
+        if (type(address) is not int or address < 0 or address % 16 or
+                not self.m.contains(address, 12, 1)):
+            return False
+        if address not in self.m.allocations and self.m._reservation(address, 12) is None:
+            return False
+        try:
+            head = self.m.read(address, 12)
+        except ExecutionError:
+            return False
+        magic = bytes.fromhex(spec["magic"])
+        return head[:4] == magic and struct.unpack_from("<I", head, 8)[0] == spec["total"]
 
     def _path(self, row):
         if isinstance(row.get("vfs_path_env"), str):
@@ -266,8 +261,8 @@ class RuntimeHooks:
         def on_branch(machine, address):
             if not state["fired"] or state["normalized"]:
                 return
-            base = self._module_base(module_spec)
-            if base is None or machine.reg(21) != base + offset:
+            vpc = machine.reg(21)
+            if vpc < offset or not self._module_at(vpc - offset, module_spec):
                 return
             x25 = machine.reg(25)
             value = machine.rq(x25 + vreg * 8)
@@ -292,12 +287,13 @@ class RuntimeHooks:
         def on_enter(machine, address):
             if state["fired"] and once:
                 return
-            base = self._module_base(module_spec)
-            if base is None:
-                return
             vpc = machine.reg(21)
-            offset = vpc - base
-            if offset not in offsets:
+            offset = None
+            for candidate in sorted(offsets):
+                if vpc >= candidate and self._module_at(vpc - candidate, module_spec):
+                    offset = candidate
+                    break
+            if offset is None:
                 return
             path = self._path(row)
             record = self.android.files.get(path)

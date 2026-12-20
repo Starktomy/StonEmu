@@ -65,4 +65,6 @@ def load_adapter(path, elf):
                 raise ArtifactError("dispatch decoding evidence bytes mismatch")
     from .runtime_hooks import validate_runtime_hooks
     validate_runtime_hooks(document, elf)
+    from .runtime_patches import validate_library_patches
+    validate_library_patches(document.get("runtime_library_patches"))
     return document

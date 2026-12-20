@@ -9,6 +9,7 @@ from stonemu.core.elf import Elf, android_rela
 from stonemu.core.loader import Loader
 from stonemu.core.machine import Machine, PAGE, Region
 from stonemu.android.runtime import Android
+from stonemu.runtime_patches import apply_library_patches, validate_library_patches
 from stonemu.errors import ArtifactError, ExecutionError, Unsupported
 from stonemu.io import child_path, digest, integer, load_json, write_json
 from stonemu.snapshot import capture, restore
@@ -268,6 +269,49 @@ class MachineTests(unittest.TestCase):
             self.m.write(0x100000, b"x")
         with self.assertRaises(ArtifactError):
             self.m.map(0x100000, 4096, 3, "collision")
+
+    def test_import_stub_tail_call(self):
+        m = Machine()
+        m.map(0x200000, PAGE, 5, "target")
+        m.write(0x200000, bytes.fromhex("e0038052c0035fd6"), force=True)  # mov w0,#31; ret
+        stub = m.stub("proxy", lambda machine: machine.tail_call(0x200000))
+        self.assertEqual(m.call(stub, [5]), 31)
+
+    def test_discard_pages_inside_reservation(self):
+        m = Machine()
+        base = m.mmap_anonymous(0x2000, 0)
+        m.protect(base, 0x2000, 3)
+        m.write(base, b"ABCDEFGH")
+        m.discard_pages(base, PAGE)
+        self.assertEqual(m.read(base, 8), bytes(8))
+        with self.assertRaises(ExecutionError):
+            m.discard_pages(PAGE, PAGE)
+
+    def test_library_patch_validation_apply_and_mismatch(self):
+        raw, _ = elf_image()
+        elf = Elf(raw)
+        m = Machine()
+        loader = Loader(m)
+        loader.add("lib", elf, 0x10000000)
+        loader.relocate()
+        patches = [{
+            "library_sha256": elf.sha256, "soname": "test.so", "source": "fixture",
+            "reason": "test patch",
+            "replacements": [{"rva": "0x2400", "expected": "00040091", "replacement": "1f2003d5"}],
+        }]
+        validate_library_patches(patches)
+        apply_library_patches(m, loader, patches)
+        self.assertEqual(m.read(0x10002400, 4).hex(), "1f2003d5")
+        self.assertEqual(m.substitutions[-1]["kind"], "runtime-code-patch")
+        bad = [dict(patches[0], replacements=[{"rva": "0x2400", "expected": "ffffffff",
+                                                "replacement": "1f2003d5"}])]
+        loader2 = Loader(Machine())
+        loader2.add("lib", elf, 0x10000000)
+        loader2.relocate()
+        with self.assertRaisesRegex(ArtifactError, "bytes mismatch"):
+            apply_library_patches(loader2.machine, loader2, bad)
+        with self.assertRaises(ArtifactError):
+            validate_library_patches([{"library_sha256": "0" * 64}])
 
 
 class BundleTests(unittest.TestCase):

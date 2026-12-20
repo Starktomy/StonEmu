@@ -89,6 +89,7 @@ class Android:
         self.deferred_threads = []
         self.jni = None
         self.loader = None
+        self._real_free_address = 0
         self._install()
         overrides = self.env.get("runtime_import_overrides", [])
         if not isinstance(overrides, list) or len(overrides) > 256 or any(not isinstance(name, str) or name not in self.functions for name in overrides):
@@ -156,11 +157,51 @@ class Android:
         self.m.write(self.errno, struct.pack("<i", code))
         return -1
 
+    def _real_free(self):
+        if getattr(self, "_real_free_address", 0):
+            return self._real_free_address
+        if self.loader is None:
+            return 0
+        found = self.loader._find_provider("free")
+        if found is None:
+            return 0
+        image, symbol = found
+        if symbol.info & 15 == 10:
+            address = self.loader.resolve_ifunc(image, symbol)
+        elif symbol.info & 15 == 6:
+            raise Unsupported("free resolves to a TLS symbol")
+        else:
+            address = image.symbol_address(symbol)
+        self._real_free_address = address
+        self.m.substitute("guarded-free-delegation", soname=image.elf.soname, address=hex(address),
+                          source="free import guard keeps harness/boundary allocations audited and "
+                                 "delegates all other mmap pointers to the resolved real ELF symbol")
+        return address
+
     def _install(self):
         f, m = self.functions, self.m
         f["__errno"] = lambda m: self.errno
         f["malloc"] = lambda m: m.alloc(m.reg(0))
-        f["free"] = lambda m: m.free(m.reg(0))
+
+        def free(m):
+            pointer = m.reg(0)
+            if not pointer:
+                return None
+            if pointer in m.boundary_allocations:
+                m.event("boundary-free-ignored", address=hex(pointer),
+                        label=m.boundary_allocations[pointer])
+                return None
+            if pointer in m.allocations:
+                m.free(pointer)
+                return None
+            if m._reservation(pointer, 1) is None:
+                raise ExecutionError(f"free of unknown pointer outside mmap reservations: {pointer:#x}")
+            target = self._real_free()
+            if target is None:
+                raise Unsupported("free of mmap allocation without a real free provider")
+            m.tail_call(target)
+            return None
+        f["free"] = free
         f["calloc"] = lambda m: m.alloc(m.reg(0) * m.reg(1))
 
         def realloc(m):
@@ -1208,10 +1249,25 @@ class Android:
                 return 0
             except ExecutionError:
                 return -22
-        if number == 222:  # AArch64 mmap, anonymous private mappings only.
+        if number == 222:  # AArch64 mmap: anonymous private; MAP_FIXED only inside a reservation.
             address, length, prot, flags, fd, offset = args
             if length == 0 or length > 1 << 40 or offset != 0 or fd & 0xFFFFFFFF != 0xFFFFFFFF:
                 return -22
+            if flags & 0x10:  # MAP_FIXED
+                if flags & ~(0x2 | 0x20 | 0x10 | 0x4000) or flags & 0x2 == 0 or flags & 0x20 == 0:
+                    raise Unsupported(f"VFS mmap flags {flags:#x} or file-backed mapping not modeled")
+                if address == 0 or address % 4096:
+                    return -22
+                size = (length + 0xFFF) & -0x1000
+                try:
+                    base = m.mmap_fixed(address, size, prot)
+                except ExecutionError as error:
+                    if "reservation" in str(error):
+                        raise Unsupported(f"MAP_FIXED outside a modeled reservation: {address:#x}+{size:#x}")
+                    return -12
+                m.substitute("mmap-fixed-anonymous", address=hex(base), length=hex(size), prot=prot,
+                             flags=hex(flags))
+                return base
             if flags & ~(0x2 | 0x20 | 0x4000) or flags & 0x2 == 0 or flags & 0x20 == 0:
                 raise Unsupported(f"VFS mmap flags {flags:#x} or file-backed mapping not modeled")
             size = (length + 0xFFF) & -0x1000
@@ -1222,6 +1278,33 @@ class Android:
             m.substitute("mmap-anonymous", address=hex(base), length=hex(size), prot=prot, flags=hex(flags),
                          committed=bool(prot))
             return base
+        if number == 233:  # AArch64 madvise: anonymous discard/lazy-free only.
+            address, length, advice = args[:3]
+            if address % 4096:
+                return -22
+            if length == 0:
+                return 0
+            if length > 1 << 40:
+                return -22
+            size = (length + 0xFFF) & -0x1000
+            if advice == 4:  # MADV_DONTNEED
+                try:
+                    m.discard_pages(address, size)
+                except ExecutionError:
+                    return -12
+                m.substitute("madvise-dontneed", address=hex(address), length=hex(size))
+                return 0
+            if advice == 8:  # MADV_FREE content may stay until pressure; no-op keeps it intact.
+                if m._reservation(address, size) is None:
+                    return -12
+                m.substitute("madvise-free-retained", address=hex(address), length=hex(size))
+                return 0
+            if advice in (0, 3):  # MADV_NORMAL / MADV_WILLNEED
+                if m._reservation(address, size) is None:
+                    return -12
+                m.substitute("madvise-hint", advice=advice, address=hex(address), length=hex(size))
+                return 0
+            raise Unsupported(f"madvise advice {advice} not modeled")
         if number == 226:  # AArch64 mprotect.
             try:
                 m.protect(args[0], args[1], args[2])

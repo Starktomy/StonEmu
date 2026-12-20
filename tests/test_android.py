@@ -437,6 +437,23 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(self.m.call(other.resolve("custom")), 37)
         self.assertEqual(self.m.substitutions[-1]["kind"], "import-constant")
 
+    def test_guarded_free_delegates_mmap_pointers_and_ignores_boundary(self):
+        m = Machine()
+        android = Android(m, {"runtime_import_overrides": ["free"]})
+        loader = Loader(m, android)
+        android.loader = loader
+        raw, _ = elf_image(export="free", code=bytes.fromhex("a0098052c0035fd6"))  # mov w0,#77; ret
+        loader.add("lib", Elf(raw, "libc.so"), 0x10000000)
+        loader.relocate()
+        free_stub = android.resolve("free")
+        pointer = m.mmap_anonymous(PAGE, 3)
+        self.assertEqual(m.call(free_stub, [pointer]), 77)
+        boundary = m.alloc_boundary(b"owned\0", "fixture:boundary")
+        self.assertEqual(m.call(free_stub, [boundary]), boundary)
+        self.assertEqual(m.events[-1]["kind"], "boundary-free-ignored")
+        with self.assertRaisesRegex(ExecutionError, "outside mmap reservations"):
+            m.call(free_stub, [0x1234])
+
 
 class JniTests(unittest.TestCase):
     def setUp(self):
