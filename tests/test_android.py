@@ -1,0 +1,748 @@
+import struct
+import unittest
+import zlib
+from pathlib import Path
+
+from unicorn import arm64_const as a
+
+from stonemu.android.formatting import Arguments, render
+from stonemu.android.jni import Jni, modified_utf8, decode_modified, signature
+from stonemu.android.runtime import Android
+from stonemu.core.loader import Loader
+from stonemu.core.machine import Machine, PAGE
+from stonemu.core.elf import Elf
+from stonemu.errors import ArtifactError, ExecutionError, Unsupported
+from stonemu.io import load_json
+from .fixtures import elf_image
+
+MASK = (1 << 64) - 1
+
+
+class AndroidTests(unittest.TestCase):
+    def setUp(self):
+        self.m = Machine()
+        self.android = Android(self.m, {"wall_time_ns": 1234567890, "properties": {"test": "hello"},
+            "files": {"/fixture": {"text": "hello"}}, "auxv": {"16": 0}, "single_thread": True})
+
+    def call(self, name, *args, **kwargs):
+        pointer = self.android.resolve(name)
+        self.assertIsNotNone(pointer)
+        return self.m.call(pointer, args, **kwargs)
+
+    def test_memory_and_bounded_strings(self):
+        p = self.m.alloc(b"abc\0")
+        q = self.call("malloc", 64)
+        self.call("strcpy", q, p)
+        self.assertEqual(self.m.cstr(q), b"abc")
+        self.assertEqual(self.call("strcmp", p, q), 0)
+        self.assertEqual(self.call("strncmp", 0, 0, 0), 0)
+        self.m.map(0x100000, 4096, 3, "boundary")
+        self.m.write(0x100FFC, b"abcd")
+        self.call("strncpy", q, 0x100FFC, 4)
+        self.assertEqual(self.m.read(q, 4), b"abcd")
+        with self.assertRaisesRegex(ExecutionError, "size limit"):
+            self.call("memcmp", p, p, 1 << 40)
+        with self.assertRaisesRegex(ExecutionError, "fortify"):
+            self.call("__memcpy_chk", q, p, 4, 3)
+
+    def test_properties_clock_and_auxv(self):
+        output = self.m.alloc(128)
+        self.assertEqual(self.call("__system_property_get", self.m.alloc(b"test\0"), output), 5)
+        self.assertEqual(self.m.cstr(output), b"hello")
+        self.assertEqual(self.call("getauxval", 16), 0)
+        with self.assertRaisesRegex(ExecutionError, "auxv key not supplied"):
+            self.call("getauxval", 1)
+        self.call("clock_gettime", 0, output)
+        self.assertEqual(struct.unpack("<qq", self.m.read(output, 16)), (1, 234567890))
+        with self.assertRaisesRegex(ExecutionError, "clock value not supplied"):
+            self.call("clock_gettime", 1, output)
+        self.call("gettimeofday", output, 0)
+        self.assertEqual(struct.unpack("<qq", self.m.read(output, 16)), (1, 234567))
+        self.assertTrue(self.m.last_report["substitutions"])
+
+    def test_vfs_read_write_stat(self):
+        path = self.m.alloc(b"/fixture\0")
+        output = self.m.alloc(128)
+        fd = self.call("open", path, 2)
+        self.assertEqual(self.call("read", fd, output, 20), 5)
+        self.assertEqual(self.m.read(output, 5), b"hello")
+        self.call("write", fd, self.m.alloc(b"!"), 1)
+        self.call("stat", path, output)
+        self.assertEqual(struct.unpack("<q", self.m.read(output + 48, 8))[0], 6)
+        self.call("unlink", path)
+        self.assertEqual(self.call("fstat", fd, output), 0)
+        self.call("close", fd)
+        self.assertEqual(self.call("read", fd, output, 1), MASK)
+        self.assertEqual(self.call("open", self.m.alloc(b"/not-supplied\0"), 0), MASK)
+
+    def test_vfs_directory_descriptors(self):
+        m = Machine()
+        android = Android(m, {"wall_time_ns": 1700000000123456789,
+            "directories": ["/dir", "/dir/sub"],
+            "files": {"/dir/a.txt": {"text": "hello"}, "/dir/z.bin": {"hex": "00"}}})
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        def ptr(text):
+            return m.alloc(text.encode() + b"\0")
+        at = 0xFFFFFF9C
+        fd = raw(56, at, ptr("/dir"), 0x4000)
+        self.assertGreaterEqual(fd, 10)
+        self.assertEqual(raw(56, at, ptr("/dir/a.txt"), 0x4000), -20)
+        self.assertEqual(raw(56, at, ptr("/missing"), 0x4000), -2)
+        self.assertEqual(raw(56, at, ptr("/dir"), 0x4002), -21)
+        self.assertEqual(raw(63, fd, m.alloc(8), 8), -21)
+        self.assertEqual(raw(64, fd, m.alloc(8), 0), -21)
+        statbuf = m.alloc(128)
+        self.assertEqual(raw(80, fd, statbuf), 0)
+        self.assertEqual(struct.unpack("<I", m.read(statbuf + 16, 4))[0] & 0o170000, 0o040000)
+        buf = m.alloc(4096)
+        self.assertEqual(raw(61, fd, buf, 16), -22)  # Buffer smaller than one dirent64.
+
+        def entries():
+            count = raw(61, fd, buf, 4096)
+            if count <= 0:
+                return count, []
+            data, pos, rows = m.read(buf, count), 0, []
+            while pos < len(data):
+                ino, off, reclen, kind = struct.unpack_from("<QqHB", data, pos)
+                self.assertGreaterEqual(reclen, 24)
+                rows.append((data[pos + 19:pos + reclen].split(b"\0", 1)[0].decode(), kind))
+                pos += reclen
+            self.assertEqual(pos, len(data))
+            return count, rows
+        count, rows = entries()
+        self.assertGreater(count, 0)
+        self.assertEqual(rows, [(".", 4), ("..", 4), ("a.txt", 8), ("sub", 4), ("z.bin", 8)])
+        self.assertEqual(entries(), (0, []))
+        self.assertEqual(raw(62, fd, 0, 0), 0)  # SEEK_SET rewind for rewinddir.
+        self.assertEqual(entries()[1], rows)
+        self.assertEqual(raw(62, fd, 1, 0), -22)
+        self.assertEqual(raw(57, fd), 0)
+        self.assertEqual(raw(61, fd, buf, 4096), -9)
+
+    def test_vfs_mkdir_rename_unlink_and_fchmod(self):
+        m = Machine()
+        android = Android(m, {"directories": ["/data", "/data/app"]})
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        def ptr(text):
+            return m.alloc(text.encode() + b"\0")
+        at = 0xFFFFFF9C
+        self.assertEqual(raw(34, at, ptr("/data/app/new"), 0o755), 0)
+        self.assertEqual(raw(34, at, ptr("/data/app/new"), 0o755), -17)
+        self.assertEqual(raw(34, at, ptr("/missing/child"), 0o755), -2)
+        fd = raw(56, at, ptr("/data/app/new/f"), 0x42)
+        self.assertGreaterEqual(fd, 10)
+        self.assertEqual(raw(64, fd, ptr("x"), 2), 2)
+        self.assertEqual(raw(57, fd), 0)
+        statbuf = m.alloc(128)
+        self.assertEqual(raw(79, at, ptr("/data/app/new/f"), statbuf, 0), 0)
+        self.assertEqual(struct.unpack("<I", m.read(statbuf + 16, 4))[0] & 0o170000, 0o100000)
+        self.assertEqual(raw(53, at, ptr("/data/app/new/f"), 0o640, 0), 0)
+        self.assertEqual(raw(79, at, ptr("/data/app/new/f"), statbuf, 0), 0)
+        self.assertEqual(struct.unpack("<I", m.read(statbuf + 16, 4))[0] & 0o7777, 0o640)
+        self.assertEqual(raw(53, at, ptr("/data/app/new/missing"), 0o640, 0), -2)
+        self.assertEqual(raw(38, at, ptr("/data/app/new/f"), at, ptr("/data/app/new/g")), 0)
+        self.assertEqual(raw(79, at, ptr("/data/app/new/f"), statbuf, 0), -2)
+        self.assertEqual(raw(79, at, ptr("/data/app/new/g"), statbuf, 0), 0)
+        self.assertEqual(raw(34, at, ptr("/data/app/new/sub"), 0o755), 0)
+        self.assertEqual(raw(38, at, ptr("/data/app/new"), at, ptr("/data/app/moved")), 0)
+        self.assertEqual(raw(79, at, ptr("/data/app/moved/g"), statbuf, 0), 0)
+        self.assertEqual(raw(35, at, ptr("/data/app/moved/g"), 0x200), -20)
+        self.assertEqual(raw(35, at, ptr("/data/app/moved"), 0), -21)
+        self.assertEqual(raw(35, at, ptr("/data/app/moved"), 0x200), -39)
+        self.assertEqual(raw(35, at, ptr("/data/app/moved/g"), 0), 0)
+        self.assertEqual(raw(35, at, ptr("/data/app/moved/sub"), 0x200), 0)
+        self.assertEqual(raw(35, at, ptr("/data/app/moved"), 0x200), 0)
+        self.assertEqual(raw(79, at, ptr("/data/app/moved"), statbuf, 0), -2)
+
+    def test_deferred_thread_boundary(self):
+        m = self.m
+        m.map(0x100000, 4096, 5, "thread.fixture")
+        m.write(0x100000, bytes.fromhex("c0035fd6"), force=True)
+        out, arg = m.alloc(8), m.alloc(b"arg")
+        self.assertEqual(self.call("pthread_create", out, 0, 0x100000, arg), 0)
+        handle = m.rq(out)
+        self.assertTrue(m.contains(handle, 16))
+        self.assertEqual(self.android.deferred_threads, [{"handle": handle, "start_routine": 0x100000,
+            "arg": arg, "attr": 0, "executed": False}])
+        events = [event for event in m.events if event["kind"] == "deferred-thread"]
+        self.assertEqual(len(events), 1)
+        self.assertIn("serially deferred", events[0]["scheduling"])
+        with self.assertRaisesRegex(ExecutionError, "not executable"):
+            self.call("pthread_create", out, 0, 0x100002, arg)
+        self.assertIsNone(Android(Machine(), {}).resolve("pthread_create"))
+
+    def test_strtol_and_formats(self):
+        end = self.m.alloc(8)
+        for text, base, want, consumed in ((b"  -123tail", 10, -123, 6), (b"0x10z", 0, 16, 4),
+                                          (b"0x", 0, 0, 1), (b"abc", 10, 0, 0),
+                                          (b"9999999999999999999999", 10, (1 << 63) - 1, 22)):
+            p = self.m.alloc(text + b"\0")
+            with self.subTest(text=text):
+                self.assertEqual(self.call("strtol", p, end, base), want & MASK)
+                self.assertEqual(self.m.rq(end) - p, consumed)
+        output = self.m.alloc(128)
+        fmt = self.m.alloc(b"%#08x %.3s %ld\0")
+        count = self.call("snprintf", output, 128, fmt, 42, self.m.alloc(b"abcdef\0"), MASK - 1)
+        self.assertEqual(self.m.cstr(output), b"0x00002a abc -2")
+        self.assertEqual(count, 15)
+        count = self.call("snprintf", output, 4, self.m.alloc(b"abcdef\0"))
+        self.assertEqual(count, 6)
+        self.assertEqual(self.m.cstr(output), b"abc")
+        with self.assertRaisesRegex(ExecutionError, "printf"):
+            self.call("snprintf", output, 128, self.m.alloc(b"%n\0"), output)
+
+    def test_aarch64_va_list_fp_and_writeback(self):
+        output = self.m.alloc(128)
+        gr = self.m.alloc(struct.pack("<Q", 17))
+        vr = self.m.alloc(struct.pack("<dQ", 1.25, 0))
+        stack = self.m.alloc(struct.pack("<Q", 99))
+        va = self.m.alloc(struct.pack("<QQQii", stack, gr + 8, vr + 16, -8, -16))
+        count = self.call("vsnprintf", output, 128, self.m.alloc(b"%g:%d:%llu\0"), va)
+        self.assertEqual(self.m.cstr(output), b"1.25:17:99")
+        self.assertEqual(count, 10)
+        self.assertEqual(struct.unpack("<QQQii", self.m.read(va, 32)), (stack + 8, gr + 8, vr + 16, 0, 0))
+
+    def test_raw_syscall_boundary_models(self):
+        m = self.m
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return self.android.syscall(m)
+
+        missing = m.alloc(b"/dev/__properties__\0")
+        stat = m.alloc(128)
+        self.assertEqual(raw(79, 0xFFFFFF9C, missing, stat, 0), -2)
+        present = m.alloc(b"/fixture\0")
+        self.assertEqual(raw(79, 0xFFFFFF9C, present, stat, 0), 0)
+        self.assertEqual(struct.unpack("<q", m.read(stat + 48, 8))[0], 5)
+        self.assertEqual(raw(48, 0xFFFFFF9C, missing, 0, 0), -2)
+        self.assertEqual(raw(48, 0xFFFFFF9C, present, 4, 0), 0)
+        mask = m.alloc(8)
+        self.assertEqual(raw(123, 0, 8, mask), 8)
+        self.assertEqual(m.rq(mask), 1)
+        buffer_ptr = m.alloc(16)
+        self.assertEqual(raw(278, buffer_ptr, 16, 0), 16)
+        self.assertEqual(len(m.read(buffer_ptr, 16)), 16)
+        word = m.alloc(struct.pack("<I", 2))
+        self.assertEqual(raw(98, word, 0, 1), -11)
+        self.assertEqual(raw(98, word, 1, 10), 0)
+        with self.assertRaisesRegex(Unsupported, "futex wait"):
+            raw(98, word, 0, 2)
+        self.assertEqual(raw(222, 0, 0x2000, 0, 0x4022, 0xFFFFFFFFFFFFFFFF), m.mmap_next - 0x2000)
+        reserved = m.mmap_next - 0x2000
+        self.assertEqual(raw(226, reserved, 0x2000, 3), 0)
+        self.assertTrue(m.contains(reserved, 0x2000, 3))
+        self.assertEqual(raw(215, reserved, 0x1000), 0)
+        self.assertFalse(m.contains(reserved, PAGE))
+        self.assertEqual(raw(226, 0x100000, PAGE, 3), -12)
+
+    def test_auxv_shared_globals_and_loader_overrides(self):
+        m = Machine()
+        android = Android(m, {"auxv": {"16": 0, "26": 0}, "runtime_import_overrides": ["malloc"]})
+        loader = Loader(m, android)
+        android.loader = loader
+        globals_ptr = m.call(android.resolve("__loader_shared_globals"))
+        vector = m.rq(globals_ptr + 0x418)
+        pairs = {}
+        while True:
+            key, value = struct.unpack("<QQ", m.read(vector, 16))
+            if key == 0:
+                break
+            pairs[key] = value
+            vector += 16
+        self.assertEqual(pairs[16], 0)
+        self.assertEqual(pairs[26], 0)
+        self.assertTrue(m.contains(pairs[25], 16))
+        self.assertEqual([m.rq(globals_ptr + off) for off in (0x450, 0x458, 0x468, 0x470)], [0x3050, 8, 0, 0x48])
+        self.assertTrue(any(item["kind"] == "auxv-AT_RANDOM" for item in m.substitutions))
+        raw, at = elf_image(imports=["malloc"], export="other")
+        loader.add("caller", Elf(raw), 0x10000000)
+        loader.relocate()
+        stub = m.rq(0x10000000 + at["got"])
+        self.assertEqual(loader.bindings[0]["resolution"], "runtime-first-override")
+        heap = m.call(stub, [32])
+        self.assertTrue(m.contains(heap, 32, 3))
+        with self.assertRaises(ArtifactError):
+            Android(m, {"runtime_import_overrides": ["not_a_real_model"]})
+
+    def test_dlopen_missing_is_null_and_dlerror(self):
+        m = Machine()
+        android = Android(m)
+        loader = Loader(m, android)
+        android.loader = loader
+        name = m.alloc(b"missing_fixture.so\0")
+        dlopen = android.resolve("dlopen")
+        self.assertEqual(m.call(dlopen, [name, 2]), 0)
+        self.assertIn("dlopen-missing", [item["kind"] for item in m.substitutions])
+        dlerror = android.resolve("dlerror")
+        error_ptr = m.call(dlerror)
+        self.assertIn(b"missing_fixture.so", m.cstr(error_ptr))
+        self.assertEqual(m.call(dlerror), 0)
+        dlsym = android.resolve("dlsym")
+        symbol = m.alloc(b"missing_symbol\0")
+        self.assertEqual(m.call(dlsym, [0xD1FF, symbol]), 0)
+        self.assertEqual(m.last_report["substitutions"][-1]["kind"], "dlsym-missing")
+        error_ptr = m.call(dlerror)
+        self.assertIn(b"missing_symbol", m.cstr(error_ptr))
+
+    def test_loader_services_and_prctl_models(self):
+        m = Machine()
+        overrides = ["__loader_shared_globals", "__loader_dlopen", "__loader_dlsym", "__loader_dlvsym",
+                     "__loader_dlerror", "__loader_dlclose", "__loader_dladdr", "__loader_dl_iterate_phdr",
+                     "__loader_cfi_fail"]
+        android = Android(m, {"runtime_import_overrides": overrides})
+        loader = Loader(m, android)
+        android.loader = loader
+        image = loader.add("fixture", Elf(elf_image(export="add_one")[0], "test.so"), 0x10000000)
+        loader.relocate()
+        dlopen = android.resolve("__loader_dlopen")
+        handle = m.call(dlopen, [m.alloc(b"test.so\0"), 0, 0])
+        self.assertEqual(handle, 0xD100)
+        dlsym = android.resolve("__loader_dlsym")
+        self.assertEqual(m.call(dlsym, [handle, m.alloc(b"add_one\0"), 0]), image.address("add_one"))
+        self.assertEqual(m.call(dlsym, [handle, m.alloc(b"missing\0"), 0]), 0)
+        dlerror = android.resolve("__loader_dlerror")
+        error_ptr = m.call(dlerror)
+        self.assertIn(b"missing", m.cstr(error_ptr))
+        self.assertEqual(m.call(dlerror), 0)
+        info = m.alloc(32)
+        dladdr = android.resolve("__loader_dladdr")
+        target = image.address("add_one")
+        self.assertEqual(m.call(dladdr, [target, info]), 1)
+        fname, base, sname, saddr = struct.unpack("<QQQQ", m.read(info, 32))
+        self.assertEqual((m.cstr(fname), base, m.cstr(sname), saddr),
+                         (b"test.so", 0x10000000, b"add_one", target))
+        self.assertEqual(m.substitutions[-1]["kind"], "dladdr")
+        self.assertEqual(m.call(dladdr, [0x20000000, info]), 0)
+        self.assertEqual(m.read(info, 32), bytes(32))
+        dlclose = android.resolve("__loader_dlclose")
+        self.assertEqual(m.call(dlclose, [handle]), 0)
+        self.assertEqual(m.call(dlclose, [0x1234]), MASK)
+        self.assertEqual(struct.unpack("<i", m.read(android.errno, 4))[0], 22)
+        with self.assertRaisesRegex(ExecutionError, "dynamic linker service"):
+            m.call(android.resolve("__loader_dl_iterate_phdr"), [0, 0])
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+        name = m.alloc(b"worker\0")
+        self.assertEqual(raw(167, 15, name), 0)  # PR_SET_NAME
+        out = m.alloc(16)
+        self.assertEqual(raw(167, 16, out), 0)  # PR_GET_NAME
+        self.assertEqual(m.read(out, 16), b"worker" + bytes(10))
+        vma_name = m.alloc(b"target-vma\0")
+        self.assertEqual(raw(167, 0x53564D41, 0, 0x100000, 0x1000, vma_name), 0)
+        self.assertEqual(m.substitutions[-1]["name"], "target-vma")
+        with self.assertRaisesRegex(Unsupported, "prctl option"):
+            raw(167, 0x1234)
+
+    def test_large_vfs_file_lseek_past_16m_bound(self):
+        m = Machine()
+        android = Android(m)
+        size = 16 * 1024 * 1024 + 4096
+        android.add_file("/big.apk", bytearray(size))
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+        fd = raw(56, 0xFFFFFF9C, m.alloc(b"/big.apk\0"), 0)
+        self.assertGreaterEqual(fd, 10)
+        self.assertEqual(raw(62, fd, (1 << 64) - 22, 2), size - 22)
+        self.assertEqual(raw(62, fd, size + 1, 0), -22)
+
+    def test_fcntl_flock_ftruncate_and_nofollow(self):
+        m = self.m
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return self.android.syscall(m)
+        path = m.alloc(b"/wfile\0")
+        fd = raw(56, 0xFFFFFF9C, path, 0x242)
+        self.assertGreaterEqual(fd, 10)
+        data = m.alloc(b"abcde")
+        self.assertEqual(raw(64, fd, data, 5), 5)
+        opened = raw(56, 0xFFFFFF9C, path, 2 | 0x20000)  # O_RDWR | O_NOFOLLOW
+        self.assertGreaterEqual(opened, 10)
+        self.assertEqual(raw(25, opened, 1), 0)
+        self.assertEqual(raw(25, opened, 2, 1), 0)
+        self.assertEqual(raw(25, opened, 1), 1)
+        self.assertEqual(raw(25, opened, 2, 2), -22)
+        self.assertEqual(raw(25, opened, 3) & 3, 2)
+        self.assertEqual(raw(25, opened, 4, 0x400), 0)
+        self.assertTrue(raw(25, opened, 3) & 0x400)
+        self.assertEqual(raw(25, opened, 4, 8), -22)
+        self.assertEqual(raw(25, opened, 6, 0), 0)
+        self.assertEqual(m.substitutions[-1]["kind"], "fcntl-lock")
+        self.assertEqual(raw(32, opened, 2), 0)
+        self.assertEqual(raw(32, opened, 3), -22)
+        self.assertEqual(raw(46, opened, 2), 0)
+        self.assertEqual(bytes(self.android.files["/wfile"]["content"]), b"ab")
+        self.assertEqual(raw(46, opened, 4), 0)
+        self.assertEqual(bytes(self.android.files["/wfile"]["content"]), b"ab\0\0")
+        readonly = raw(56, 0xFFFFFF9C, path, 0)
+        self.assertEqual(raw(46, readonly, 1), -22)
+
+    def test_example_environment_override_names_are_modeled(self):
+        env = load_json(Path(__file__).resolve().parents[1] / "examples" / "environment.synthetic.json")
+        android = Android(Machine(), env)
+        for name in env["runtime_import_overrides"]:
+            with self.subTest(name=name):
+                self.assertIsNotNone(android.resolve(name))
+
+    def test_svc_and_missing_syscall(self):
+        self.m.map(0x100000, 4096, 5, "synthetic.svc")
+        self.m.write(0x100000, bytes.fromhex("010000d4c0035fd6"), force=True)
+        self.assertEqual(self.m.call(0x100000, registers={a.UC_ARM64_REG_X8: 172}), 1000)
+        with self.assertRaisesRegex(ExecutionError, "unmodeled syscall"):
+            self.m.call(0x100000, registers={a.UC_ARM64_REG_X8: 9999})
+
+    def test_zlib_stream(self):
+        raw = b"hello world" * 31
+        compressed = zlib.compress(raw) + b"trailing"
+        stream = self.m.alloc(112)
+        output = self.m.alloc(1024)
+        incoming = self.m.alloc(compressed)
+        self.m.wq(stream, incoming)
+        self.m.write(stream + 8, struct.pack("<I", len(compressed)))
+        self.m.wq(stream + 24, output)
+        self.m.write(stream + 32, struct.pack("<I", 1024))
+        self.assertEqual(self.call("inflateInit_", stream, self.m.alloc(b"1.2.13\0"), 112), 0)
+        self.assertEqual(self.call("inflate", stream, 0), 1)
+        self.assertEqual(self.m.read(output, len(raw)), raw)
+        self.assertEqual(self.m.rq(stream + 16), len(compressed) - 8)
+        self.assertEqual(self.call("inflateEnd", stream), 0)
+
+    def test_explicit_import_constant(self):
+        other = Android(self.m, {"imports": {"custom": {"kind": "constant", "value": 37, "source": "synthetic fixture"}}})
+        self.assertEqual(self.m.call(other.resolve("custom")), 37)
+        self.assertEqual(self.m.substitutions[-1]["kind"], "import-constant")
+
+
+class JniTests(unittest.TestCase):
+    def setUp(self):
+        self.m = Machine()
+        self.jni = Jni(self.m, single_thread=True)
+
+    def call(self, name, *args):
+        from stonemu.android.jni import JNI
+        return self.m.call(self.m.rq(self.jni.table + JNI[name] * 8), [self.jni.env, *args])
+
+    def test_modified_utf8_and_utf16(self):
+        text = "a\0中文😀"
+        self.assertEqual(decode_modified(modified_utf8(text)), text)
+        handle = self.call("NewStringUTF", self.m.alloc(modified_utf8(text) + b"\0"))
+        self.assertEqual(self.jni.text(handle), text)
+        self.assertEqual(self.call("GetStringLength", handle), 6)
+        pointer = self.call("GetStringUTFChars", handle, 0)
+        self.assertEqual(self.m.cstr(pointer), modified_utf8(text))
+        self.call("ReleaseStringUTFChars", handle, pointer)
+        with self.assertRaisesRegex(ExecutionError, "mismatched"):
+            self.call("ReleaseStringUTFChars", handle, pointer)
+
+    def test_unknown_java_method_is_not_zero(self):
+        cls = self.jni.class_handle("test/Class")
+        method = self.call("GetStaticMethodID", cls, self.m.alloc(b"missing\0"), self.m.alloc(b"()I\0"))
+        with self.assertRaisesRegex(ExecutionError, "Java method not supplied"):
+            self.call("CallStaticIntMethod", cls, method)
+        self.assertFalse(self.m.last_report["ok"])
+
+    def test_standard_hashmap(self):
+        cls = self.jni.class_handle("java/util/HashMap")
+        method = self.jni.method("java/util/HashMap", "<init>", "()V")
+        obj = self.call("NewObject", cls, method)
+        put = self.jni.method("java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+        get = self.jni.method("java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
+        first, second = self.jni.string("key"), self.jni.string("value")
+        self.assertEqual(self.call("CallObjectMethod", obj, put, first, second), 0)
+        self.assertEqual(self.call("CallObjectMethod", obj, get, self.jni.string("key")), second)
+
+    def test_primitive_array_copy_and_bounds(self):
+        array = self.call("NewByteArray", 5)
+        pointer = self.m.alloc(b"abcde")
+        self.call("SetByteArrayRegion", array, 0, 5, pointer)
+        result = self.call("GetByteArrayElements", array, 0)
+        self.assertEqual(self.m.read(result, 5), b"abcde")
+        self.m.write(result, b"xyz")
+        self.call("ReleaseByteArrayElements", array, result, 0)
+        self.call("GetByteArrayRegion", array, 0, 5, pointer)
+        self.assertEqual(self.m.read(pointer, 5), b"xyzde")
+        with self.assertRaisesRegex(ExecutionError, "out of bounds"):
+            self.call("GetByteArrayRegion", array, 1, 5, pointer)
+
+    def test_vm_getenv_and_native_registration(self):
+        output = self.m.alloc(8)
+        entry = self.m.rq(self.jni.vm_table + 6 * 8)
+        self.assertEqual(self.m.call(entry, [self.jni.vm, output, 0x10006]), 0)
+        self.assertEqual(self.m.rq(output), self.jni.env)
+        cls = self.jni.class_handle("test/Class")
+        target = self.m.stub("fixture.native", lambda m: 7)
+        record = self.m.alloc(struct.pack("<QQQ", self.m.alloc(b"probe\0"), self.m.alloc(b"()I\0"), target))
+        self.assertEqual(self.call("RegisterNatives", cls, record, 1), 0)
+        self.assertEqual(self.jni.natives[("test/Class", "probe", "()I")], target)
+
+    def test_jvalue_float_and_double_return_register(self):
+        cls = self.jni.class_handle("test/Class")
+        self.jni.register("test/Class", "scale", "(F)D", lambda obj, args: args[0] * 2, static=True)
+        method = self.jni.method("test/Class", "scale", "(F)D", static=True)
+        values = self.m.alloc(struct.pack("<fI", 1.25, 0))
+        self.call("CallStaticDoubleMethodA", cls, method, values)
+        bits = self.m.uc.reg_read(a.UC_ARM64_REG_D0)
+        self.assertEqual(struct.unpack("<d", struct.pack("<Q", bits))[0], 2.5)
+        with self.assertRaisesRegex(ExecutionError, "return type"):
+            self.call("CallStaticIntMethodA", cls, method, values)
+
+    def test_declarative_java_model_and_symbolic_classloader(self):
+        doc = {
+            "schema": 1, "source": "synthetic declarative boundary",
+            "objects": {"loader": {"class": "java/lang/ClassLoader", "model": "class_loader"}},
+            "methods": [{
+                "class": "com/example/Plugin", "name": "getLoader",
+                "signature": "()Ljava/lang/ClassLoader;", "static": True,
+                "action": {"kind": "return_object", "object": "loader"}}]}
+        self.jni.load_model(doc)
+        cls = self.call("FindClass", self.m.alloc(b"com/example/Plugin\0"))
+        mid = self.call("GetStaticMethodID", cls, self.m.alloc(b"getLoader\0"),
+                        self.m.alloc(b"()Ljava/lang/ClassLoader;\0"))
+        loader = self.call("CallStaticObjectMethod", cls, mid)
+        self.assertEqual(loader, self.jni.named_object("loader"))
+        self.assertEqual(self.call("CallStaticObjectMethod", cls, mid), loader)
+        cl_cls = self.call("FindClass", self.m.alloc(b"java/lang/ClassLoader\0"))
+        load_mid = self.call("GetMethodID", cl_cls, self.m.alloc(b"loadClass\0"),
+                             self.m.alloc(b"(Ljava/lang/String;)Ljava/lang/Class;\0"))
+        loaded = self.call("CallObjectMethod", loader, load_mid, self.jni.string("com.example.Target"))
+        self.assertEqual(self.jni.get(loaded, "java/lang/Class")["value"], "com/example/Target")
+        self.assertIn("java-classloader", [item["kind"] for item in self.m.substitutions])
+        with self.assertRaises(ArtifactError):
+            self.jni.load_model({"schema": 1, "source": "bad", "methods": [{
+                "class": "x", "name": "y", "signature": "()V", "static": True,
+                "action": {"kind": "return_object", "object": "missing"}}]})
+
+    def test_thread_stacktrace_and_java_call_arguments(self):
+        thread_cls = self.call("FindClass", self.m.alloc(b"java/lang/Thread\0"))
+        current = self.jni.method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", static=True)
+        thread = self.call("CallStaticObjectMethod", thread_cls, current)
+        name = self.jni.method("java/lang/Thread", "getName", "()Ljava/lang/String;")
+        self.assertEqual(self.jni.text(self.call("CallObjectMethod", thread, name)), "main")
+        set_name = self.jni.method("java/lang/Thread", "setName", "(Ljava/lang/String;)V")
+        self.call("CallVoidMethod", thread, set_name, self.jni.string("worker"))
+        self.assertEqual(self.jni.text(self.call("CallObjectMethod", thread, name)), "worker")
+        get_id = self.jni.method("java/lang/Thread", "getId", "()J")
+        self.assertEqual(self.call("CallLongMethod", thread, get_id), 1)
+        priority = self.jni.method("java/lang/Thread", "getPriority", "()I")
+        self.assertEqual(self.call("CallIntMethod", thread, priority), 5)
+        stack_mid = self.jni.method("java/lang/Thread", "getStackTrace", "()[Ljava/lang/StackTraceElement;")
+        stack = self.call("CallObjectMethod", thread, stack_mid)
+        self.assertEqual(self.call("GetArrayLength", stack), 1)
+        element = self.call("GetObjectArrayElement", stack, 0)
+        for method_name, desc, expected in (
+                ("getFileName", "()Ljava/lang/String;", "NativeEntry.java"),
+                ("getClassName", "()Ljava/lang/String;", "synthetic/NativeEntry"),
+                ("getMethodName", "()Ljava/lang/String;", "invoke")):
+            mid = self.jni.method("java/lang/StackTraceElement", method_name, desc)
+            self.assertEqual(self.jni.text(self.call("CallObjectMethod", element, mid)), expected)
+        line_mid = self.jni.method("java/lang/StackTraceElement", "getLineNumber", "()I")
+        self.assertEqual(self.call("CallIntMethod", element, line_mid) & 0xFFFFFFFF, -2 & 0xFFFFFFFF)
+        self.jni.register("test/Args", "take", "(ILjava/lang/String;)Ljava/lang/String;",
+                          lambda obj, args: args[1], static=True)
+        args_cls = self.call("FindClass", self.m.alloc(b"test/Args\0"))
+        args_mid = self.jni.method("test/Args", "take", "(ILjava/lang/String;)Ljava/lang/String;", static=True)
+        text = self.jni.string("hello")
+        self.assertEqual(self.call("CallStaticObjectMethod", args_cls, args_mid, 3, text), text)
+        event = [row for row in self.m.events if row.get("kind") == "java-call"][-1]
+        self.assertEqual(event["arguments"], [3, {"class": "java/lang/String", "text": "hello"}])
+
+    def test_java_model_actions_fields_and_store(self):
+        doc = {
+            "schema": 1, "source": "synthetic actions",
+            "objects": {
+                "fixture": {"class": "test/Thing", "fields": {
+                    "name": {"type": "string", "value": "alpha"}, "count": 7,
+                    "child": {"type": "object", "object": "nested"}}},
+                "nested": {"class": "test/Nested"}},
+            "methods": [
+                {"class": "test/Api", "name": "fixed", "signature": "()Ljava/lang/String;", "static": True,
+                 "action": {"kind": "string", "value": "literal"}},
+                {"class": "test/Api", "name": "number", "signature": "()I", "static": True,
+                 "action": {"kind": "constant", "value": 37}},
+                {"class": "test/Api", "name": "flag", "signature": "()Z", "static": True,
+                 "action": {"kind": "constant", "value": True}},
+                {"class": "test/Api", "name": "thing", "signature": "()Ltest/Thing;", "static": True,
+                 "action": {"kind": "return_object", "object": "fixture"}},
+                {"class": "test/Thing", "name": "getName", "signature": "()Ljava/lang/String;", "static": False,
+                 "action": {"kind": "field", "name": "name"}},
+                {"class": "test/Thing", "name": "getCount", "signature": "()I", "static": False,
+                 "action": {"kind": "field", "name": "count"}},
+                {"class": "test/Err", "name": "<init>", "signature": "(Ljava/lang/String;I)V", "static": False,
+                 "action": {"kind": "store_fields", "fields": {"message": 0, "code": 1}}}]}
+        self.jni.load_model(doc)
+        api = self.jni.class_handle("test/Api")
+        fixed = self.call("GetStaticMethodID", api, self.m.alloc(b"fixed\0"), self.m.alloc(b"()Ljava/lang/String;\0"))
+        self.assertEqual(self.jni.text(self.call("CallStaticObjectMethod", api, fixed)), "literal")
+        number = self.call("GetStaticMethodID", api, self.m.alloc(b"number\0"), self.m.alloc(b"()I\0"))
+        self.assertEqual(self.call("CallStaticIntMethod", api, number), 37)
+        flag = self.call("GetStaticMethodID", api, self.m.alloc(b"flag\0"), self.m.alloc(b"()Z\0"))
+        self.assertEqual(self.call("CallStaticBooleanMethod", api, flag), 1)
+        thing_mid = self.call("GetStaticMethodID", api, self.m.alloc(b"thing\0"), self.m.alloc(b"()Ltest/Thing;\0"))
+        thing = self.call("CallStaticObjectMethod", api, thing_mid)
+        self.assertEqual(thing, self.jni.named_object("fixture"))
+        thing_cls = self.jni.class_handle("test/Thing")
+        name_mid = self.call("GetMethodID", thing_cls, self.m.alloc(b"getName\0"), self.m.alloc(b"()Ljava/lang/String;\0"))
+        self.assertEqual(self.jni.text(self.call("CallObjectMethod", thing, name_mid)), "alpha")
+        count_mid = self.call("GetMethodID", thing_cls, self.m.alloc(b"getCount\0"), self.m.alloc(b"()I\0"))
+        self.assertEqual(self.call("CallIntMethod", thing, count_mid), 7)
+        self.assertEqual(self.jni.get(thing)["fields"]["child"], self.jni.named_object("nested"))
+        err_cls = self.jni.class_handle("test/Err")
+        err = self.call("AllocObject", err_cls)
+        init_mid = self.call("GetMethodID", err_cls, self.m.alloc(b"<init>\0"), self.m.alloc(b"(Ljava/lang/String;I)V\0"))
+        self.assertEqual(self.call("CallVoidMethod", err, init_mid, self.jni.string("x"), 5), 0)
+        fields = self.jni.get(err)["fields"]
+        self.assertEqual(self.jni.text(fields["message"]), "x")
+        self.assertEqual(fields["code"], 5)
+
+    def test_jni_exception_boundaries(self):
+        cls = self.jni.class_handle("java/lang/IllegalStateException")
+        message = self.m.alloc(modified_utf8("bad\0message") + b"\0")
+        self.assertEqual(self.call("ThrowNew", cls, message), 0)
+        self.assertEqual(self.call("ExceptionCheck"), 1)
+        handle = self.call("ExceptionOccurred")
+        described = self.jni.describe_handle(handle)
+        self.assertEqual(described["class"], "java/lang/IllegalStateException")
+        self.assertEqual(described["value"], "bad\0message")
+        self.assertIn("java-exception", [event["kind"] for event in self.m.events])
+        self.call("ExceptionClear")
+        self.assertEqual(self.call("ExceptionCheck"), 0)
+        self.assertEqual(self.call("ExceptionOccurred"), 0)
+        custom = self.jni.object("test/Err", value=None)
+        self.jni.objects[custom]["fields"]["code"] = 9
+        self.assertEqual(self.call("Throw", custom), 0)
+        self.assertEqual(self.jni.describe_handle(self.call("ExceptionOccurred"))["fields"]["code"], 9)
+        self.call("ExceptionClear")
+        with self.assertRaisesRegex(ExecutionError, "null exception"):
+            self.call("Throw", 0)
+
+    def test_jni_instance_and_static_fields(self):
+        obj = self.jni.object("test/Box")
+        cls = self.jni.class_handle("test/Box")
+        count = self.call("GetFieldID", cls, self.m.alloc(b"count\0"), self.m.alloc(b"I\0"))
+        self.call("SetIntField", obj, count, 0xFFFFFFFF)
+        self.assertEqual(self.jni.get(obj)["fields"]["count"], -1)
+        self.assertEqual(self.call("GetIntField", obj, count), 0xFFFFFFFF)
+        flag = self.call("GetFieldID", cls, self.m.alloc(b"flag\0"), self.m.alloc(b"Z\0"))
+        self.call("SetBooleanField", obj, flag, 3)
+        self.assertEqual(self.call("GetBooleanField", obj, flag), 1)
+        message = self.call("GetFieldID", cls, self.m.alloc(b"message\0"), self.m.alloc(b"Ljava/lang/String;\0"))
+        text = self.jni.string("hello")
+        self.call("SetObjectField", obj, message, text)
+        self.assertEqual(self.call("GetObjectField", obj, message), text)
+        with self.assertRaisesRegex(ExecutionError, "invalid JNI handle"):
+            self.call("SetObjectField", obj, message, 0x1234)
+        other = self.jni.object("test/Box")
+        trace = self.call("GetStaticFieldID", cls, self.m.alloc(b"trace\0"), self.m.alloc(b"Z\0"))
+        self.assertEqual(self.call("GetStaticBooleanField", cls, trace), 0)
+        self.call("SetStaticBooleanField", cls, trace, 1)
+        self.assertEqual(self.call("GetStaticBooleanField", cls, trace), 1)
+        self.assertEqual(self.jni.get(other)["fields"], {})
+
+    def test_descriptors(self):
+        self.assertEqual(signature("([I[[Ljava/lang/String;FD)J"), (["[I", "[[Ljava/lang/String;", "F", "D"], "J"))
+        for invalid in ("", "V", "(V)V", "([V)V", "(L;)V", "(I", "()Vbad"):
+            with self.subTest(value=invalid), self.assertRaises(ArtifactError):
+                signature(invalid)
+
+
+class NativeCallTests(unittest.TestCase):
+    def setUp(self):
+        self.m = Machine()
+        self.jni = Jni(self.m, single_thread=True)
+        self.jni.load_model({"schema": 1, "source": "synthetic native call fixtures",
+                             "objects": {"obj": {"class": "test/Obj"}}, "methods": []})
+
+    def test_call_native_arguments_return_and_exception(self):
+        captured, jni = {}, self.jni
+        def sum_impl(m):
+            captured["x2"], captured["x3"] = m.reg(2), m.reg(3)
+            captured["array"] = list(jni.get(m.reg(3), "[Ljava/lang/Object;")["value"])
+            return jni.string("native-result")
+        native = self.m.stub("test.native.sum", sum_impl, provenance="synthetic native test")
+        jni.natives[("test/Native", "sum", "(I[Ljava/lang/Object;)Ljava/lang/Object;")] = native
+        result = jni.call_native("test/Native", "sum", "(I[Ljava/lang/Object;)Ljava/lang/Object;",
+            [7, {"array": [{"string": "x"}, {"boxed": {"type": "I", "value": 5}},
+                           {"object": "obj"}, None]}], max_instructions=1000)
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["x2"], 7)
+        items = captured["array"]
+        self.assertEqual([jni.text(items[0]), jni.get(items[1])["class"], jni.get(items[1])["value"],
+                          items[2], items[3]],
+                         ["x", "java/lang/Integer", 5, jni.named_object("obj"), 0])
+        self.assertEqual(result["arguments"][0], 7)
+        self.assertEqual(result["arguments"][1]["length"], 4)
+        self.assertEqual(result["return_value"]["class"], "java/lang/String")
+        self.assertEqual(result["return_value"]["text"], "native-result")
+        self.assertIsNone(result["pending_exception"])
+        self.assertEqual(result["machine_report"]["entry"], hex(native))
+
+        def fp_impl(m):
+            bits = m.uc.reg_read(a.UC_ARM64_REG_S0) & 0xFFFFFFFF
+            captured["f"] = struct.unpack("<f", struct.pack("<I", bits))[0]
+            dbits = m.uc.reg_read(a.UC_ARM64_REG_D1) & MASK
+            captured["d"] = struct.unpack("<d", struct.pack("<Q", dbits))[0]
+            captured["x1"] = m.reg(1)
+            m.uc.reg_write(a.UC_ARM64_REG_D0, int.from_bytes(struct.pack("<d", captured["f"] + captured["d"]), "little"))
+        fp = self.m.stub("test.native.mix", fp_impl, provenance="synthetic native test")
+        jni.natives[("test/Native", "mix", "(FD)D")] = fp
+        result = jni.call_native("test/Native", "mix", "(FD)D", [1.5, 2.25],
+                                 target={"object": "obj"}, max_instructions=1000)
+        self.assertEqual((captured["f"], captured["d"]), (1.5, 2.25))
+        self.assertEqual(captured["x1"], jni.named_object("obj"))
+        self.assertEqual(result["return_value"], 3.75)
+
+        def boom(m):
+            jni.pending_exception = jni.object("test/Failure", value="boom")
+        jni.natives[("test/Native", "boom", "()V")] = self.m.stub(
+            "test.native.boom", boom, provenance="synthetic native test")
+        result = jni.call_native("test/Native", "boom", "()V", [], max_instructions=1000)
+        self.assertIsNone(result["return_value"])
+        self.assertEqual(result["pending_exception"]["value"], "boom")
+
+    def test_call_native_strict_argument_validation(self):
+        self.m.stub("test.native.none", lambda m: 0, provenance="synthetic native test")
+        jni = self.jni
+        jni.natives[("test/Native", "id", "(I)I")] = self.m.stub(
+            "test.native.id", lambda m: m.reg(2), provenance="synthetic native test")
+        with self.assertRaisesRegex(ExecutionError, "not registered"):
+            jni.call_native("test/Native", "missing", "()V", [])
+        with self.assertRaises(ArtifactError):
+            jni.call_native("test/Native", "id", "(I)I", [])
+        with self.assertRaises(ArtifactError):
+            jni.call_native("test/Native", "id", "(I)I", ["x"])
+        for descriptor, spec in (("Z", 2), ("B", 128), ("C", -1), ("S", 40000), ("I", 1 << 31),
+                                 ("J", 1 << 63), ("F", "x"), ("D", float("inf"))):
+            with self.subTest(descriptor=descriptor), self.assertRaises(ArtifactError):
+                jni.encode_argument(descriptor, spec)
+        for spec in (42, {"bogus": 1}, {"string": 5}, {"object": "missing"}, {"class": "bad name"},
+                     {"boxed": {"type": "Q", "value": 1}}, {"array": "x"},
+                     {"array": [{"array": [{"array": [{"array": [{"array": [None]}]}]}]}]},
+                     {"string": "x" * (1024 * 1024 + 1)}):
+            with self.subTest(spec=str(spec)[:40]), self.assertRaises((ArtifactError, ExecutionError)):
+                jni.encode_argument("Ljava/lang/Object;", spec)
+        self.assertEqual(jni.call_native("test/Native", "id", "(I)I", [41])["return_value"], 41)

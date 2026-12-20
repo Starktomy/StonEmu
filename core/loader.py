@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import struct
+
+from .elf import DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, PT_TLS, Elf
+from .machine import PAGE, MASK64
+from ..errors import ArtifactError, ExecutionError, Unsupported
+
+
+@dataclass
+class Image:
+    key: str
+    elf: Elf
+    base: int
+    initialized: bool = False
+    tls_offset: int | None = None
+
+    def symbol(self, name):
+        return next((s for s in self.elf.symbols if s.name == name and s.defined and not
+                     (self.elf.versions[s.index] or {}).get("hidden")), None)
+
+    def symbol_address(self, symbol):
+        if symbol.info & 15 in (6, 10):
+            raise Unsupported("TLS/IFUNC symbol needs explicit resolver")
+        if symbol.section >= 0xFF00 and symbol.section != 0xFFF1:
+            raise Unsupported("reserved/common ELF symbol section")
+        address = symbol.value if symbol.section == 0xFFF1 else self.base + symbol.value
+        if symbol.section != 0xFFF1 and not self.elf.contains(symbol.value, max(1, symbol.size)):
+            raise ArtifactError("defined symbol lies outside LOAD")
+        return address
+
+    def address(self, name):
+        symbol = self.symbol(name)
+        if symbol is None:
+            raise ArtifactError(f"symbol not defined in {self.key}: {name}")
+        return self.symbol_address(symbol)
+
+
+class Loader:
+    def __init__(self, machine, runtime=None):
+        self.machine, self.runtime = machine, runtime
+        self.images = {}
+        self.missing_dependencies = []
+        self.bindings = []
+        self.relocated = False
+        self.initialization_reports = []
+        self.ifunc_cache = {}
+        self.tls_next = machine.tls_static_start
+        self.runtime_first = frozenset(getattr(runtime, "runtime_import_overrides", ()))
+
+    def add(self, key, elf, base):
+        if self.relocated or key in self.images or base < 0 or base % PAGE:
+            raise ArtifactError("duplicate image or unaligned ELF load bias")
+        pages = {}
+        for segment in elf.loads:
+            if base + segment.vaddr + segment.memsz >= 1 << 64:
+                raise ArtifactError("ELF runtime address overflow")
+            first = (base + segment.vaddr) & -PAGE
+            end = (base + segment.vaddr + segment.memsz + PAGE - 1) & -PAGE
+            permissions = ((segment.flags & 4) >> 2) | (segment.flags & 2) | ((segment.flags & 1) << 2)
+            for address in range(first, end, PAGE):
+                pages[address] = pages.get(address, 0) | permissions
+        # Validate the entire plan before changing the machine.
+        if any(self.machine.contains(address) for address in pages):
+            raise ArtifactError("ELF mapping collides with existing image/harness")
+        if sum(r.size for r in self.machine.regions) + len(pages) * PAGE > self.machine.max_memory:
+            raise ArtifactError("ELF exceeds machine memory budget")
+        addresses = sorted(pages)
+        i = 0
+        while i < len(addresses):
+            start = addresses[i]
+            end = start + PAGE
+            permissions = pages[start]
+            i += 1
+            while i < len(addresses) and addresses[i] == end and pages[end] == permissions:
+                end += PAGE
+                i += 1
+            self.machine.map(start, end - start, permissions, key)
+        for segment in elf.loads:
+            self.machine.write(base + segment.vaddr, elf.slice(segment.offset, segment.filesz), force=True)
+        image = Image(key, elf, base)
+        tls_segments = [segment for segment in elf.segments if segment.kind == PT_TLS and segment.memsz]
+        if len(tls_segments) > 1:
+            raise ArtifactError("multiple PT_TLS segments in " + key)
+        if tls_segments:
+            segment = tls_segments[0]
+            align = segment.align if segment.align > 1 else 1
+            if align > PAGE or align & (align - 1):
+                raise Unsupported("PT_TLS alignment beyond harness static TLS layout")
+            offset = (self.tls_next + align - 1) & -align
+            if offset + segment.memsz > self.machine.tls_static_end:
+                raise Unsupported("static TLS area budget exceeded")
+            self.machine.write(self.machine.tls + offset, elf.slice(segment.offset, segment.filesz))
+            if segment.memsz > segment.filesz:
+                self.machine.write(self.machine.tls + offset + segment.filesz, bytes(segment.memsz - segment.filesz))
+            image.tls_offset = offset
+            self.tls_next = offset + segment.memsz
+        self.images[key] = image
+        self.machine.flush()
+        return image
+
+    def _find_provider(self, name, version=None):
+        # Lookup scope follows explicit manifest load order, not arbitrary disk search.
+        candidates = []
+        for image in self.images.values():
+            for symbol in image.elf.symbols:
+                actual = image.elf.versions[symbol.index]
+                if version and (not actual or actual["name"] != version["name"]):
+                    continue
+                if version is None and actual and actual["hidden"]:
+                    continue
+                if symbol.name == name and symbol.defined and symbol.visibility in (0, 3) and symbol.info >> 4 in (1, 2):
+                    candidates.append((symbol.weak, image, symbol))
+        if candidates:
+            _, image, symbol = next((c for c in candidates if not c[0]), candidates[0])
+            return image, symbol
+        return None
+
+    def _ifunc_arguments(self):
+        if not hasattr(self, "_ifunc_arg"):
+            hwcap = getattr(self.runtime, "ifunc_hwcap", 0)
+            hwcap2 = getattr(self.runtime, "ifunc_hwcap2", 0)
+            source = getattr(self.runtime, "ifunc_hwcap_source", "explicit default zero")
+            self._ifunc_arg = self.machine.alloc(struct.pack("<QQQ", 24, hwcap, hwcap2))
+            self.machine.substitute("ifunc-hwcaps", hwcap=hex(hwcap), hwcap2=hex(hwcap2), source=source)
+        return self._ifunc_arg
+
+    def _run_ifunc(self, resolver, label):
+        if resolver % 4 or not self.machine.contains(resolver, 4, 4):
+            raise ArtifactError("IFUNC resolver outside executable mapping: " + label)
+        hwcap = getattr(self.runtime, "ifunc_hwcap", 0)
+        arg = self._ifunc_arguments()
+        # bionic arm64 ABI: x0 = hwcap | _IFUNC_ARG_HWCAP(1 << 62),
+        # x1 = __ifunc_arg_t{size=24, hwcap, hwcap2}.
+        address = self.machine.call(resolver, [hwcap | (1 << 62), arg], timeout=10, max_instructions=100_000)
+        if address % 4 or not self.machine.contains(address, 4, 4):
+            raise ExecutionError("IFUNC resolver returned non-executable address: " + label)
+        return address
+
+    def resolve_ifunc(self, image, symbol):
+        if symbol.info & 15 != 10 or not symbol.defined:
+            raise ArtifactError("not a defined GNU IFUNC symbol")
+        key = (image.key, symbol.index)
+        if key not in self.ifunc_cache:
+            resolver = image.base + symbol.value
+            resolved = self._run_ifunc(resolver, symbol.name)
+            self.ifunc_cache[key] = resolved
+            self.machine.event("ifunc", image=image.key, symbol=symbol.name,
+                               resolver=hex(resolver), resolved=hex(resolved))
+        return self.ifunc_cache[key]
+
+    def resolve(self, name, requester=None, version=None):
+        if name in self.runtime_first and self.runtime is not None:
+            resolved = self.runtime.resolve(name)
+            if resolved is not None:
+                return resolved, "android-model"
+        found = self._find_provider(name, version)
+        if found is not None:
+            image, symbol = found
+            kind = symbol.info & 15
+            if kind == 10:
+                address = self.resolve_ifunc(image, symbol)
+            elif kind == 6:
+                raise Unsupported("TLS data symbol needs a TLS relocation: " + name)
+            else:
+                address = image.symbol_address(symbol)
+            return address, image.key
+        if self.runtime is not None:
+            address = self.runtime.resolve(name)
+            if address is not None:
+                return address, "android-model"
+        return None, None
+
+    def relocate(self):
+        if self.relocated:
+            raise ArtifactError("ELF relocation already applied")
+        provided = {i.elf.soname for i in self.images.values()}
+        planned, pending_ifunc = [], []
+        for image in self.images.values():
+            for needed in image.elf.needed:
+                if needed not in provided:
+                    self.missing_dependencies.append({"image": image.key, "needed": needed,
+                                                      "mode": "explicit-import-models-only"})
+            for r in image.elf.relocations:
+                if r.kind == 0:
+                    continue
+                target = image.base + r.offset
+                addend = self.machine.rq(target) if r.addend is None else r.addend
+                if r.kind == 1027:
+                    if r.symbol:
+                        raise ArtifactError("RELATIVE relocation has nonzero symbol")
+                    value, width = image.base + addend, 8
+                    planned.append((target, (value & MASK64).to_bytes(8, "little")))
+                    continue
+                if r.kind == 1032:
+                    if r.symbol:
+                        raise ArtifactError("IRELATIVE relocation has nonzero symbol")
+                    resolver = image.base + addend
+                    if resolver % 4 or not self.machine.contains(resolver, 4, 4):
+                        raise ArtifactError("IRELATIVE resolver outside executable mapping")
+                    planned.append((target, bytes(8)))
+                    pending_ifunc.append((target, 8, resolver, {
+                        "image": image.key, "name": "R_AARCH64_IRELATIVE", "provider": image.key,
+                        "target_rva": hex(r.offset), "resolution": "ifunc-resolver"}))
+                    continue
+                if r.kind == 1030:
+                    if image.tls_offset is None:
+                        raise Unsupported("TPREL64 relocation without a loaded PT_TLS segment: " + image.key)
+                    if r.symbol == 0:
+                        name, tls_value, provider = "<local-tls>", 0, image.key
+                    else:
+                        if r.symbol >= len(image.elf.symbols):
+                            raise ArtifactError("relocation symbol out of bounds")
+                        symbol = image.elf.symbols[r.symbol]
+                        if symbol.info & 15 != 6 or not symbol.defined or symbol.visibility in (1, 2):
+                            raise Unsupported("unresolved or non-TLS TPREL64 symbol: " + symbol.name)
+                        name, tls_value, provider = symbol.name, symbol.value, image.key
+                    value = image.tls_offset + tls_value + addend
+                    if not 0 <= value < 1 << 31:
+                        raise ArtifactError("TPREL64 relocation outside static TLS range")
+                    planned.append((target, value.to_bytes(8, "little")))
+                    self.bindings.append({"image": image.key, "name": name, "provider": provider,
+                                          "target_rva": hex(r.offset), "resolution": "static-tls"})
+                    continue
+                if r.kind not in (257, 258, 260, 261, 1025, 1026):
+                    raise Unsupported(f"relocation type {r.kind} in {image.key}; no implicit skip")
+                if r.symbol >= len(image.elf.symbols):
+                    raise ArtifactError("relocation symbol out of bounds")
+                symbol = image.elf.symbols[r.symbol]
+                width = 4 if r.kind in (258, 261) else 8
+                if r.kind in (1025, 1026) and width != 8:
+                    raise ArtifactError("GLOB_DAT/JUMP_SLOT width")
+                binding = {"image": image.key, "name": symbol.name, "target_rva": hex(r.offset),
+                           "version": image.elf.versions[r.symbol]}
+                resolver = None
+                if r.symbol == 0:
+                    value, provider = 0, "null-symbol"
+                elif symbol.name in self.runtime_first and self.runtime is not None:
+                    resolved = self.runtime.resolve(symbol.name)
+                    if resolved is None:
+                        raise Unsupported("runtime-first import has no model: " + symbol.name)
+                    value, provider = resolved, "android-model"
+                    binding["resolution"] = "runtime-first-override"
+                elif symbol.defined and (symbol.visibility in (1, 2, 3) or symbol.info >> 4 == 0):
+                    provider = image.key
+                    if symbol.info & 15 == 10:
+                        resolver = image.base + symbol.value
+                        binding["_ifunc"] = (image, symbol)
+                    elif symbol.info & 15 == 6:
+                        raise Unsupported("TLS symbol used by non-TLS relocation: " + symbol.name)
+                    else:
+                        value = image.symbol_address(symbol)
+                else:
+                    found = self._find_provider(symbol.name, image.elf.versions[r.symbol])
+                    resolver = None
+                    if found is not None:
+                        provider_image, provider_symbol = found
+                        provider = provider_image.key
+                        if provider_symbol.info & 15 == 10:
+                            resolver = provider_image.base + provider_symbol.value
+                            binding["provider"] = provider_image.key
+                            binding["_ifunc"] = (provider_image, provider_symbol)
+                        elif provider_symbol.info & 15 == 6:
+                            raise Unsupported("TLS symbol used by non-TLS relocation: " + symbol.name)
+                        else:
+                            value = provider_image.symbol_address(provider_symbol)
+                    else:
+                        resolved, provider = self.resolve(symbol.name, image, image.elf.versions[r.symbol])
+                        if resolved is not None:
+                            value = resolved
+                        elif symbol.weak:
+                            value, provider = 0, "undefined-weak"
+                        elif symbol.info & 15 in (0, 2) and self.runtime is not None:
+                            value, provider = self.runtime.unresolved(symbol.name), "unresolved-trap"
+                        else:
+                            raise Unsupported("unresolved strong/data symbol: " + symbol.name)
+                binding["provider"] = provider
+                if resolver is not None:
+                    if resolver % 4 or not self.machine.contains(resolver, 4, 4):
+                        raise ArtifactError("IFUNC resolver outside executable mapping: " + symbol.name)
+                    binding["resolution"] = "ifunc-resolver"
+                    planned.append((target, bytes(width)))
+                    pending_ifunc.append((target, width, resolver, binding))
+                    continue
+                value += addend
+                if r.kind in (260, 261):
+                    value -= target
+                if width == 4 and not ((-(1 << 31) <= value < (1 << 31)) if r.kind == 261 else (0 <= value < (1 << 32))):
+                    raise ArtifactError("32-bit relocation overflow")
+                self.bindings.append(binding)
+                planned.append((target, (value & ((1 << (width * 8)) - 1)).to_bytes(width, "little")))
+        if len({address for address, _ in planned}) != len(planned):
+            raise ArtifactError("multiple relocations target the same address")
+        for address, data in planned:
+            self.machine.write(address, data, force=True)
+        for target, width, resolver, binding in pending_ifunc:
+            if "_ifunc" in binding:
+                provider_image, provider_symbol = binding.pop("_ifunc")
+                resolved = self.resolve_ifunc(provider_image, provider_symbol)
+            else:
+                resolved = self._run_ifunc(resolver, binding["name"])
+            if width == 4 and resolved >= 1 << 32:
+                raise ArtifactError("IFUNC resolved address does not fit 32-bit relocation")
+            self.machine.write(target, (resolved & ((1 << (width * 8)) - 1)).to_bytes(width, "little"), force=True)
+            self.bindings.append({**binding, "ifunc_resolved": hex(resolved)})
+        self.machine.flush()
+        self.relocated = True
+
+    def initialize(self, key, *, timeout=10, max_instructions=1_000_000, _active=None):
+        image = self.images[key]
+        if image.initialized:
+            return
+        active = set() if _active is None else _active
+        if key in active:
+            return
+        active.add(key)
+        for needed in image.elf.needed:
+            for dep in self.images.values():
+                if dep.elf.soname == needed:
+                    self.initialize(dep.key, timeout=timeout, max_instructions=max_instructions, _active=active)
+        d = image.elf.dynamic
+        entries = []
+        if d.get(DT_INIT):
+            entries.append(image.base + d[DT_INIT])
+        size = d.get(DT_INIT_ARRAYSZ, 0)
+        if size % 8 or size > 65536:
+            raise ArtifactError("invalid init_array size")
+        for offset in range(0, size, 8):
+            address = self.machine.rq(image.base + d[DT_INIT_ARRAY] + offset)
+            if address not in (0, MASK64):
+                entries.append(address)
+        for entry in entries:
+            self.machine.event("constructor", image=key, address=hex(entry))
+            try:
+                self.machine.call(entry, timeout=timeout, max_instructions=max_instructions)
+            finally:
+                if self.machine.last_report is not None:
+                    self.initialization_reports.append(dict(self.machine.last_report, image=key))
+        image.initialized = True
+        active.remove(key)
+
+    def summary(self):
+        return {"images": [{"key": i.key, "base": hex(i.base), "sha256": i.elf.sha256,
+                            "soname": i.elf.soname, "initialized": i.initialized} for i in self.images.values()],
+                "missing_dependencies": self.missing_dependencies, "bindings": self.bindings}

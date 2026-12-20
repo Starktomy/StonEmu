@@ -1,0 +1,469 @@
+"""AArch64 calls with strict memory, bounded traces and explicit substitutions."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import struct
+import time
+
+import unicorn as u
+from unicorn import arm64_const as a
+
+from ..errors import ArtifactError, ExecutionError
+
+PAGE = 4096
+MASK64 = (1 << 64) - 1
+REGISTERS = [getattr(a, "UC_ARM64_REG_X" + str(i)) for i in range(31)]
+
+
+@dataclass(frozen=True)
+class Region:
+    address: int
+    size: int
+    permissions: int
+    label: str
+
+
+class Machine:
+    def __init__(self, *, max_memory=512 * 1024 * 1024, max_events=200000, trace=False):
+        self.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+        self.regions = []
+        self.max_memory, self.max_events, self.trace = max_memory, max_events, trace
+        self.events, self.substitutions = [], []
+        self.recent = deque(maxlen=64)
+        self.callbacks, self.probes = {}, {}
+        self.address_hooks = {}
+        self.failure = None
+        self.instructions = 0
+        self.last_report = None
+        if self.trace:
+            self.uc.hook_add(u.UC_HOOK_CODE, self._code)
+        self.uc.hook_add(u.UC_HOOK_MEM_INVALID, self._invalid)
+        self.uc.hook_add(u.UC_HOOK_INTR, self._interrupt)
+        self.syscall = None
+        # Harness addresses, not game offsets. Individual mappings may be moved.
+        self.stack = 0x700000000000
+        self.stack_size = 4 * 1024 * 1024
+        self.stub_base = 0x710000000000
+        self.stub_size = 1024 * 1024
+        self.stub_next = self.stub_base
+        self.sentinel = self.stub_base + self.stub_size - PAGE
+        self.heap = 0x720000000000
+        self.heap_size = 32 * 1024 * 1024
+        self.heap_next = self.heap
+        self.allocations = {}
+        self.free_blocks = []
+        self.boundary_allocations = {}
+        self.reservations = []
+        self.mmap_next = 0x500000000000
+        self.mmap_limit = 0x600000000000
+        self.tls_region = 0x730000000000
+        self.tls = self.tls_region + 0x1000  # TP; bionic well-known slots live at negative/near offsets.
+        self.tls_region_size = 0x10000
+        self.tls_static_start = 0x3040
+        self.tls_static_end = 0x6F00
+        self.dtv = self.tls + 0x7000
+        self.bionic_tls = self.tls + 0x40
+        self.thread = self.tls + 0x9000
+        self.map(self.stack, self.stack_size, 3, "harness.stack")
+        self.map(self.stub_base, self.stub_size, 5, "harness.stubs")
+        self.map(self.heap, self.heap_size, 3, "harness.heap")
+        self.map(self.tls_region, self.tls_region_size, 3, "harness.tls")
+        self.write(self.sentinel, bytes.fromhex("210020d4"), force=True)  # brk #1: return sentinel.
+        self.uc.reg_write(a.UC_ARM64_REG_TPIDR_EL0, self.tls)
+        # Arm64 bionic TCB/slots: TP-16 slot -2, TP-8 bionic_tls, TP+0 DTV,
+        # TP+8 pthread_internal_t, TP+0x28 stack guard. Offset 768 in the
+        # pthread_internal_t is errno_value (confirmed by this API 33 libc).
+        self.write(self.tls - 8, struct.pack("<Q", self.bionic_tls))
+        self.write(self.tls, struct.pack("<Q", self.dtv))
+        self.write(self.tls + 8, struct.pack("<Q", self.thread))
+        self.write(self.tls + 0x28, struct.pack("<Q", 0xF123456789ABCDEF))
+        self.write(self.thread + 0x2F8, struct.pack("<Q", self.bionic_tls))
+        self.configure_thread(1000)
+
+    def configure_thread(self, pid):
+        if type(pid) is not int or not 0 <= pid < 1 << 31:
+            raise ArtifactError("thread pid must fit the bionic signed cached-pid field")
+        self.write(self.thread + 0x10, struct.pack("<I", pid))
+        self.write(self.thread + 0x14, struct.pack("<I", pid))
+
+    def map(self, address, size, permissions, label):
+        if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or
+                address % PAGE or size % PAGE or address + size >= 1 << 64 or permissions & ~7):
+            raise ArtifactError("invalid page mapping")
+        if sum(r.size for r in self.regions) + size > self.max_memory:
+            raise ArtifactError("machine memory budget exceeded")
+        if any(address < r.address + r.size and r.address < address + size for r in self.regions):
+            raise ArtifactError(f"overlapping mapping: {label} @{address:#x}")
+        self.uc.mem_map(address, size, permissions)
+        self.regions.append(Region(address, size, permissions, label))
+
+    def contains(self, address, size=1, permissions=0):
+        if not isinstance(address, int) or not isinstance(size, int) or size < 0 or address < 0:
+            return False
+        cursor, end = address, address + size
+        for region in sorted(self.regions, key=lambda r: r.address):
+            if region.address <= cursor < region.address + region.size and region.permissions & permissions == permissions:
+                cursor = min(end, region.address + region.size)
+                if cursor == end:
+                    return True
+        return size == 0
+
+    def _reservation(self, address, size):
+        return next((item for item in self.reservations
+                     if item["address"] <= address and address + size <= item["address"] + item["size"]), None)
+
+    def reserve(self, size, label):
+        if type(size) is not int or size <= 0 or size % PAGE:
+            raise ExecutionError("reservation size must be page aligned")
+        address = self.mmap_next
+        if address + size > self.mmap_limit:
+            raise ExecutionError("mmap virtual address budget exhausted")
+        if (any(address < r.address + r.size and r.address < address + size for r in self.regions) or
+                any(address < item["address"] + item["size"] and item["address"] < address + size for item in self.reservations)):
+            raise ExecutionError("mmap reservation collision")
+        self.mmap_next = address + size
+        item = {"address": address, "size": size, "label": label}
+        self.reservations.append(item)
+        return address
+
+    def mmap_anonymous(self, size, permissions, *, label="mmap"):
+        if permissions & ~7:
+            raise ExecutionError("invalid mmap permissions")
+        address = self.reserve(size, label)
+        if permissions:
+            self.protect(address, size, permissions)
+        return address
+
+    def _protect_mapped(self, address, size, permissions):
+        end = address + size
+        updated = []
+        for region in self.regions:
+            start, stop = region.address, region.address + region.size
+            if stop <= address or start >= end:
+                updated.append(region)
+                continue
+            cuts = [(start, min(stop, address)), (max(start, address), min(stop, end)),
+                    (max(start, end), stop)]
+            for first, last in cuts:
+                if first < last:
+                    bits = permissions if first >= address and last <= end else region.permissions
+                    updated.append(Region(first, last - first, bits, region.label))
+        updated.sort(key=lambda r: r.address)
+        self.uc.mem_protect(address, size, permissions)
+        self.regions = updated
+        self.flush()
+
+    def protect(self, address, size, permissions):
+        if (type(address) is not int or type(size) is not int or type(permissions) is not int or
+                address < 0 or size <= 0 or address % PAGE or size % PAGE or
+                address + size >= 1 << 64 or permissions & ~7):
+            raise ExecutionError("invalid protect range")
+        end = address + size
+        reservation = self._reservation(address, size)
+        if reservation is not None:
+            cursor = address
+            while cursor < end:
+                mapped = self.contains(cursor, PAGE)
+                stop = cursor + PAGE
+                while stop < end and self.contains(stop, PAGE) == mapped:
+                    stop += PAGE
+                if mapped:
+                    self._protect_mapped(cursor, stop - cursor, permissions)
+                elif permissions:
+                    if sum(region.size for region in self.regions) + stop - cursor > self.max_memory:
+                        raise ExecutionError("machine memory budget exceeded by mmap commit")
+                    self.map(cursor, stop - cursor, permissions, reservation["label"])
+                cursor = stop
+            self.flush()
+            return
+        if not self.contains(address, size):
+            raise ExecutionError("protect range is not fully mapped")
+        self._protect_mapped(address, size, permissions)
+
+    def unmap(self, address, size):
+        if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or
+                address % PAGE or size % PAGE or address + size >= 1 << 64):
+            raise ExecutionError("invalid unmap range")
+        if self._reservation(address, size) is None:
+            raise ExecutionError("unmap outside an mmap reservation")
+        end = address + size
+        updated, unmapped = [], []
+        for region in self.regions:
+            start, stop = region.address, region.address + region.size
+            if stop <= address or start >= end:
+                updated.append(region)
+                continue
+            first, last = max(start, address), min(stop, end)
+            if start < first:
+                updated.append(Region(start, first - start, region.permissions, region.label))
+            if last < stop:
+                updated.append(Region(last, stop - last, region.permissions, region.label))
+            unmapped.append((first, last - first))
+        for first, length in unmapped:
+            self.uc.mem_unmap(first, length)
+        self.regions = sorted(updated, key=lambda r: r.address)
+        self.flush()
+
+    def read(self, address, size):
+        if not self.contains(address, size, 1):
+            raise ExecutionError(f"read outside readable mapping: {address:#x}+{size:#x}")
+        if not size:
+            return b""
+        return bytes(self.uc.mem_read(address, size))
+
+    def write(self, address, data, *, force=False):
+        data = bytes(data)
+        if not self.contains(address, len(data), 0 if force else 2):
+            raise ExecutionError(f"write outside writable mapping: {address:#x}+{len(data):#x}")
+        if not data:
+            return
+        self.uc.mem_write(address, data)
+        if data and any(r.permissions & 4 and address < r.address + r.size and r.address < address + len(data) for r in self.regions):
+            self.flush()
+
+    def rq(self, address):
+        return struct.unpack("<Q", self.read(address, 8))[0]
+
+    def wq(self, address, value):
+        self.write(address, struct.pack("<Q", value & MASK64))
+
+    def reg(self, index):
+        if not 0 <= index <= 30:
+            raise ArtifactError("AArch64 register index outside x0..x30")
+        return self.uc.reg_read(REGISTERS[index])
+
+    def set_reg(self, index, value):
+        self.uc.reg_write(REGISTERS[index], int(value) & MASK64)
+
+    def cstr(self, address, limit=1024 * 1024):
+        if not address:
+            raise ExecutionError("NULL C string")
+        out = bytearray()
+        while len(out) < limit:
+            at = address + len(out)
+            size = min(limit - len(out), PAGE - at % PAGE)
+            part = self.read(at, size)
+            end = part.find(b"\0")
+            if end >= 0:
+                return bytes(out) + part[:end]
+            out += part
+        raise ExecutionError("unterminated or oversized C string")
+
+    def strn(self, address, size):
+        """Read at most size bytes, stopping before a NUL or a mapping boundary."""
+        if not 0 <= size <= 16 * 1024 * 1024:
+            raise ExecutionError("bounded string size limit")
+        out = bytearray()
+        while len(out) < size:
+            at = address + len(out)
+            count = min(size - len(out), PAGE - at % PAGE)
+            part = self.read(at, count)
+            end = part.find(b"\0")
+            if end >= 0:
+                return bytes(out) + part[:end]
+            out += part
+        return bytes(out)
+
+    def alloc(self, value):
+        if isinstance(value, int) and not 0 <= value <= 16 * 1024 * 1024:
+            raise ExecutionError("allocation resource limit")
+        data = bytes(value) if isinstance(value, int) else bytes(value)
+        if len(data) > 16 * 1024 * 1024:
+            raise ExecutionError("allocation resource limit")
+        n = max(16, (len(data) + 15) & ~15)
+        address = None
+        for i, (ptr, size) in enumerate(self.free_blocks):
+            if size >= n:
+                address = ptr
+                del self.free_blocks[i]
+                if size > n:
+                    self.free_blocks.append((ptr + n, size - n))
+                break
+        if address is None:
+            address = self.heap_next
+            if n > self.heap + self.heap_size - address:
+                raise ExecutionError("harness heap exhausted")
+            self.heap_next += n
+        self.allocations[address] = n
+        self.write(address, data + bytes(n - len(data)))
+        return address
+
+    def alloc_boundary(self, value, label):
+        """Allocate a declared runtime-boundary object whose guest free is audited, not fatal."""
+        if not isinstance(label, str) or not label or len(label) > 128:
+            raise ArtifactError("boundary allocation label must be a bounded string")
+        address = self.alloc(value)
+        self.boundary_allocations[address] = label
+        return address
+
+    def free(self, address):
+        if not address:
+            return
+        if address in self.boundary_allocations:
+            self.event("boundary-free-ignored", address=hex(address), label=self.boundary_allocations[address])
+            return
+        if address not in self.allocations:
+            raise ExecutionError("free of unknown or already freed allocation")
+        data = self.allocations.pop(address)
+        self.free_blocks.append((address, data))
+
+    def event(self, kind, **fields):
+        if len(self.events) >= self.max_events:
+            raise ExecutionError("event budget exceeded")
+        self.events.append({"kind": kind, **fields})
+
+    def substitute(self, kind, **fields):
+        item = {"kind": kind, **fields}
+        self.event("substitution", model=kind, **fields)
+        self.substitutions.append(item)
+
+    def flush(self):
+        self.uc.ctl_flush_tb()
+
+    def stub(self, name, function, *, provenance="ABI model"):
+        if self.stub_next >= self.sentinel:
+            raise ExecutionError("stub pool exhausted")
+        address = self.stub_next
+        self.stub_next += 16
+        # AArch64 BRK triggers UC_HOOK_INTR without per-instruction code-hook
+        # instrumentation. Trace mode still dispatches stubs from _code.
+        if not self.trace:
+            self.write(address, bytes.fromhex("000020d4"), force=True)  # brk #0
+
+        def invoke(machine):
+            machine.event("import", name=name, lr=hex(machine.reg(30)), provenance=provenance)
+            result = function(machine)
+            if result is not None:
+                machine.set_reg(0, result)
+            machine.uc.reg_write(a.UC_ARM64_REG_PC, machine.reg(30))
+
+        self.callbacks[address] = invoke
+        self.flush()
+        return address
+
+    def _watch(self, address):
+        if self.trace or address in self.address_hooks:
+            return
+        def hook(_uc, pc, _size, _user):
+            self._dispatch_address(pc)
+        self.address_hooks[address] = self.uc.hook_add(u.UC_HOOK_CODE, hook, begin=address, end=address)
+
+    def add_probe(self, address, callback):
+        if not self.contains(address, 4, 4):
+            raise ArtifactError("probe target is not executable")
+        self.probes.setdefault(address, []).append(callback)
+        self._watch(address)
+        self.flush()
+
+    def remove_probe(self, address, callback):
+        self.probes[address].remove(callback)
+        if not self.probes[address]:
+            del self.probes[address]
+            handle = self.address_hooks.pop(address, None)
+            if handle is not None:
+                self.uc.hook_del(handle)
+        self.flush()
+
+    def stop(self, message):
+        self.failure = message
+        self.uc.emu_stop()
+
+    def _dispatch_address(self, address):
+        try:
+            if address == self.sentinel:
+                self.uc.emu_stop()
+                return
+            for callback in tuple(self.probes.get(address, ())):
+                callback(self, address)
+                if self.failure or self.uc.reg_read(a.UC_ARM64_REG_PC) != address:
+                    return
+            if address in self.callbacks:
+                self.callbacks[address](self)
+        except Exception as error:
+            self.stop(f"{type(error).__name__}: {error}")
+
+    def _code(self, uc, address, size, _):
+        if address == self.sentinel:
+            uc.emu_stop()
+            return
+        if self.trace:
+            self.instructions += 1
+            self.recent.append((address, self.reg(30)))
+        self._dispatch_address(address)
+
+    def _invalid(self, uc, access, address, size, value, _):
+        self.failure = f"invalid memory access type={access} address={address:#x} size={size} pc={uc.reg_read(a.UC_ARM64_REG_PC):#x}"
+        return False
+
+    def _interrupt(self, uc, number, _):
+        try:
+            if number == 2 and self.syscall is not None:
+                result = self.syscall(self)
+                self.set_reg(0, result)
+                return
+            if number == 7:  # BRK: stubs or harness return sentinel, never a target fallback.
+                pc = uc.reg_read(a.UC_ARM64_REG_PC)
+                if pc == self.sentinel:
+                    uc.emu_stop()
+                    return
+                callback = self.callbacks.get(pc)
+                if callback is None:
+                    self.stop(f"unhandled BRK at pc={pc:#x}")
+                    return
+                callback(self)
+                return
+            self.stop(f"unhandled ARM64 exception {number} pc={uc.reg_read(a.UC_ARM64_REG_PC):#x}")
+        except Exception as error:
+            self.stop(f"{type(error).__name__}: {error}")
+
+    def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None):
+        if not self.contains(address, 4, 4) or address % 4:
+            raise ArtifactError("call entry is not aligned executable memory")
+        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
+            raise ArtifactError("invalid call execution budget")
+        if len(args) > 64:
+            raise ArtifactError("native argument count limit")
+        for index in range(31):
+            self.set_reg(index, 0)
+        self.uc.reg_write(a.UC_ARM64_REG_NZCV, 0)
+        self.uc.reg_write(a.UC_ARM64_REG_FPCR, 0)
+        self.uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
+        for index in range(32):
+            self.uc.reg_write(getattr(a, "UC_ARM64_REG_Q" + str(index)), 0)
+        sp = self.stack + self.stack_size - 0x10000
+        self.uc.reg_write(a.UC_ARM64_REG_SP, sp)
+        self.set_reg(29, sp)
+        self.set_reg(30, self.sentinel)
+        for index, value in enumerate(args):
+            if index < 8:
+                self.set_reg(index, value)
+            else:
+                self.wq(sp + (index - 8) * 8, value)
+        for register, value in (registers or {}).items():
+            self.uc.reg_write(register, value & MASK64)
+        self.failure, self.instructions = None, 0
+        self.recent.clear()
+        start = time.monotonic()
+        event_start = len(self.events)
+        try:
+            self.uc.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000), count=max_instructions)
+        except u.UcError as error:
+            if self.failure is None:
+                self.failure = str(error)
+        pc = self.uc.reg_read(a.UC_ARM64_REG_PC)
+        returned = pc == self.sentinel and self.failure is None
+        if not returned and self.failure is None:
+            self.failure = "instruction budget or timeout reached before return"
+        report = {"ok": returned, "returned": returned, "return_value": hex(self.reg(0)),
+                  "entry": hex(address), "pc": hex(pc),
+                  "instructions": self.instructions if self.trace else None,
+                  "trace_enabled": self.trace,
+                  "seconds": round(time.monotonic() - start, 6), "error": self.failure,
+                  "events": self.events[event_start:], "substitutions": list(self.substitutions),
+                  "environment_complete": False,
+                  "recent": [{"pc": hex(p), "lr": hex(lr)} for p, lr in self.recent]}
+        self.last_report = report
+        if not returned:
+            raise ExecutionError(self.failure, report)
+        return self.reg(0)

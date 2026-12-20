@@ -1,0 +1,396 @@
+import copy
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from stonemu.core.elf import Elf, android_rela
+from stonemu.core.loader import Loader
+from stonemu.core.machine import Machine, PAGE, Region
+from stonemu.android.runtime import Android
+from stonemu.errors import ArtifactError, ExecutionError, Unsupported
+from stonemu.io import child_path, digest, integer, load_json, write_json
+from stonemu.snapshot import capture, restore
+from stonemu.workspace import Workspace, create
+from .fixtures import elf_image, sleb
+
+
+class ElfTests(unittest.TestCase):
+    def test_different_layouts_and_biases(self):
+        for layout, bias in ((0, 0x1000000), (1, 0x60000000), (2, 0x123400000)):
+            with self.subTest(layout=layout):
+                raw, addresses = elf_image(layout=layout)
+                elf = Elf(raw)
+                m = Machine()
+                loader = Loader(m)
+                image = loader.add("main", elf, bias)
+                loader.relocate()
+                self.assertEqual(elf.file_offset(addresses["entry"]), 0x400)
+                self.assertEqual(m.rq(bias + addresses["reloc"]), bias + addresses["entry"])
+                self.assertEqual(m.read(bias + addresses["data"] + 0x2000, 64), bytes(64))
+                self.assertEqual(m.call(image.address("add_one"), [41]), 42)
+                with self.assertRaises(ArtifactError):
+                    loader.relocate()
+
+    def test_multi_library_resolution(self):
+        main, ma = elf_image(imports=["provider"], needed=["dep.so"])
+        dep, da = elf_image(layout=1, export="provider", soname="dep.so", gnu_hash=True)
+        m = Machine()
+        loader = Loader(m)
+        loader.add("main", Elf(main), 0x10000000)
+        provider = loader.add("dep", Elf(dep), 0x20000000)
+        loader.relocate()
+        self.assertEqual(m.rq(0x10000000 + ma["got"]), provider.address("provider"))
+        self.assertEqual(loader.missing_dependencies, [])
+        self.assertEqual(m.call(m.rq(0x10000000 + ma["got"]), [7]), 8)
+
+    def test_strict_unresolved_import_and_data(self):
+        raw, at = elf_image(imports=["unknown"])
+        m = Machine()
+        runtime = Android(m)
+        loader = Loader(m, runtime)
+        loader.add("main", Elf(raw), 0x10000000)
+        loader.relocate()
+        with self.assertRaisesRegex(ExecutionError, "unmodeled import: unknown"):
+            m.call(m.rq(0x10000000 + at["got"]))
+        self.assertFalse(m.last_report["ok"])
+        changed = bytearray(raw)
+        struct.pack_into("<B", changed, 0x1A00 + 24 + 4, 0x11)
+        loader = Loader(Machine(), runtime)
+        loader.add("bad", Elf(bytes(changed)), 0x30000000)
+        with self.assertRaisesRegex(Unsupported, "data symbol"):
+            loader.relocate()
+
+    def test_unsupported_relocation_and_ifunc(self):
+        raw, _ = elf_image(imports=["x"], kind=1033)
+        m = Machine()
+        loader = Loader(m, Android(m))
+        loader.add("x", Elf(raw), 0x10000000)
+        with self.assertRaisesRegex(Unsupported, "1033"):
+            loader.relocate()
+        raw, _ = elf_image(ifunc=True)
+        loader = Loader(Machine())
+        image = loader.add("x", Elf(raw), 0x20000000)
+        with self.assertRaisesRegex(Unsupported, "IFUNC"):
+            image.address("add_one")
+
+    def test_bad_headers_ranges(self):
+        raw, _ = elf_image()
+        for size in (0, 7, 63, 100, 4096):
+            with self.subTest(size=size), self.assertRaises(ArtifactError):
+                Elf(raw[:size])
+        elf = Elf(raw)
+        self.assertFalse(elf.contains(-1, 0))
+        with self.assertRaises(ArtifactError):
+            elf.at(0x2000, -1)
+        with self.assertRaises(ArtifactError):
+            elf.at(0x7000 + 0x2000, 1)
+
+    def test_android_aps2(self):
+        info = 1027
+        packed = b"APS2" + b"".join(sleb(i) for i in (3, 0x1000, 2, 15, 8, info, 42, 1, 8, 8, info, -2))
+        rows = android_rela(packed)
+        self.assertEqual([(r.offset, r.addend) for r in rows], [(0x1008, 42), (0x1010, 42), (0x1018, 40)])
+        for invalid in (b"APS2", packed[:-1], packed + b"\0", b"APS2" + b"\x80" * 11):
+            with self.subTest(raw=invalid), self.assertRaises(ArtifactError):
+                android_rela(invalid)
+
+    def test_symbol_version_matching(self):
+        def versions(raw, at, *, defined):
+            changed = bytearray(raw)
+            names = b"\0provider\0dep.so\0VER_A\0VER_B\0"
+            changed[0x1800:0x1800 + len(names)] = names
+            struct.pack_into("<I", changed, 0x1A00 + 24, 1)
+            tags = [(5, at["data"] + 0x800), (10, len(names)), (6, at["data"] + 0xA00), (11, 24),
+                    (4, at["data"] + 0x600), (14, 10), (0x6FFFFFF0, at["data"] + 0x700)]
+            if defined:
+                tags += [(0x6FFFFFFC, at["data"] + 0x720), (0x6FFFFFFD, 1)]
+                struct.pack_into("<HHHHIII", changed, 0x1720, 1, 0, 2, 1, 0, 20, 0)
+                struct.pack_into("<II", changed, 0x1734, 17, 0)
+                struct.pack_into("<HH", changed, 0x1700, 0, 2)
+            else:
+                tags += [(0x6FFFFFFE, at["data"] + 0x720), (0x6FFFFFFF, 1),
+                         (7, at["data"] + 0xC00), (8, 24), (9, 24)]
+                struct.pack_into("<HHIII", changed, 0x1720, 1, 1, 10, 16, 0)
+                struct.pack_into("<IHHII", changed, 0x1730, 0, 0, 2, 17, 0)
+                struct.pack_into("<HHH", changed, 0x1700, 0, 2, 0)
+                struct.pack_into("<QQq", changed, 0x1C00, at["got"], (1 << 32) | 1026, 0)
+            tags.append((0, 0))
+            struct.pack_into("<QQ", changed, 176 + 32, len(tags) * 16, len(tags) * 16)
+            for i, pair in enumerate(tags):
+                struct.pack_into("<qQ", changed, at["dynamic_offset"] + i * 16, *pair)
+            return bytes(changed)
+        main, ma = elf_image(imports=["provider"], relative=False)
+        dep, da = elf_image(layout=1, export="provider", relative=False)
+        main, dep = Elf(versions(main, ma, defined=False)), Elf(versions(dep, da, defined=True))
+        m = Machine()
+        loader = Loader(m)
+        loader.add("main", main, 0x10000000)
+        image = loader.add("dep", dep, 0x20000000)
+        loader.relocate()
+        self.assertEqual(m.rq(0x10000000 + ma["got"]), image.address("provider"))
+        self.assertIsNone(loader.resolve("provider", version={"name": "VER_B"})[0])
+
+    def test_ifunc_resolver_relocation(self):
+        raw, at = elf_image(imports=["provider"], export="provider", ifunc=True)
+        fixed = bytearray(raw)
+        # Resolver returns absolute target base+0x2300 from an inline literal.
+        fixed[0x400:0x410] = struct.pack("<IIQ", 0x58000040, 0xD65F03C0, 0x10002300)
+        fixed[0x300:0x308] = bytes.fromhex("001c0091c0035fd6")  # add x0,x0,#7; ret
+        m = Machine()
+        loader = Loader(m)
+        loader.add("ifunc", Elf(bytes(fixed)), 0x10000000)
+        loader.relocate()
+        got = m.rq(0x10000000 + at["got"])
+        self.assertEqual(got, 0x10002300)
+        self.assertEqual(m.call(got, [10]), 17)
+        self.assertEqual(loader.resolve("provider")[0], 0x10002300)
+        self.assertEqual(len(loader.ifunc_cache), 1)
+
+    def test_static_tls_relocation_and_initial_image(self):
+        raw, at = elf_image(relative=False, imports=["unused"])
+        changed = bytearray(raw)
+        struct.pack_into("<H", changed, 56, 4)
+        struct.pack_into("<IIQQQQQQ", changed, 64 + 3 * 56, 7, 4, 0x1900,
+                         at["data"] + 0x900, at["data"] + 0x900, 8, 16, 8)
+        changed[0x1900:0x1908] = b"TLSVALUE"
+        struct.pack_into("<QQq", changed, 0x1C00, at["data"] + 0xE00, 1030, 0)
+        m = Machine()
+        loader = Loader(m)
+        image = loader.add("tls", Elf(bytes(changed)), 0x10000000)
+        loader.relocate()
+        self.assertEqual(image.tls_offset, 0x3040)
+        self.assertEqual(m.read(m.tls + 0x3040, 16), b"TLSVALUE" + bytes(8))
+        self.assertEqual(m.rq(0x10000000 + at["data"] + 0xE00), 0x3040)
+
+    def test_relr_bitmap(self):
+        raw, at = elf_image(relative=False)
+        changed = bytearray(raw)
+        tags = [(36, at["data"] + 0xC00), (35, 16), (37, 8), (0, 0)]
+        for i, row in enumerate(tags):
+            struct.pack_into("<qQ", changed, at["dynamic_offset"] + i * 16, *row)
+        struct.pack_into("<QQ", changed, 0x1C00, at["data"] + 0xE00, 0b1011)
+        for off in (0x1E00, 0x1E08, 0x1E18):
+            struct.pack_into("<Q", changed, off, 7)
+        m = Machine()
+        loader = Loader(m)
+        loader.add("relr", Elf(bytes(changed)), 0x10000000)
+        loader.relocate()
+        self.assertEqual([m.rq(0x10000000 + at["data"] + n) for n in (0xE00, 0xE08, 0xE18)], [0x10000007] * 3)
+
+
+class MachineTests(unittest.TestCase):
+    def setUp(self):
+        self.m = Machine()
+        self.m.map(0x100000, 4096, 5, "code")
+
+    def test_timeout_invalid_read_and_bad_branch(self):
+        self.m.write(0x100000, bytes.fromhex("00000014"), force=True)
+        with self.assertRaisesRegex(ExecutionError, "budget|timeout"):
+            self.m.call(0x100000, max_instructions=50)
+        self.m.write(0x100000, bytes.fromhex("000040f9c0035fd6"), force=True)
+        with self.assertRaisesRegex(ExecutionError, "invalid memory"):
+            self.m.call(0x100000, [0x1234])
+        self.m.write(0x100000, bytes.fromhex("00001fd6"), force=True)
+        with self.assertRaisesRegex(ExecutionError, "invalid memory"):
+            self.m.call(0x100000, [0x1234])
+
+    def test_patch_and_probe_flush(self):
+        self.m.write(0x100000, bytes.fromhex("00040091c0035fd6"), force=True)
+        self.assertEqual(self.m.call(0x100000, [4]), 5)
+        seen = []
+        callback = lambda m, address: seen.append(address)
+        self.m.add_probe(0x100000, callback)
+        self.m.write(0x100000, bytes.fromhex("00080091c0035fd6"), force=True)
+        self.assertEqual(self.m.call(0x100000, [4]), 6)
+        self.assertEqual(seen, [0x100000])
+        self.m.remove_probe(0x100000, callback)
+        self.m.call(0x100000)
+        self.assertEqual(len(seen), 1)
+
+    def test_trace_mode_probe_and_report(self):
+        m = Machine(trace=True)
+        m.map(0x100000, 4096, 5, "code")
+        m.write(0x100000, bytes.fromhex("00040091c0035fd6"), force=True)
+        seen = []
+        m.add_probe(0x100000, lambda machine, address: seen.append(address))
+        self.assertEqual(m.call(0x100000, [4], max_instructions=100), 5)
+        self.assertEqual(seen, [0x100000])
+        self.assertTrue(m.last_report["trace_enabled"])
+        self.assertEqual(m.last_report["instructions"], 2)
+        self.assertEqual(len(m.last_report["recent"]), 2)
+
+    def test_bionic_tls_slots_and_thread_fields(self):
+        m = self.m
+        m.configure_thread(4321)
+        self.assertEqual(m.uc.reg_read(__import__("unicorn").arm64_const.UC_ARM64_REG_TPIDR_EL0), m.tls)
+        self.assertEqual(m.rq(m.tls - 8), m.bionic_tls)
+        self.assertEqual(m.rq(m.tls), m.dtv)
+        self.assertEqual(m.rq(m.tls + 8), m.thread)
+        self.assertEqual(m.rq(m.tls + 0x28), 0xF123456789ABCDEF)
+        self.assertEqual(m.rq(m.thread + 0x2F8), m.bionic_tls)
+        self.assertEqual(struct.unpack("<II", m.read(m.thread + 0x10, 8)), (4321, 4321))
+        with self.assertRaises(ArtifactError):
+            m.configure_thread(-1)
+
+    def test_sparse_mmap_reservation_commit_protect_unmap(self):
+        m = Machine()
+        base = m.mmap_anonymous(0x210000000, 0)
+        self.assertFalse(m.contains(base, 0x1000))
+        m.protect(base, 0x2000, 0)  # no-op on a PROT_NONE reservation
+        self.assertFalse(m.contains(base, PAGE))
+        m.protect(base, 0x2000, 3)
+        self.assertTrue(m.contains(base, 0x2000, 3))
+        self.assertFalse(m.contains(base + 0x2000, PAGE))
+        m.write(base, b"mmap")
+        self.assertEqual(m.read(base, 4), b"mmap")
+        m.protect(base, 0x2000, 1)
+        self.assertEqual(m.read(base, 4), b"mmap")
+        with self.assertRaises(ExecutionError):
+            m.write(base, b"x")
+        m.unmap(base, PAGE)
+        self.assertFalse(m.contains(base, PAGE))
+        self.assertTrue(m.contains(base + PAGE, PAGE, 1))
+        with self.assertRaises(ExecutionError):
+            m.unmap(0x100000, PAGE)
+
+    def test_heap_and_permissions(self):
+        ptr = self.m.alloc(b"hello\0")
+        self.assertEqual(self.m.cstr(ptr), b"hello")
+        self.m.free(ptr)
+        with self.assertRaises(ExecutionError):
+            self.m.free(ptr)
+        self.assertEqual(self.m.alloc(6), ptr)
+        with self.assertRaises(ExecutionError):
+            self.m.alloc(1 << 40)
+        with self.assertRaises(ExecutionError):
+            self.m.write(0x100000, b"x")
+        with self.assertRaises(ArtifactError):
+            self.m.map(0x100000, 4096, 3, "collision")
+
+
+class BundleTests(unittest.TestCase):
+    def test_java_model_workspace_identity(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            root = Path(temp)
+            source = root / "fixture.so"
+            source.write_bytes(elf_image()[0])
+            model = root / "java.json"
+            model.write_text(json.dumps({"schema": 1, "source": "test model",
+                "objects": {"loader": {"class": "java/lang/ClassLoader"}}, "methods": []}), encoding="utf-8")
+            directory = root / "with-java"
+            create(directory, source, java_model=model)
+            work = Workspace(directory)
+            self.assertEqual(work.java_model["document"]["source"], "test model")
+            (directory / "java-model.json").write_text('{"schema":1}', encoding="utf-8")
+            with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+                Workspace(directory)
+
+    def test_workspace_vfs_file_identity_and_conflicts(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            root = Path(temp)
+            source = root / "test.so"
+            source.write_bytes(elf_image()[0])
+            payload = b"PK\x05\x06" + bytes(18) + b"workspace-vfs"
+            host = root / "base.bin"
+            host.write_bytes(payload)
+            directory = root / "work"
+            create(directory, source, vfs_files=[("/data/app/demo/base.apk", host)])
+            work = Workspace(directory)
+            self.assertEqual(work.vfs_files[0]["path"], "/data/app/demo/base.apk")
+            self.assertEqual(work.vfs_files[0]["sha256"], digest(payload))
+            _, android, _ = work.build(environment={"files": {}})
+            self.assertEqual(bytes(android.files["/data/app/demo/base.apk"]["content"]), payload)
+            self.assertIn("/data/app/demo", android.directories)
+            with self.assertRaises(ArtifactError):
+                create(root / "dup", source, vfs_files=[("/a", host), ("/a", host)])
+            with self.assertRaisesRegex(ArtifactError, "both environment and workspace"):
+                work.build(environment={"files": {"/data/app/demo/base.apk": {"text": "x"}}})
+            artifact = directory / work.doc["vfs_files"][0]["file"]
+            artifact.write_bytes(payload + b"\0")
+            with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+                Workspace(directory)
+
+    def test_workspace_identity(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            root = Path(temp)
+            source = root / "test.so"
+            raw, _ = elf_image()
+            source.write_bytes(raw)
+            directory = root / "work"
+            create(directory, source)
+            work = Workspace(directory)
+            m, _, loader = work.build()
+            self.assertEqual(m.call(loader.images["primary"].address("add_one"), [8]), 9)
+            artifact = directory / work.doc["images"][0]["file"]
+            artifact.write_bytes(raw[:-1])
+            with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+                Workspace(directory)
+
+    def test_snapshot_identity_permissions_fixups_and_corruption(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            m = Machine()
+            loader = Loader(m)
+            raw, at = elf_image()
+            loader.add("main", Elf(raw), 0x10000000)
+            loader.relocate()
+            m.map(0x60000000, 4096, 3, "captured")
+            m.wq(0x60000000, 123)
+            directory = Path(temp) / "snap"
+            capture(directory, loader, [m.regions[-1]], provenance="synthetic fixture")
+            fresh = Machine()
+            target = Loader(fresh)
+            target.add("main", Elf(raw), 0x10000000)
+            target.relocate()
+            with self.assertRaisesRegex(ArtifactError, "unverified"):
+                restore(directory / "manifest.json", target)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            manifest["regions"][0]["fixups"] = [{"offset": 0, "expected": 123, "value": 456, "reason": "test known pointer fixup"}]
+            (directory / "manifest.json").write_text(json.dumps(manifest))
+            restore(directory / "manifest.json", target, allow_unverified=True)
+            self.assertEqual(fresh.rq(0x60000000), 456)
+            other = Loader(Machine())
+            other.add("main", Elf(raw), 0x20000000)
+            with self.assertRaisesRegex(ArtifactError, "mismatch"):
+                restore(directory / "manifest.json", other, allow_unverified=True)
+            (directory / "region-0000.bin").write_bytes(bytes(4096))
+            other = Loader(Machine())
+            other.add("main", Elf(raw), 0x10000000)
+            with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+                restore(directory / "manifest.json", other, allow_unverified=True)
+
+    def test_path_json_and_integers(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            path = Path(temp) / "sample.json"
+            path.write_text('{"a":1,"a":2}')
+            with self.assertRaises(ArtifactError):
+                load_json(path)
+            with self.assertRaises(ArtifactError):
+                child_path(temp, "../escape")
+            with self.assertRaises(FileExistsError):
+                write_json(path, {})
+        for invalid in (None, True, -1, 1 << 64, "nope"):
+            with self.subTest(value=invalid), self.assertRaises(ArtifactError):
+                integer(invalid)
+
+    def test_snapshot_elf_overlay_and_preflight(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            raw, at = elf_image()
+            first = Loader(Machine())
+            first.add("main", Elf(raw), 0x10000000)
+            first.relocate()
+            address = 0x10000000 + at["reloc"]
+            first.machine.wq(address, 0x12345678)
+            directory = Path(temp) / "snap"
+            capture(directory, first, [Region(address, 8, 3, "segment-bounded overlay")], provenance="test ELF overlay")
+            second = Loader(Machine())
+            second.add("main", Elf(raw), 0x10000000)
+            second.relocate()
+            restore(directory / "manifest.json", second, allow_unverified=True)
+            self.assertEqual(second.machine.rq(address), 0x12345678)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            manifest["regions"][0]["permissions"] = 7
+            (directory / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ArtifactError, "permissions"):
+                restore(directory / "manifest.json", second, allow_unverified=True)

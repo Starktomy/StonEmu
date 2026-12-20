@@ -1,0 +1,154 @@
+# 分层、严格性与限制
+
+## 地址与身份
+
+- **file offset** 是文件内偏移。
+- **ELF VA** 来自 `p_vaddr`、动态表和符号值。在命令/适配文件里 `rva` 指此值，
+  并不要求最小 `PT_LOAD` 的 VA 为零。
+- **runtime VA** 等于 `load bias + ELF VA`。工作区 `base` 保存 load bias。
+- 字节码 VM 的 `offset` / `data_base` 是 **整个 dump 的 file offset**，包含 magic 前缀。
+
+`Elf.file_offset()` 只允许有唯一文件映射的地址。BSS 不能冒充文件字节读取。
+ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按旧大小寻找动态段。
+工件的 SHA256 和长度每次加载重验。适配文件还核对关键函数/解码逻辑的原始字节。
+
+## 文件职责
+
+| 文件 | 职责 |
+|---|---|
+| `core/elf.py` | 有界 ELF、动态符号、RELA / APS2 / RELR 解析 |
+| `core/loader.py` | `PT_LOAD`、多库符号、重定位、依赖构造函数顺序 |
+| `core/machine.py` | Unicorn、内存、堆、ABI 调用、探针、报告、执行上限 |
+| `android/runtime.py` | 显式 Android/bionic 环境模型，不使用宿主文件或网络 |
+| `android/formatting.py` | printf 子集、AAPCS64 GP/FP 变参读取 |
+| `android/jni.py` | JNI table、对象/字符串/数组、Java 方法边界、条件参数分派、`call_native` |
+| `android/javamodel.py` | 声明式 Java 对象/方法/`when` 条件 schema 与校验 |
+| `vm/module.py` | 已知格式 VM 容器、提取、符号/hash 关联和 expanded 候选 |
+| `vm/handlers.py` | 分发表候选、已确认表解码、字节签名及步长元数据 |
+| `vm/runner.py` | 在真实原生 handlers 间运行 VM；不克隆 Python opcode 语义 |
+| `profile.py` / `adapters/*.json` | 绑定 ELF 哈希的构建约定与来源 |
+| `snapshot.py` | 快照准备、恢复、capture API 和旧 manifest 转换 |
+| `workspace.py` | 便携工件 bundle、配置、哈希绑定 VFS 文件、独立构建机器 |
+| `probes.py` | 有界 PC 探针、输入 buffer、显式 VM 边界提供者 |
+| `runtime_hooks.py` | adapter 声明式冷启动边界：handler 字节签名、vreg 改写、分支归一、VFS 视图切换 |
+| `runtime_patches.py` | adapter 声明的按库 SHA256/精确字节校验的内存代码补丁与替代审计 |
+| `reversing.py` | 通用 ELF/AArch64 逆向：字符串、原生反汇编、xref、wildcard 扫描、构建差分、报告摘要 |
+| `verify_artifacts.py` | 按工作区回归数据执行原始 handler 整数/状态差分验证 |
+
+## 四条运行路径
+
+1. **冷启动诊断**：装载/重定位 → 构造函数 → 可选 JNI_OnLoad。缺依赖就报告。
+   没有 ART、App framework、完整文件系统、信号处理器或工作线程调度器。
+2. **快照函数探针**：相同哈希/基址的 ELF → 明确映射的快照 → 从已知 native 入口调用。
+   不是任意线程寄存器/Android 进程的透明恢复。
+3. **expanded VM 探针**：目标 ELF → 该构建 handler 表与约定 → runtime dump → 原始
+   handler 执行。未知 helper、间接边界、opcode 均停止。
+4. **JNI 边界调用**：构造函数/JNI_OnLoad → 按声明式计划调用已注册 native。参数按签名
+   编码为 Java 字符串/命名对象/包装类型/Object 数组等；返回对象与 pending exception
+   按类/字段汇总。`Jni.call_native` 是同一能力的 Python API，CLI 为 `jni-call`。
+
+compact VM 模块可发现、解析和关联，但**尚未实现通用 compact → expanded 构建器**。
+需要 runtime expanded 工件，或通过真实初始化路径让目标库构造运行态模块。
+
+## 报告的含义
+
+- `ok=true` / `returned=true` 仅表示调用到达研究 harness 的返回哨兵，未超出预算。
+- `environment_complete=false` 不因返回成功而改变；有 pending exception 也不等于 native
+  执行失败，二者分开记录在 `calls[].jni`。
+- `events` 记录 import、constructor、PC probe、Java 调用、延迟线程及明确替代。
+- `substitutions` 记录环境/VM callback 替代；`loader.bindings` 列出每个导入提供者，
+  包括使用 Python ABI 模型而非实际配套库的内存/字符串函数。
+- `recent` 和 `instructions` 只在 `--trace` 时采集（逐指令钩子开销高）；报告用
+  `trace_enabled` 明确区分。非 trace 模式用 BRK stub 与按地址探针。
+- `deferred_threads` 列出单线程模型下只排队、未执行的 `pthread_create` worker。
+- 同一机器连续调用会保留所有历史替代，防止初始化时替代在后续报告中消失。
+
+未知导入绑定到 **执行时 trap**，允许研究不经过该导入的纯函数；并不代表依赖完整。
+未知数据符号不能绑定到代码 trap，直接拒绝重定位。未定义 weak symbol 按 ELF 规则取零，
+与“未知强符号返回零”明确区分。
+
+## 环境模型而非真实 Android
+
+时间、clock、PID/UID、属性、auxv、伪随机、`getrlimit/setrlimit` 的显式 `rlimits` 表、
+文件和 Java 回调均来自 manifest 或显式 provider。`random/rand/lrand48/arc4random_buf`
+只有在环境显式覆盖或缺少真实库提供者时才落到 Python 确定性模型；示例环境未覆盖它们时
+绑定到真实 `libc.so`。`getrandom` 等 syscall 仍由环境 PRNG 提供可重放实验熵，
+**不是 bionic CSPRNG 或真实设备同分布实现**。
+
+`malloc/calloc/realloc` 在示例环境绑定真实 API33 `libc.so` 的 Scudo；Scudo 在 Unicorn 中
+缺少 AArch64 TBI 数据访问，adapter 通过 `runtime_library_patches` 对库 SHA256 和 24 条
+精确字节校验后，把内部 chunk header tag 的 ORR 指令在内存中替换为 `ADD #0`，并记录
+`runtime-code-patch`。`mmap` 支持预留区内的 `MAP_FIXED` 匿名提交和 `madvise` 匿名页
+丢弃/惰性释放模型，仍不等价真实 Linux 内存管理。`free` 是显式 guard：`alloc_boundary`/
+harness 分配记审计事件并忽略，位于 mmap 预留区的真实分配指针尾调用解析到的真实 `free`；
+越过该边界或未知/已释放模型堆指针仍立即停止。
+
+环境 JSON 可用可选 `mmap` 对象显式声明匿名 mmap 起始地址 `base` 与上限 `limit`
+（须页对齐且 `0 < base < limit`），用于重放显式地址布局；缺省保持 harness 默认范围。
+`Machine.call(event_budget=N)` 可把单次调用的总事件预算限定为调用前事件数加 `N`，
+结束后恢复原上限，用于确定性停止后台执行而不依赖宿主机 wall-clock。
+zlib 使用宿主 Python zlib，报告为替代；兼容解压不保证不同 zlib 版本压缩产物相同。
+`dlsym` 找不到符号时返回 NULL 并设置可读取的 `dlerror` 文本，同时记录
+`dlsym-missing`；这不是“未知导入返回零”——直接 ELF 强导入仍绑定执行时 trap。
+
+文件操作只见 manifest 中的 VFS，绝不打开宿主同名路径。目录支持的 syscall 包括
+`openat(O_DIRECTORY)`、`getdents64`、`fstat`、目录 `lseek(fd,0,SEEK_SET)` 回卷、
+`mkdirat`、`renameat`、`unlinkat`、`fchmodat`、`newfstatat`、`faccessat`；目录内容由
+声明目录与文件集合派生，没有 inode/链接计数/时间戳更新语义。工作区可通过
+`--vfs-file VFS_PATH=HOST_PATH` 把大文件（例如真实的 `base.apk`）按 SHA256 复制并绑定到
+VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进行且 `lseek` 上界跟随
+文件长度，写入仍受 16 MiB VFS 写入预算限制。真实 APK 的 ZIP EOCD/中央目录解析依赖
+这个大于 16 MiB 的 `lseek` 能力。
+
+`prctl` 仅建模显式选项：`PR_SET_NAME`/`PR_GET_NAME`、`PR_GET_DUMPABLE`、
+`PR_SET_DUMPABLE`、`PR_SET_NO_NEW_PRIVS`、`PR_GET_NO_NEW_PRIVS` 和 Android 匿名 VMA
+命名 `PR_SET_VMA(0x53564d41)`（记录 `prctl-vma-name`）；其他选项停止。
+网络 syscall、socket、DNS、未建模信号默认失败。`clone` 无调度器时失败；单线程同步
+模型必须显式开启。`pthread_create` 在单线程模型下只登记 `deferred-threads` 并返回成功
+句柄，**不执行 worker**。`alloc_boundary` 用于显式运行时边界对象；在无真实 `free`
+提供者或模型堆场景下，guest `free` 会记录 `boundary-free-ignored` 而不释放；普通未知/
+重复 free 仍立即停止。真实 `libc` 分配器模式下，边界对象仍由上述 guard 审计忽略，
+真实 mmap 分配指针交给真实 `free`。
+
+Java 方法需按 class/name/descriptor/static 注册；JNI 对象生命周期是研究会话持有，
+不是 ART 引用计数/垃圾回收。未注册 Java 方法、非虚调用/critical API 等未建模 slot 会停止。
+`--java-model` 的命名对象/方法动作是显式边界，独立计划调用之间清空 pending exception
+会写入 `jni-plan` 事件。
+
+adapter 可声明 `runtime_hooks`（带 handler RVA、原始字节证据、模块 header magic/total、
+vreg 匹配/替换、来源说明）。hook 在计划调用显式给出 `activate_runtime_hooks` 前不安装，
+激活后记录 `runtime-hooks-activate`，实际改写记入 `substitutions`。模块定位以当前 VPC
+减去声明 offset 候选并校验候选地址的 header magic/total，避免同一内存存在多份残留/
+已释放模块副本时选错基址。provider 可声明 VM helper 边界（handler RVA、原始字节、
+模块 header magic/total、参数/结果 vreg）；具体应答只来自环境 JSON 的
+`vm_helper_responses`，命中时写入结果 vreg 并记录 `vm-helper-response` 替代，
+未声明 provider 或重复/非法应答直接拒绝。环境可选 `entropy` 块按 `op`（`random`/`rand`/
+`lrand48`/`srandom`/`srand`/`srand48`/`arc4random_buf`/`getrandom`）、可选调用点 `lr`、
+可选 `skip` 及有序 `values` 提供外部确定性熵流；命中时记录 `entropy-stream`，跳过
+前缀记 `entropy-stream-skip`，规则耗尽或缓冲长度不匹配立即停止。
+
+真实 `libdl.so` 的代码可执行，但它依赖的 `__loader_*` 在 `ld-android.so` 中是占位
+`bti c; brk #0x100`，因此这些符号通过 `runtime_import_overrides` 显式绑定到运行时
+模型：`__loader_shared_globals` 提供合成的 auxv/StaticTlsLayout 共享区，
+`__loader_dlopen/dlsym/dlvsym/dlerror/dlclose/dladdr` 调用的仍是 manifest 镜像/声明式
+VFS 范围（无真实 linker namespace），`__loader_dl_iterate_phdr`、`__loader_cfi_fail`
+及 namespace 管理函数若被调用立即停止。`dladdr` 根据已装载镜像范围和符号表填写
+`Dl_info` 并记录 `dladdr` 替代；这不是完整 Android linker 语义。
+环境可用 `model_libraries` 将 soname 映射到已建模符号列表，形成无真实 ELF 的模型库句柄；
+`dlsym` 对模型库句柄只返回该库声明的符号，未声明符号仍是 `dlsym-missing`。内建的
+`libandroid.so` 模型只覆盖 `ALooper_*` 与 `ASensor*` 的最小显式桩。
+
+当前页权限按 `PT_LOAD` 页合并，支持 VERSYM/VERDEF/VERNEED 名称匹配与隐藏版本筛选、
+静态 `PT_TLS` 布局和 `R_AARCH64_TLS_TPREL64`、bionic AArch64 GNU IFUNC resolver ABI、
+延迟 `GLOB_DAT/JUMP_SLOT` 解析，以及与 bionic 布局一致的 TLS/TCB/DTV harness 槽位。
+不实现完整 linker namespace、COPY relocation、动态加载模块 TLS、动态 unload 或完整
+Android linker 语义；导入解析顺序为 manifest 加载顺序，不得据此宣称与 Android 完全一致。
+
+## 明确未验证
+
+没有新版实物对照、完整 VM 浮点等价、全链真实捕获差分、完整 Android 冷启动、
+真实 ART/DEX 行为或任意旧云快照直接运行。合成环境与声明式 Java 边界下可以跑通
+构造函数、`JNI_OnLoad` 和公开命令，但这仍是 native 返回，不能证明真机初始化、
+签名内容或协议正确；延迟 worker 不执行。当前只有一个构建经过实测，跨版本能力仅为
+架构层面的可替换工件/适配/模型设计，未经第二套新版工件验证。没有新增生产请求，
+也不包含真实设备访问。

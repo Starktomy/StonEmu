@@ -1,0 +1,1238 @@
+"""Explicit single-thread Android/bionic boundary models. No host filesystem/network.
+
+These are declared environment substitutions, not a real Android system.
+"""
+from __future__ import annotations
+
+import posixpath
+import random
+import re
+import struct
+import zlib
+
+from ..errors import ArtifactError, ExecutionError, Unsupported
+from ..io import integer
+from .formatting import Arguments, render
+
+
+class Android:
+    def __init__(self, machine, environment=None):
+        self.m = machine
+        self.env = dict(environment or {})
+        self.seed = self.env.get("seed", 0)
+        self.rng = random.Random(self.seed)
+        self.now = self.env.get("wall_time_ns", 0)
+        self.pid = self.env.get("pid", 1000)
+        self.uid = self.env.get("uid", 1000)
+        if any(type(v) is not int or v < 0 or v >= 1 << 63 for v in (self.seed, self.now, self.pid, self.uid)):
+            raise ArtifactError("invalid explicit environment integers")
+        if self.pid >= 1 << 31:
+            raise ArtifactError("explicit pid must fit the bionic signed cached-pid field")
+        self.ifunc_hwcap = integer(self.env.get("ifunc_hwcap", 0), "ifunc hwcap")
+        self.ifunc_hwcap2 = integer(self.env.get("ifunc_hwcap2", 0), "ifunc hwcap2")
+        self.ifunc_hwcap_source = self.env.get("ifunc_hwcap_source", "explicit default zero (generic resolver selection)")
+        if not isinstance(self.ifunc_hwcap_source, str) or not self.ifunc_hwcap_source:
+            raise ArtifactError("ifunc hwcap source must be a nonempty string")
+        self.cpus = integer(self.env.get("cpus", 1), "cpus", maximum=1024)
+        if self.cpus < 1:
+            raise ArtifactError("explicit cpus must be positive")
+        machine.configure_thread(self.pid)
+        self.props = dict(self.env.get("properties", {}))
+        if any(not isinstance(k, str) or not isinstance(v, str) or "\0" in k + v for k, v in self.props.items()):
+            raise ArtifactError("properties must be NUL-free string pairs")
+        self.auxv = {integer(k, "auxv key"): integer(v, "auxv value") for k, v in self.env.get("auxv", {}).items()}
+        self.clocks = {integer(k, "clock id"): integer(v, "clock nanoseconds", maximum=(1 << 63) - 1)
+                       for k, v in self.env.get("clocks_ns", {}).items()}
+        self.generic_models = self.env.get("imports", {})
+        if not isinstance(self.generic_models, dict) or len(self.generic_models) > 4096:
+            raise ArtifactError("invalid explicit import models")
+        self.files = {}
+        self.directories = {"/"}
+        directories = self.env.get("directories", [])
+        if not isinstance(directories, list) or len(directories) > 4096 or any(
+                not isinstance(path, str) or not path.startswith("/") or "\0" in path for path in directories):
+            raise ArtifactError("VFS directories need absolute path strings")
+        for path in directories:
+            normalized = posixpath.normpath(path)
+            if not normalized.startswith("/") or normalized != path:
+                raise ArtifactError("VFS directory path must be normalized absolute: " + path)
+            current = normalized
+            while current not in self.directories:
+                self.directories.add(current)
+                if current == "/":
+                    break
+                current = posixpath.dirname(current)
+        files = self.env.get("files", {})
+        if not isinstance(files, dict) or len(files) > 4096:
+            raise ArtifactError("VFS files need a bounded dictionary")
+        for path, value in files.items():
+            if not isinstance(value, dict):
+                raise ArtifactError("VFS files need content descriptors")
+            content = bytes.fromhex(value["hex"]) if "hex" in value else value.get("text", "").encode()
+            if len(content) > 16 * 1024 * 1024:
+                raise ArtifactError("VFS initial file budget")
+            self.add_file(path, content, mtime=int(value.get("mtime", self.now // 10**9)),
+                          mode=int(value.get("mode", 0o100600)))
+        self.fds = {}
+        self.next_fd = 10
+        self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
+        self.symbols, self.functions = {}, {}
+        self.tls_keys = {}
+        self.zstreams = {}
+        self.dladdr_names = {}
+        self.shared_globals = None
+        self.dlerror_text = None
+        self.sigactions = {}
+        self.sigmask = 0
+        self.altstack = bytes(24)
+        self.thread_name = b""
+        self.deferred_threads = []
+        self.jni = None
+        self.loader = None
+        self._install()
+        overrides = self.env.get("runtime_import_overrides", [])
+        if not isinstance(overrides, list) or len(overrides) > 256 or any(not isinstance(name, str) or name not in self.functions for name in overrides):
+            raise ArtifactError("runtime_import_overrides must list explicitly modeled import names")
+        self.runtime_import_overrides = frozenset(overrides)
+        machine.syscall = self.syscall
+
+    def add_file(self, path, content, *, mtime=None, mode=0o100644):
+        """Register one hash-bound workspace/inline VFS file; large read-only files allowed."""
+        if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+            raise ArtifactError("VFS file path must be a bounded absolute string")
+        if posixpath.normpath(path) != path or path == "/":
+            raise ArtifactError("VFS file path must be normalized absolute: " + path)
+        if not isinstance(content, (bytes, bytearray)):
+            raise ArtifactError("VFS file content must be bytes")
+        if len(content) > 512 * 1024 * 1024:
+            raise ArtifactError("VFS file budget exceeded")
+        if type(mode) is not int or not 0 <= mode <= 0o7777 + 0o170000:
+            raise ArtifactError("VFS file mode out of range")
+        if mtime is None:
+            mtime = self.now // 10**9
+        if type(mtime) is not int:
+            raise ArtifactError("VFS file mtime must be an integer")
+        current = posixpath.dirname(path)
+        while current not in self.directories:
+            self.directories.add(current)
+            if current == "/":
+                break
+            current = posixpath.dirname(current)
+        self.files[path] = {"content": bytearray(content), "mtime": mtime, "mode": mode}
+
+    def resolve(self, name):
+        if name in self.generic_models and name not in self.symbols:
+            model = self.generic_models[name]
+            if not isinstance(model, dict) or model.get("kind") != "constant" or not model.get("source"):
+                raise ArtifactError("explicit import model needs kind=constant, value and source: " + name)
+            value = integer(model.get("value"), "import constant")
+            def invoke(m):
+                m.substitute("import-constant", name=name, source=model["source"], value=hex(value))
+                return value
+            self.symbols[name] = self.m.stub(name, invoke, provenance="explicit manifest import override")
+        if name in self.symbols:
+            return self.symbols[name]
+        if name not in self.functions:
+            return None
+        if name not in self.symbols:
+            self.symbols[name] = self.m.stub(name, self.functions[name], provenance="explicit Android ABI model")
+        return self.symbols[name]
+
+    def unresolved(self, name):
+        key = "unresolved:" + name
+        if key not in self.symbols:
+            def fail(m):
+                raise Unsupported("unmodeled import: " + name)
+            self.symbols[key] = self.m.stub(key, fail, provenance="strict unresolved import trap")
+        return self.symbols[key]
+
+    def _sub(self, name, function):
+        def invoke(m):
+            m.substitute(name, source="manifest.environment / deterministic single-thread model")
+            return function(m)
+        self.functions[name] = invoke
+
+    def error(self, code):
+        self.m.write(self.errno, struct.pack("<i", code))
+        return -1
+
+    def _install(self):
+        f, m = self.functions, self.m
+        f["__errno"] = lambda m: self.errno
+        f["malloc"] = lambda m: m.alloc(m.reg(0))
+        f["free"] = lambda m: m.free(m.reg(0))
+        f["calloc"] = lambda m: m.alloc(m.reg(0) * m.reg(1))
+
+        def realloc(m):
+            old, size = m.reg(0), m.reg(1)
+            if old and old not in m.allocations:
+                raise ExecutionError("realloc unknown allocation")
+            if not size:
+                m.free(old)
+                return 0
+            new = m.alloc(size)
+            if old:
+                m.write(new, m.read(old, min(size, m.allocations[old])))
+                m.free(old)
+            return new
+        f["realloc"] = realloc
+
+        def copy(m):
+            n = m.reg(2)
+            if n > 16 * 1024 * 1024:
+                raise ExecutionError("memcpy size limit")
+            m.write(m.reg(0), m.read(m.reg(1), n))
+            return m.reg(0)
+
+        def fill(m):
+            n = m.reg(2)
+            if n > 16 * 1024 * 1024:
+                raise ExecutionError("memset size limit")
+            m.write(m.reg(0), bytes([m.reg(1) & 255]) * n)
+            return m.reg(0)
+        f.update(memcpy=copy, memmove=copy, memset=fill)
+        def memcmp(m):
+            if m.reg(2) > 16 * 1024 * 1024:
+                raise ExecutionError("memcmp size limit")
+            return compare(m.read(m.reg(0), m.reg(2)), m.read(m.reg(1), m.reg(2)))
+        f["memcmp"] = memcmp
+        f["strlen"] = lambda m: len(m.cstr(m.reg(0)))
+
+        def string_copy(m, bounded=False, append=False):
+            dest = m.reg(0)
+            if append:
+                dest += len(m.cstr(dest))
+            data = m.strn(m.reg(1), m.reg(2)) if bounded else m.cstr(m.reg(1))
+            if bounded:
+                n = m.reg(2)
+                if n > 1024 * 1024:
+                    raise ExecutionError("strncpy size budget")
+                data = data[:n]
+                data = data + (b"\0" if append else bytes(max(0, n - len(data))))
+            else:
+                data += b"\0"
+            m.write(dest, data)
+            return m.reg(0)
+        for name, bounded, append in (("strcpy", False, False), ("strncpy", True, False), ("strcat", False, True), ("strncat", True, True)):
+            f[name] = lambda m, bounded=bounded, append=append: string_copy(m, bounded, append)
+        f["strdup"] = lambda m: m.alloc(m.cstr(m.reg(0)) + b"\0")
+        f["strndup"] = lambda m: m.alloc(m.strn(m.reg(0), m.reg(1)) + b"\0")
+        for name in ("strcmp", "strncmp", "strcasecmp", "strncasecmp"):
+            def cmp(m, name=name):
+                bounded = name in ("strncmp", "strncasecmp")
+                left = m.strn(m.reg(0), m.reg(2)) if bounded else m.cstr(m.reg(0))
+                right = m.strn(m.reg(1), m.reg(2)) if bounded else m.cstr(m.reg(1))
+                if "casecmp" in name:
+                    left, right = left.lower(), right.lower()
+                if name in ("strncmp", "strncasecmp"):
+                    left, right = left[:m.reg(2)], right[:m.reg(2)]
+                return compare(left, right)
+            f[name] = cmp
+        for name in ("strchr", "strrchr", "strstr", "strcasestr"):
+            def find(m, name=name):
+                haystack = m.cstr(m.reg(0))
+                needle = bytes([m.reg(1) & 255]) if name in ("strchr", "strrchr") else m.cstr(m.reg(1))
+                if name == "strcasestr":
+                    haystack, needle = haystack.lower(), needle.lower()
+                if name in ("strchr", "strrchr"):
+                    haystack += b"\0"
+                index = haystack.rfind(needle) if name == "strrchr" else haystack.find(needle)
+                return 0 if index < 0 else m.reg(0) + index
+            f[name] = find
+
+        for name in ("atoi", "atol", "atoll", "strtol", "strtoul", "strtoull"):
+            f[name] = lambda m, name=name: self._strtol(m, name)
+        for name in ("snprintf", "sprintf", "vsnprintf", "__vsnprintf_chk", "__vsprintf_chk"):
+            f[name] = lambda m, name=name: self._printf(m, name)
+        for alias, target in (("__memcpy_chk", "memcpy"), ("__memset_chk", "memset"),
+                              ("__strcpy_chk", "strcpy"), ("__strcat_chk", "strcat"),
+                              ("__strlen_chk", "strlen"), ("__strchr_chk", "strchr"), ("__strrchr_chk", "strrchr")):
+            def checked(m, alias=alias, target=target):
+                if alias in ("__memcpy_chk", "__memset_chk") and m.reg(2) > m.reg(3):
+                    raise ExecutionError("fortify memory size exceeded")
+                if alias in ("__strcpy_chk", "__strcat_chk"):
+                    needed = len(m.cstr(m.reg(1))) + 1 + (len(m.cstr(m.reg(0))) if target == "strcat" else 0)
+                    if needed > m.reg(2):
+                        raise ExecutionError("fortify string size exceeded")
+                if alias == "__strlen_chk" and len(m.strn(m.reg(0), m.reg(1))) == m.reg(1):
+                    raise ExecutionError("fortify strlen bound")
+                if alias in ("__strchr_chk", "__strrchr_chk"):
+                    size, character = m.reg(1), m.reg(2)
+                    if len(m.strn(m.reg(0), size)) == size:
+                        raise ExecutionError("fortify strchr bound")
+                    m.set_reg(1, character)
+                return f[target](m)
+            f[alias] = checked
+        self._sub("getpid", lambda m: self.pid)
+        self._sub("gettid", lambda m: self.pid)
+        self._sub("getuid", lambda m: self.uid)
+        self._sub("gettimeofday", lambda m: self._gettimeofday(m.reg(0), m.reg(1)))
+        self._sub("clock_gettime", lambda m: self._clock(m.reg(0), m.reg(1)))
+        self._sub("getauxval", self._auxval)
+        self._sub("time", lambda m: self._time_seconds(m.reg(0)))
+        for name in ("random", "rand", "lrand48"):
+            self._sub(name, lambda m: self.rng.getrandbits(31))
+        for name in ("srandom", "srand", "srand48"):
+            self._sub(name, lambda m: self.rng.seed(m.reg(0)))
+
+        def arc4(m):
+            n = m.reg(1)
+            if n > 16 * 1024 * 1024:
+                raise ExecutionError("entropy buffer limit")
+            m.write(m.reg(0), bytes(self.rng.randrange(256) for _ in range(n)))
+        self._sub("arc4random_buf", arc4)
+        self._sub("__system_property_get", self._property)
+        self._sub("open", lambda m: self._open(self._vfs_path(m, m.reg(0)), m.reg(1)))
+        self._sub("__open_2", lambda m: self._open(self._vfs_path(m, m.reg(0)), m.reg(1)))
+        self._sub("read", lambda m: self._read(m.reg(0), m.reg(1), m.reg(2)))
+        def read_chk(m):
+            if m.reg(2) > m.reg(3):
+                raise ExecutionError("fortify read bound")
+            return self._read(m.reg(0), m.reg(1), m.reg(2))
+        self._sub("__read_chk", read_chk)
+        self._sub("write", lambda m: self._write(m.reg(0), m.reg(1), m.reg(2)))
+        self._sub("close", lambda m: self._close(m.reg(0)))
+        self._sub("access", lambda m: 0 if self._vfs_path(m, m.reg(0)) in self.files or self._vfs_path(m, m.reg(0)) in self.directories else self.error(2))
+        self._sub("stat", lambda m: self._stat(m.cstr(m.reg(0)).decode(), m.reg(1)))
+        self._sub("fstat", lambda m: self._stat_record(self.fds[m.reg(0)]["file"], m.reg(1)) if m.reg(0) in self.fds else self.error(9))
+        self._sub("fopen", self._fopen)
+        self._sub("fclose", lambda m: self._close(m.reg(0)))
+        self._sub("fread", self._fread)
+        self._sub("fwrite", self._fwrite)
+        self._sub("ftell", lambda m: self.fds[m.reg(0)]["position"] if m.reg(0) in self.fds else self.error(9))
+        self._sub("fseek", self._fseek)
+        self._sub("fflush", lambda m: 0 if m.reg(0) == 0 or m.reg(0) in self.fds else self.error(9))
+        self._sub("ferror", lambda m: self.fds[m.reg(0)]["error"] if m.reg(0) in self.fds else self.error(9))
+        self._sub("feof", lambda m: int(self.fds[m.reg(0)]["eof"]) if m.reg(0) in self.fds else self.error(9))
+        for name in ("unlink", "remove"):
+            self._sub(name, lambda m: self._unlink(self._vfs_path(m, m.reg(0))))
+        for name in ("sleep", "usleep"):
+            self._sub(name, lambda m: 0)  # Explicit model: does not advance configured wall clock.
+        self._sub("__android_log_print", lambda m: 0)
+        self._sub("__android_log_write", lambda m: 0)
+        for name in ("__cxa_atexit", "__cxa_finalize"):
+            self._sub(name, lambda m: 0)
+        for name in ("abort", "exit", "_exit", "__stack_chk_fail"):
+            def fail(m, name=name):
+                raise ExecutionError("target called " + name)
+            f[name] = fail
+        if self.env.get("single_thread", False):
+            for name in ("pthread_mutex_init", "pthread_mutex_destroy", "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock",
+                         "pthread_mutexattr_init", "pthread_mutexattr_destroy", "pthread_mutexattr_settype", "pthread_rwlock_init", "pthread_rwlock_destroy",
+                         "pthread_rwlock_rdlock", "pthread_rwlock_wrlock", "pthread_rwlock_unlock", "pthread_cond_init", "pthread_cond_destroy",
+                         "pthread_cond_signal", "pthread_cond_broadcast", "pthread_attr_init", "pthread_attr_destroy", "pthread_attr_setstacksize",
+                         "pthread_attr_setdetachstate", "pthread_setname_np", "pthread_sigmask"):
+                self._sub(name, lambda m: 0)
+            self._sub("pthread_self", lambda m: self.pid)
+            self._sub("pthread_key_create", self._key_create)
+            self._sub("pthread_setspecific", lambda m: self.tls_keys.__setitem__(m.reg(0), m.reg(1)) or 0)
+            self._sub("pthread_getspecific", lambda m: self.tls_keys.get(m.reg(0), 0))
+            self._sub("pthread_create", self._pthread_create)
+        # Waiting, worker creation and signals are never declared successful no-ops.
+        f["crc32"] = lambda m: zlib.crc32(m.read(m.reg(1), m.reg(2)), m.reg(0)) & 0xFFFFFFFF if m.reg(1) else 0
+        for name in ("inflateInit_", "inflateInit2_", "inflate", "inflateEnd", "deflateInit_", "deflate", "deflateEnd", "deflateBound"):
+            self._sub(name, lambda m, name=name: self._zlib(m, name))
+        self._sub("dlopen", self._dlopen)
+        self._sub("dlsym", self._dlsym)
+        self._sub("dlerror", self._dlerror)
+        self._sub("dlclose", self._dlclose)
+        self._sub("__loader_dlopen", self._dlopen)
+        self._sub("__loader_dlsym", self._dlsym)
+        self._sub("__loader_dlvsym", self._dlvsym)
+        self._sub("__loader_dlerror", self._dlerror)
+        self._sub("__loader_dlclose", self._dlclose)
+        self._sub("__loader_dladdr", self._dladdr)
+        for name in (
+                "__loader_dl_iterate_phdr", "__loader_cfi_fail",
+                "__loader_android_get_LD_LIBRARY_PATH", "__loader_android_get_application_target_sdk_version",
+                "__loader_android_dlopen_ext", "__loader_android_create_namespace",
+                "__loader_android_dlwarning", "__loader_android_get_exported_namespace",
+                "__loader_android_init_anonymous_namespace", "__loader_android_link_namespaces",
+                "__loader_android_set_application_target_sdk_version",
+                "__loader_android_update_LD_LIBRARY_PATH",
+                "__loader_add_thread_local_dtor", "__loader_remove_thread_local_dtor"):
+            def loader_service(m, name=name):
+                raise Unsupported("Android dynamic linker service not modeled: " + name)
+            self._sub(name, loader_service)
+        self._sub("__loader_shared_globals", self._linker_shared_globals)
+        f["syscall"] = lambda m: self.syscall(m, explicit=True)
+
+    def _gettimeofday(self, pointer, timezone):
+        if timezone:
+            raise Unsupported("gettimeofday timezone not modeled")
+        if pointer:
+            self.m.write(pointer, struct.pack("<qq", self.now // 10**9, self.now % 10**9 // 1000))
+        return 0
+
+    def _clock(self, clock, pointer):
+        if clock == 0:
+            value = self.now
+        elif clock in self.clocks:
+            value = self.clocks[clock]
+        else:
+            raise Unsupported("clock value not supplied for id " + str(clock))
+        self.m.write(pointer, struct.pack("<qq", value // 10**9, value % 10**9))
+        return 0
+
+    def _auxval(self, m):
+        key = m.reg(0)
+        if key not in self.auxv:
+            raise Unsupported("auxv key not supplied: " + str(key))
+        return self.auxv[key]
+
+    def _time_seconds(self, pointer):
+        value = self.now // 10**9
+        if pointer:
+            self.m.wq(pointer, value)
+        return value
+
+    def _property(self, m):
+        key = m.cstr(m.reg(0)).decode()
+        if key not in self.props:
+            raise Unsupported("property not supplied: " + key)
+        value = self.props[key].encode()
+        if len(value) > 91:
+            raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
+        m.write(m.reg(1), value + b"\0")
+        return len(value)
+
+    def _strtol(self, m, name):
+        raw = m.cstr(m.reg(0))
+        base = 10 if name in ("atoi", "atol", "atoll") else m.reg(2)
+        if base != 0 and not 2 <= base <= 36:
+            return self.error(22)
+        match = re.match(rb"[ \t\r\n\v\f]*([+-]?)", raw)
+        pos = match.end()
+        sign = -1 if match[1] == b"-" else 1
+        if base == 0:
+            base = 16 if raw[pos:pos + 2].lower() == b"0x" else 8 if raw[pos:pos + 1] == b"0" else 10
+        if base == 16 and raw[pos:pos + 2].lower() == b"0x" and pos + 2 < len(raw) and raw[pos + 2:pos + 3].lower() in b"0123456789abcdef":
+            pos += 2
+        start = pos
+        value = 0
+        while pos < len(raw):
+            byte = raw[pos:pos + 1].lower()
+            digit = b"0123456789abcdefghijklmnopqrstuvwxyz".find(byte)
+            if digit < 0 or digit >= base:
+                break
+            value = min(1 << 65, value * base + digit)
+            pos += 1
+        if name.startswith("str") and m.reg(1):
+            m.wq(m.reg(1), m.reg(0) + (pos if pos > start else 0))
+        signed = name not in ("strtoul", "strtoull")
+        lo, hi = (-(1 << 63), (1 << 63) - 1) if signed else (0, (1 << 64) - 1)
+        overflow = value > hi if not signed else sign * value < lo or sign * value > hi
+        value = sign * value if signed else (sign * value) & ((1 << 64) - 1) if value <= hi else hi
+        if overflow:
+            self.m.write(self.errno, struct.pack("<i", 34))
+        value = min(hi, max(lo, value))
+        if name == "atoi":
+            value &= 0xFFFFFFFF
+        return value
+
+    def _printf(self, m, name):
+        dest = m.reg(0)
+        if name == "snprintf":
+            limit, fmt, args = m.reg(1), m.reg(2), Arguments(m, 3)
+        elif name == "sprintf":
+            limit, fmt, args = 1024 * 1024, m.reg(1), Arguments(m, 2)
+        elif name == "vsnprintf":
+            limit, fmt, args = m.reg(1), m.reg(2), Arguments(m, va_list=m.reg(3))
+        elif name == "__vsnprintf_chk":
+            limit, fmt, args = m.reg(1), m.reg(4), Arguments(m, va_list=m.reg(5))
+            if limit > m.reg(3):
+                raise ExecutionError("fortify snprintf bound")
+        else:
+            limit, fmt, args = m.reg(2), m.reg(3), Arguments(m, va_list=m.reg(4))
+        raw = render(m, m.cstr(fmt), args)
+        if name == "__vsprintf_chk" and len(raw) >= limit:
+            raise ExecutionError("fortify sprintf bound")
+        if limit:
+            m.write(dest, raw[:limit - 1] + b"\0")
+        return len(raw)
+
+    def _vfs_path(self, m, pointer):
+        raw = m.cstr(pointer)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError as error:
+            raise ExecutionError("non-UTF8 VFS path") from error
+        if not text.startswith("/") or len(text) > 4096:
+            raise ExecutionError("VFS path must be bounded absolute UTF-8")
+        normalized = posixpath.normpath(text)
+        if not normalized.startswith("/"):
+            raise ExecutionError("invalid VFS path")
+        return normalized
+
+    def _directory_entries(self, path):
+        children = sorted({name for name in self.files if posixpath.dirname(name) == path} |
+                          {name for name in self.directories if name != "/" and posixpath.dirname(name) == path})
+        result = [(".", 4), ("..", 4)] + [(posixpath.basename(name), 4 if name in self.directories else 8) for name in children]
+        return result
+
+    def _getdents64(self, fd, pointer, size):
+        if size > 16 * 1024 * 1024:
+            raise ExecutionError("getdents64 size budget")
+        record = self.fds.get(fd)
+        if record is None:
+            return self.error(9)
+        if not record.get("directory"):
+            return self.error(20)
+        entries = self._directory_entries(record["path"])
+        start = record["dir_index"]
+        if start >= len(entries):
+            return 0
+        output = bytearray()
+        for index in range(start, len(entries)):
+            name, kind = entries[index][0], entries[index][1]
+            encoded = name.encode("utf-8") + b"\0"
+            reclen = (19 + len(encoded) + 7) & ~7
+            if len(output) + reclen > size:
+                if not output:
+                    return self.error(22)
+                break
+            output += struct.pack("<QqHB", 0x1000 + index, index + 1, reclen, kind) + encoded
+            output += bytes(reclen - 19 - len(encoded))
+            record["dir_index"] = index + 1
+        self.m.write(pointer, bytes(output))
+        return len(output)
+
+    def _stat_path(self, path, pointer):
+        if path in self.files:
+            return self._stat_record(self.files[path], pointer)
+        if path in self.directories:
+            return self._stat_record({"content": bytearray(), "mtime": self.now // 10**9,
+                                      "mode": 0o040755}, pointer)
+        return self.error(2)
+
+    def _stat_raw(self, path, pointer):
+        if path in self.files:
+            record = self.files[path]
+        elif path in self.directories:
+            record = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755}
+        else:
+            return -2
+        self._stat_record(record, pointer)
+        return 0
+
+    def _open(self, raw_path, flags):
+        path = raw_path
+        if flags & ~(3 | 0x40 | 0x80 | 0x4000 | 0x8000 | 0x200 | 0x400 | 0x80000 | 0x20000) or flags & 3 == 3:
+            raise Unsupported(f"VFS open flags {flags:#x}")
+        if flags & 0x4000:
+            if flags & (0x40 | 0x80 | 0x200 | 0x400):
+                return self.error(22)
+            if flags & 3:
+                return self.error(21)
+            if path not in self.directories:
+                return self.error(20 if path in self.files else 2)
+            fd = self.next_fd
+            self.next_fd += 1
+            pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755}
+            self.fds[fd] = {"path": path, "file": pseudo, "flags": flags, "position": 0, "eof": False,
+                            "error": 0, "directory": True, "dir_index": 0}
+            return fd
+        if path in self.directories:
+            return self.error(21)  # EISDIR for a regular open.
+        if path not in self.files:
+            if not flags & 0x40:
+                return self.error(2)
+            if posixpath.dirname(path) not in self.directories:
+                return self.error(2)
+            self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600}
+        elif flags & 0x40 and flags & 0x80:
+            return self.error(17)
+        if flags & 0x200:
+            if not flags & 3:
+                return self.error(22)
+            self.files[path]["content"].clear()
+        fd = self.next_fd
+        self.next_fd += 1
+        self.fds[fd] = {"path": path, "file": self.files[path], "flags": flags, "position": 0, "eof": False, "error": 0}
+        return fd
+
+    def _read(self, fd, pointer, size):
+        if fd not in self.fds:
+            return self.error(9)
+        if size > 16 * 1024 * 1024:
+            raise ExecutionError("VFS read budget")
+        record = self.fds[fd]
+        if record["flags"] & 3 == 1 or record.get("directory"):
+            return self.error(21 if record.get("directory") else 9)
+        content = record["file"]["content"]
+        data = content[record["position"]:record["position"] + size]
+        self.m.write(pointer, data)
+        record["position"] += len(data)
+        record["eof"] = len(data) < size
+        return len(data)
+
+    def _write(self, fd, pointer, size):
+        if size > 16 * 1024 * 1024:
+            raise ExecutionError("VFS write budget")
+        if fd in (1, 2):
+            self.m.read(pointer, size)
+            self.m.event("target-output", fd=fd, bytes=size)  # No secret payloads in default logs.
+            return size
+        if fd not in self.fds:
+            return self.error(9)
+        record = self.fds[fd]
+        if record.get("directory"):
+            return self.error(21)
+        if not record["flags"] & 3:
+            return self.error(9)
+        content = record["file"]["content"]
+        at = len(content) if record["flags"] & 0x400 else record["position"]
+        if at + size > 16 * 1024 * 1024:
+            raise ExecutionError("VFS file budget")
+        if len(content) < at + size:
+            content.extend(bytes(at + size - len(content)))
+        content[at:at + size] = self.m.read(pointer, size)
+        record["position"] = at + size
+        return size
+
+    def _close(self, fd):
+        if fd not in self.fds:
+            return self.error(9)
+        del self.fds[fd]
+        return 0
+
+    def _stat(self, path, pointer):
+        return self._stat_path(path, pointer)
+
+    def _stat_record(self, file, pointer):
+        # Linux AArch64 asm-generic struct stat, 128 bytes (not host CRT stat).
+        data = bytearray(128)
+        struct.pack_into("<II", data, 16, file["mode"], 1)
+        struct.pack_into("<II", data, 24, self.uid, self.uid)
+        struct.pack_into("<q", data, 48, len(file["content"]))
+        struct.pack_into("<i", data, 56, 4096)
+        struct.pack_into("<q", data, 64, (len(file["content"]) + 511) // 512)
+        for off in (72, 88, 104):
+            struct.pack_into("<q", data, off, file["mtime"])
+        self.m.write(pointer, data)
+        return 0
+
+    def _fopen(self, m):
+        mode = m.cstr(m.reg(1)).decode()
+        flags = {"r": 0, "rb": 0, "r+": 2, "rb+": 2, "w": 0x241, "wb": 0x241,
+                 "w+": 0x242, "wb+": 0x242, "a": 0x441, "ab": 0x441, "a+": 0x442}.get(mode)
+        if flags is None:
+            raise Unsupported("VFS fopen mode: " + mode)
+        fd = self._open(self._vfs_path(m, m.reg(0)), flags)
+        return 0 if fd < 0 else fd
+
+    def _fread(self, m):
+        size, count = m.reg(1), m.reg(2)
+        value = self._read(m.reg(3), m.reg(0), size * count)
+        return value // size if size and value >= 0 else 0
+
+    def _fwrite(self, m):
+        size, count = m.reg(1), m.reg(2)
+        value = self._write(m.reg(3), m.reg(0), size * count)
+        return value // size if size and value >= 0 else 0
+
+    def _fseek(self, m):
+        fd, offset, whence = m.reg(0), m.reg(1), m.reg(2)
+        if fd not in self.fds:
+            return self.error(9)
+        if offset >= 1 << 63:
+            offset -= 1 << 64
+        record = self.fds[fd]
+        if whence not in (0, 1, 2):
+            return self.error(22)
+        offset += (0, record["position"], len(record["file"]["content"]))[whence]
+        if not 0 <= offset <= max(16 * 1024 * 1024, len(record["file"]["content"])):
+            return self.error(22)
+        record["position"], record["eof"] = offset, False
+        return 0
+
+    def _unlink(self, path):
+        if path in self.files:
+            del self.files[path]
+            return 0
+        if path in self.directories and path != "/":
+            if any(file.startswith(path + "/") for file in self.files) or any(d != path and d.startswith(path + "/") for d in self.directories):
+                return self.error(39)  # ENOTEMPTY
+            self.directories.remove(path)
+            return 0
+        return self.error(2)
+
+    def _key_create(self, m):
+        if m.reg(1):
+            raise Unsupported("pthread TLS destructor lifecycle")
+        key = len(self.tls_keys) + 1
+        self.tls_keys[key] = 0
+        m.write(m.reg(0), struct.pack("<I", key))
+        return 0
+
+    def _zlib(self, m, name):
+        pointer = m.reg(0)
+        if name in ("inflateInit_", "inflateInit2_", "deflateInit_"):
+            size_index = 3 if name in ("inflateInit2_", "deflateInit_") else 2
+            if m.reg(size_index) != 112:
+                raise Unsupported("z_stream ABI size is not Android ARM64 112")
+            mode = "deflate" if name.startswith("deflate") else "inflate"
+            window = m.reg(1) if name == "inflateInit2_" else 15
+            if window >= 1 << 63:
+                window -= 1 << 64
+            level = m.reg(1) & 0xFFFFFFFF
+            if level >= 1 << 31:
+                level -= 1 << 32
+            if mode == "deflate" and not -1 <= level <= 9:
+                return -2
+            obj = zlib.compressobj(level) if mode == "deflate" else zlib.decompressobj(window)
+            self.zstreams[pointer] = {"obj": obj, "mode": mode, "pending": b"", "finished": False}
+            m.wq(pointer + 56, 1)
+            return 0
+        if name.endswith("End"):
+            return 0 if self.zstreams.pop(pointer, None) is not None else -2
+        if name == "deflateBound":
+            n = m.reg(1)
+            return n + (n >> 12) + (n >> 14) + (n >> 25) + 13
+        if pointer not in self.zstreams:
+            return -2
+        stream = self.zstreams[pointer]
+        incoming = m.rq(pointer)
+        n, = struct.unpack("<I", m.read(pointer + 8, 4))
+        outgoing = m.rq(pointer + 24)
+        cap, = struct.unpack("<I", m.read(pointer + 32, 4))
+        if n > 16 * 1024 * 1024 or cap > 16 * 1024 * 1024:
+            raise ExecutionError("zlib resource budget")
+        raw = m.read(incoming, n) if n else b""
+        if stream["mode"] == "inflate":
+            if not cap:
+                return -5
+            try:
+                output = stream["obj"].decompress(raw, cap)
+            except zlib.error:
+                return -3
+            used = n - len(stream["obj"].unconsumed_tail) - len(stream["obj"].unused_data)
+            finished = stream["obj"].eof
+        else:
+            output = stream["pending"]
+            used = 0
+            if not stream["finished"]:
+                output += stream["obj"].compress(raw)
+                used = n
+                flush = m.reg(1)
+                if flush == 4:
+                    output += stream["obj"].flush()
+                    stream["finished"] = True
+                elif flush not in (0,):
+                    raise Unsupported("deflate flush mode not modeled")
+            stream["pending"] = output[cap:]
+            output = output[:cap]
+            finished = stream["finished"] and not stream["pending"]
+        m.write(outgoing, output)
+        m.wq(pointer, incoming + used)
+        m.write(pointer + 8, struct.pack("<I", n - used))
+        m.wq(pointer + 16, m.rq(pointer + 16) + used)
+        m.wq(pointer + 24, outgoing + len(output))
+        m.write(pointer + 32, struct.pack("<I", cap - len(output)))
+        m.wq(pointer + 40, m.rq(pointer + 40) + len(output))
+        return 1 if finished else 0 if used or output else -5
+
+    def _pthread_create(self, m):
+        thread_out, attr, start, arg = [m.reg(i) for i in range(4)]
+        if start % 4 or not m.contains(start, 4, 4):
+            raise ExecutionError("pthread_create start routine is not executable")
+        handle = m.alloc(16)
+        if thread_out:
+            m.wq(thread_out, handle)
+        self.deferred_threads.append({"handle": handle, "start_routine": start, "arg": arg,
+                                      "attr": attr, "executed": False})
+        m.event("deferred-thread", handle=hex(handle), start=hex(start), arg=hex(arg),
+                attr=hex(attr), scheduling="serially deferred; no concurrent execution")
+        return 0
+
+    def _linker_shared_globals(self, m):
+        # libc initializes linker-owned pointers inside this struct; zeroing
+        # it is an explicit model, not a reconstruction of the linker state.
+        if self.shared_globals is None:
+            self.shared_globals = m.alloc(0x1000)
+            # libc's getauxval reads the AT_* pair vector from offset 0x418
+            # of linkers' shared globals (confirmed in this libc's getauxval).
+            auxv_values = dict(self.auxv)
+            if 25 not in auxv_values:  # AT_RANDOM must point at 16 in-emulator image bytes.
+                auxv_values[25] = m.alloc(self.rng.randbytes(16))
+                m.substitute("auxv-AT_RANDOM", source="deterministic synthetic environment seed")
+            pairs = [(key, value) for key, value in sorted(auxv_values.items()) if key]
+            pairs.append((0, 0))
+            auxv = m.alloc(b"".join(struct.pack("<QQ", key, value) for key, value in pairs))
+            m.wq(self.shared_globals + 0x418, auxv)
+            # Android 13 bionic StaticTlsLayout (linker_shared_globals+0x450):
+            # offset_=0x3050 (0x3000 bionic_tls + 0x48 TCB + 8 libc TLS),
+            # alignment_=8, offset_bionic_tcb_=0, offset_bionic_tls_=0x48.
+            m.wq(self.shared_globals + 0x450, 0x3050)
+            m.wq(self.shared_globals + 0x458, 8)
+            m.wq(self.shared_globals + 0x468, 0)
+            m.wq(self.shared_globals + 0x470, 0x48)
+        return self.shared_globals
+
+    def _dlopen(self, m):
+        if self.loader is None:
+            raise Unsupported("dlopen without explicit loaded dependencies")
+        name = m.cstr(m.reg(0)).decode()
+        leaf = name.rsplit("/", 1)[-1]
+        if name == "":
+            return 0xD1FF  # RTLD_DEFAULT-like handle for the manifest's global scope.
+        for i, image in enumerate(self.loader.images.values()):
+            if name in (image.key, image.elf.name, image.elf.soname) or leaf in (image.elf.name, image.elf.soname):
+                return 0xD100 + i
+        self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
+        m.substitute("dlopen-missing", name=name, result="NULL")
+        return 0
+
+    def _dlerror(self, m):
+        if self.dlerror_text is None:
+            return 0
+        data, self.dlerror_text = self.dlerror_text, None
+        return m.alloc(data)
+
+    def _set_dlerror_text(self, text):
+        self.dlerror_text = text.encode() + b"\0"
+
+    def _dlclose(self, m):
+        handle = m.reg(0)
+        images = list(self.loader.images.values()) if self.loader is not None else []
+        valid = handle in (0, 0xD1FF) or 0xD100 <= handle < 0xD100 + len(images)
+        if not valid:
+            self._set_dlerror_text("invalid dlopen handle")
+            m.substitute("dlclose", handle=hex(handle), result=-1)
+            return self.error(22)
+        m.substitute("dlclose", handle=hex(handle), result=0, unloaded=False)
+        return 0
+
+    def _dlvsym(self, m):
+        if m.reg(2):
+            raise Unsupported("dlvsym version selection not modeled")
+        return self._dlsym(m)
+
+    def _dladdr(self, m):
+        if self.loader is None:
+            raise Unsupported("dladdr without loader")
+        address, info = m.reg(0), m.reg(1)
+        if not info:
+            raise ExecutionError("dladdr with NULL Dl_info pointer")
+        found = None
+        for image in self.loader.images.values():
+            end = max((image.base + segment.vaddr + segment.memsz for segment in image.elf.loads), default=image.base)
+            if image.base <= address < end:
+                found = image
+                break
+        if found is None:
+            m.write(info, bytes(32))
+            m.substitute("dladdr", address=hex(address), result=0)
+            return 0
+        offset = address - found.base
+        covering, nearest = None, None
+        for item in found.elf.symbols:
+            if (not item.defined or not item.name or item.visibility in (1, 2) or
+                    item.info >> 4 not in (1, 2) or item.info & 15 in (6, 10) or item.value > offset):
+                continue
+            if item.size and offset < item.value + item.size:
+                if covering is None or item.value > covering.value:
+                    covering = item
+            if item.info & 15 == 2 and (nearest is None or item.value > nearest.value):
+                nearest = item
+        symbol = covering or nearest
+        if found.key not in self.dladdr_names:
+            self.dladdr_names[found.key] = m.alloc(found.elf.name.encode() + b"\0")
+        name_pointer = self.dladdr_names[found.key]
+        symbol_name, symbol_address = 0, 0
+        if symbol is not None:
+            key = (found.key, symbol.index)
+            if key not in self.dladdr_names:
+                self.dladdr_names[key] = m.alloc(symbol.name.encode() + b"\0")
+            symbol_name = self.dladdr_names[key]
+            symbol_address = found.base + symbol.value
+        m.write(info, struct.pack("<QQQQ", name_pointer, found.base, symbol_name, symbol_address))
+        m.substitute("dladdr", address=hex(address), image=found.key,
+                     symbol=symbol.name if symbol is not None else None, result=1)
+        return 1
+
+    def _dlsym(self, m):
+        if self.loader is None:
+            raise Unsupported("dlsym without loader")
+        name = m.cstr(m.reg(1)).decode()
+        handle = m.reg(0)
+        if handle in (0, 0xD1FF):
+            address, _ = self.loader.resolve(name)
+        elif handle == (1 << 64) - 1:
+            raise Unsupported("dlsym RTLD_NEXT scope")
+        else:
+            images = list(self.loader.images.values())
+            index = handle - 0xD100
+            if not 0 <= index < len(images):
+                raise ExecutionError("invalid dlopen handle")
+            image = images[index]
+            symbol = next((s for s in image.elf.symbols if s.name == name and s.defined and
+                           s.visibility in (0, 3) and s.info >> 4 in (1, 2) and
+                           not (image.elf.versions[s.index] or {}).get("hidden")), None)
+            if symbol is None:
+                address = None
+            elif symbol.info & 15 == 10:
+                address = self.loader.resolve_ifunc(image, symbol)
+            elif symbol.info & 15 == 6:
+                raise Unsupported("dlsym TLS symbol needs explicit TLS resolution: " + name)
+            else:
+                address = image.symbol_address(symbol)
+        if address is None:
+            self.dlerror_text = (name + ": symbol not supplied").encode() + b"\0"
+            m.substitute("dlsym-missing", symbol=name, result="NULL")
+            return 0
+        return address
+
+    def syscall(self, m, explicit=False):
+        result = self._syscall(m, explicit)
+        if not explicit and result == -1:
+            code, = struct.unpack("<i", m.read(self.errno, 4))
+            return -code
+        return result
+
+    def _syscall(self, m, explicit):
+        number = m.reg(0) if explicit else m.reg(8)
+        args = [m.reg(i + (1 if explicit else 0)) for i in range(6)]
+        m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
+        if number == 48:  # AArch64 faccessat.
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
+                return -9  # Only AT_FDCWD is modeled.
+            if args[3] != 0 or args[2] & ~7:
+                return -22
+            try:
+                path = self._vfs_path(m, args[1])
+            except ExecutionError:
+                return -14
+            return 0 if path in self.files or path in self.directories else -2
+        if number == 34:  # AArch64 mkdirat.
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
+                return -9
+            try:
+                path = self._vfs_path(m, args[1])
+            except ExecutionError:
+                return -14
+            if path in self.files or path in self.directories:
+                return -17
+            if posixpath.dirname(path) not in self.directories:
+                return -2
+            self.directories.add(path)
+            m.substitute("vfs-mkdir", path=path, mode=args[2] & 0o7777)
+            return 0
+        if number == 35:  # AArch64 unlinkat.
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
+                return -9
+            try:
+                path = self._vfs_path(m, args[1])
+            except ExecutionError:
+                return -14
+            flags = args[2]
+            if flags & ~0x200:
+                return -22
+            if flags & 0x200:
+                if path in self.directories and path != "/":
+                    if any(file.startswith(path + "/") for file in self.files) or any(d != path and d.startswith(path + "/") for d in self.directories):
+                        return -39
+                    self.directories.remove(path)
+                    return 0
+                return -20 if path in self.files else -2
+            if path not in self.files:
+                return -21 if path in self.directories else -2
+            del self.files[path]
+            return 0
+        if number == 79:  # AArch64 newfstatat.
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):
+                return -22
+            try:
+                path = self._vfs_path(m, args[1])
+            except ExecutionError:
+                return -14
+            return self._stat_raw(path, args[2])
+        if number == 80:  # AArch64 fstat.
+            if args[0] not in self.fds:
+                return -9
+            self._stat_record(self.fds[args[0]]["file"], args[1])
+            return 0
+        if number == 278:  # AArch64 getrandom.
+            pointer, size, flags = args[:3]
+            if flags & ~1:
+                return -22
+            if size > 16 * 1024 * 1024:
+                raise ExecutionError("getrandom size budget")
+            m.write(pointer, self.rng.randbytes(size))
+            return size
+        if number in (172, 178):
+            return self.pid
+        if number == 32:  # AArch64 flock: uncontended single-process advisory lock.
+            fd, operation = args[0], args[1]
+            if fd not in self.fds:
+                return -9
+            base, flags = operation & 3, operation & ~3
+            if base not in (1, 2) and operation != 8 or flags & ~4:
+                return -22
+            m.substitute("flock", fd=fd, operation=operation, result=0)
+            return 0
+        if number == 167:  # AArch64 prctl.
+            option = args[0] & 0xFFFFFFFF
+            if option == 15:  # PR_SET_NAME
+                self.thread_name = m.strn(args[1], 16)[:15]
+                m.substitute("prctl", option="PR_SET_NAME", name=self.thread_name.decode("utf-8", "replace"))
+                return 0
+            if option == 16:  # PR_GET_NAME
+                m.write(args[1], (self.thread_name + bytes(16))[:16])
+                m.substitute("prctl", option="PR_GET_NAME")
+                return 0
+            if option == 0x53564D41:  # PR_SET_VMA (Android anonymous VMA naming).
+                if args[1] != 0:
+                    return -22
+                name = m.strn(args[4], 128).decode("utf-8", "replace") if args[4] else ""
+                m.substitute("prctl-vma-name", address=hex(args[2]), length=hex(args[3]), name=name)
+                return 0
+            if option == 3:  # PR_GET_DUMPABLE
+                return 1
+            if option in (4, 38):  # PR_SET_DUMPABLE / PR_SET_NO_NEW_PRIVS
+                m.substitute("prctl", option=hex(option), value=args[1], result=0)
+                return 0
+            if option == 39:  # PR_GET_NO_NEW_PRIVS
+                return 0
+            raise Unsupported(f"prctl option {option:#x} not modeled")
+        if number in (174, 175, 176, 177):
+            return self.uid
+        if number == 169:
+            return self._gettimeofday(args[0], args[1])
+        if number == 113:  # AArch64 clock_gettime, not the x86 syscall number.
+            return self._clock(args[0], args[1])
+        if number == 63:
+            return self._read(*args[:3])
+        if number == 38:  # AArch64 renameat.
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[2] & 0xFFFFFFFF != 0xFFFFFF9C:
+                return -9
+            try:
+                old = self._vfs_path(m, args[1])
+                new = self._vfs_path(m, args[3])
+            except ExecutionError:
+                return -14
+            if old not in self.files and old not in self.directories:
+                return -2
+            if old == "/" or new == "/" or old == new:
+                return 0 if old == new else -22
+            if posixpath.dirname(new) not in self.directories:
+                return -2
+            if old in self.files:
+                if new in self.directories:
+                    return -21
+                self.files[new] = self.files.pop(old)
+                return 0
+            if new.startswith(old + "/"):
+                return -22
+            if any(f.startswith(old + "/") for f in self.files) or any(d.startswith(old + "/") for d in self.directories):
+                if new in self.directories or new in self.files:
+                    return -39 if new in self.directories else -21
+            if new in self.files:
+                return -21
+            if new in self.directories:
+                if any(f.startswith(new + "/") for f in self.files) or any(d != new and d.startswith(new + "/") for d in self.directories):
+                    return -39
+                self.directories.remove(new)
+            moved_dirs = [d for d in self.directories if d == old or d.startswith(old + "/")]
+            for d in moved_dirs:
+                self.directories.remove(d)
+            for d in moved_dirs:
+                self.directories.add(new + d[len(old):])
+            moved_files = [(f, data) for f, data in self.files.items() if f.startswith(old + "/")]
+            for f, data in moved_files:
+                del self.files[f]
+                self.files[new + f[len(old):]] = data
+            return 0
+        if number == 46:  # AArch64 ftruncate on a writable VFS file.
+            fd, length = args[0], args[1]
+            if length >= 1 << 63:
+                length -= 1 << 64
+            if fd not in self.fds:
+                return -9
+            record = self.fds[fd]
+            if record.get("directory"):
+                return -22
+            if not record["flags"] & 3:
+                return -22
+            if not 0 <= length <= 16 * 1024 * 1024:
+                return -22
+            content = record["file"]["content"]
+            if length < len(content):
+                del content[length:]
+            elif length > len(content):
+                content.extend(bytes(length - len(content)))
+            return 0
+        if number == 53:  # AArch64 fchmodat.
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):
+                return -22
+            try:
+                path = self._vfs_path(m, args[1])
+            except ExecutionError:
+                return -14
+            mode = args[2] & 0o7777
+            if path in self.directories:
+                return 0
+            if path not in self.files:
+                return -2
+            self.files[path]["mode"] = 0o100000 | mode
+            return 0
+        if number == 61:  # AArch64 getdents64.
+            return self._getdents64(args[0], args[1], args[2])
+        if number == 62:  # AArch64 lseek.
+            fd, offset, whence = args[:3]
+            record = self.fds.get(fd)
+            if record is None:
+                return -9
+            if offset >= 1 << 63:
+                offset -= 1 << 64
+            if record.get("directory"):
+                # rewinddir(3) uses lseek(fd, 0, SEEK_SET); cookies stay harness-internal.
+                if whence == 0 and offset == 0:
+                    record["dir_index"] = 0
+                    return 0
+                return -22
+            if whence not in (0, 1, 2):
+                return -22
+            base = (0, record["position"], len(record["file"]["content"]))[whence]
+            position = base + offset
+            if not 0 <= position <= max(16 * 1024 * 1024, len(record["file"]["content"])):
+                return -22
+            record["position"], record["eof"] = position, False
+            return position
+        if number == 64:
+            return self._write(*args[:3])
+        if number == 66:  # AArch64 writev, restricted to stdout/stderr diagnostics.
+            fd, iov, count = args[:3]
+            if fd not in (1, 2):
+                return -9
+            if count > 1024:
+                raise ExecutionError("writev iovec budget")
+            total = 0
+            for index in range(count):
+                base, size = struct.unpack("<QQ", m.read(iov + index * 16, 16))
+                if size > 16 * 1024 * 1024 - total:
+                    raise ExecutionError("writev size budget")
+                m.read(base, size)
+                total += size
+            m.event("target-output", fd=fd, bytes=total)
+            return total
+        if number == 57:
+            return self._close(args[0])
+        if number == 56 and args[0] & 0xFFFFFFFF == 0xFFFFFF9C:
+            return self._open(self._vfs_path(m, args[1]), args[2])
+        if number == 98:  # AArch64 futex; wake is truthful for one modeled thread.
+            uaddr, opcode, value = args[:3]
+            base = opcode & 0x7F
+            if base == 1:  # FUTEX_WAKE / FUTEX_WAKE_PRIVATE: no waiters exist.
+                return 0
+            if base == 0:  # FUTEX_WAIT
+                current, = struct.unpack("<I", m.read(uaddr, 4))
+                if current != value & 0xFFFFFFFF:
+                    return -11  # EAGAIN, matching the kernel compare.
+                raise Unsupported("futex wait would block the single-thread harness")
+            raise Unsupported(f"futex operation {opcode:#x} not modeled")
+        if number == 123:  # AArch64 sched_getaffinity.
+            pid, size, mask = args[:3]
+            if pid not in (0, self.pid):
+                return -3
+            if size < 8:
+                return -22
+            bits = 0
+            for cpu in range(self.cpus):
+                bits |= 1 << cpu
+            m.wq(mask, bits)
+            return 8
+        if number == 25:  # AArch64 fcntl; POSIX record locking is uncontended single-process.
+            fd, command = args[0], args[1]
+            if fd not in self.fds:
+                return -9
+            record = self.fds[fd]
+            if command == 1:  # F_GETFD
+                return record.get("fd_flags", 0)
+            if command == 2:  # F_SETFD
+                if args[2] & ~1:
+                    return -22
+                record["fd_flags"] = args[2]
+                return 0
+            if command == 3:  # F_GETFL
+                return record["flags"] & (3 | 0x400 | 0x800)
+            if command == 4:  # F_SETFL
+                if args[2] & ~(0x400 | 0x800):
+                    return -22
+                record["flags"] = (record["flags"] & ~(0x400 | 0x800)) | (args[2] & (0x400 | 0x800))
+                return 0
+            if command in (6, 7):  # F_SETLK / F_SETLKW.
+                m.substitute("fcntl-lock", fd=fd, command=command, result=0)
+                return 0
+            raise Unsupported(f"fcntl command {command:#x} not modeled")
+        if number == 132:  # AArch64 sigaltstack: record requested stack metadata only.
+            current = m.read(args[0], 24) if args[0] else self.altstack
+            if args[1]:
+                m.write(args[1], self.altstack)
+            if args[0]:
+                self.altstack = current
+            m.substitute("sigaltstack", requested=bool(args[0]), delivery="not modeled")
+            return 0
+        if number == 134:  # AArch64 rt_sigaction: metadata only, no signal delivery.
+            signum, act, oldact, sigsetsize = args[:4]
+            if not 1 <= signum <= 64 or sigsetsize != 8 or signum in (9, 19):
+                return -22
+            if oldact:
+                m.write(oldact, self.sigactions.get(signum, bytes(32)))
+            if act:
+                self.sigactions[signum] = m.read(act, 32)
+            m.substitute("signal-action", signum=signum, installed=bool(act), delivery="not modeled")
+            return 0
+        if number == 135:  # AArch64 rt_sigprocmask.
+            how, set_ptr, oldset, sigsetsize = args[:4]
+            if sigsetsize != 8 or how not in (0, 1, 2):
+                return -22
+            if oldset:
+                m.wq(oldset, self.sigmask)
+            if set_ptr:
+                requested = m.rq(set_ptr)
+                self.sigmask = requested if how == 0 else self.sigmask | requested if how == 1 else self.sigmask & ~requested
+            m.substitute("signal-mask", how=how, delivery="not modeled")
+            return 0
+        if number == 198:  # AArch64 socket: no network, process IPC or logd transport is modeled.
+            m.substitute("socket-denied", domain=args[0] & 0xFFFFFFFF, type=hex(args[1]), result="-EACCES")
+            return -13
+        if number == 220:  # AArch64 clone: this harness has no guest thread scheduler.
+            if not self.env.get("single_thread", False):
+                raise Unsupported("clone requires an explicit thread scheduler model")
+            m.substitute("clone-thread-unavailable", flags=hex(args[0]), result="-EAGAIN")
+            return -11
+        if number == 215:  # AArch64 munmap, restricted to mmap reservations.
+            try:
+                m.unmap(args[0], args[1])
+                return 0
+            except ExecutionError:
+                return -22
+        if number == 222:  # AArch64 mmap, anonymous private mappings only.
+            address, length, prot, flags, fd, offset = args
+            if length == 0 or length > 1 << 40 or offset != 0 or fd & 0xFFFFFFFF != 0xFFFFFFFF:
+                return -22
+            if flags & ~(0x2 | 0x20 | 0x4000) or flags & 0x2 == 0 or flags & 0x20 == 0:
+                raise Unsupported(f"VFS mmap flags {flags:#x} or file-backed mapping not modeled")
+            size = (length + 0xFFF) & -0x1000
+            try:
+                base = m.mmap_anonymous(size, prot)
+            except ExecutionError:
+                return -12
+            m.substitute("mmap-anonymous", address=hex(base), length=hex(size), prot=prot, flags=hex(flags),
+                         committed=bool(prot))
+            return base
+        if number == 226:  # AArch64 mprotect.
+            try:
+                m.protect(args[0], args[1], args[2])
+                return 0
+            except ExecutionError:
+                return -12  # -ENOMEM for unmapped or invalid ranges.
+        raise Unsupported(f"unmodeled syscall: {number}")
+
+
+def compare(left, right):
+    for a, b in zip(left, right):
+        if a != b:
+            return a - b
+    return (len(left) > len(right)) - (len(left) < len(right))

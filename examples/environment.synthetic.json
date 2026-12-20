@@ -1,0 +1,39 @@
+{
+  "wall_time_ns": 1700000000123456789,
+  "clocks_ns": {"1": 123456789000, "4": 123456789000, "6": 123456789000, "7": 123456789000},
+  "pid": 1000,
+  "uid": 1000,
+  "seed": 0,
+  "cpus": 1,
+  "single_thread": true,
+  "auxv": {"6": 4096, "16": 0, "17": 100, "23": 0, "26": 0},
+  "properties": {},
+  "directories": [
+    "/data/user/0/com.example.app",
+    "/data/user/0/com.example.app/app_data",
+    "/data/user/0/com.example.app/files",
+    "/data/user/0/com.example.app/cache"
+  ],
+  "package_code_path": "/data/app/com.example.app/base.apk",
+  "files": {},
+  "imports": {},
+  "runtime_import_overrides": [
+    "free", "pthread_create",
+    "__loader_shared_globals",
+    "__loader_dlopen", "__loader_dlsym", "__loader_dlvsym", "__loader_dlerror",
+    "__loader_dlclose", "__loader_dladdr", "__loader_dl_iterate_phdr",
+    "__loader_cfi_fail",
+    "__loader_android_get_LD_LIBRARY_PATH",
+    "__loader_android_get_application_target_sdk_version",
+    "__loader_android_dlopen_ext", "__loader_android_create_namespace",
+    "__loader_android_dlwarning", "__loader_android_get_exported_namespace",
+    "__loader_android_init_anonymous_namespace", "__loader_android_link_namespaces",
+    "__loader_android_set_application_target_sdk_version",
+    "__loader_android_update_LD_LIBRARY_PATH",
+    "__loader_add_thread_local_dtor", "__loader_remove_thread_local_dtor"
+  ],
+  "ifunc_hwcap": 0,
+  "ifunc_hwcap2": 0,
+  "ifunc_hwcap_source": "synthetic baseline; generic IFUNC implementations selected",
+  "source": "Synthetic deterministic diagnostic environment, not observed device values. HWCAP=0 selects non-LSE paths; AT_RANDOM is derived from the explicit seed at first use. malloc/calloc/realloc are not overridden and bind to the real loaded libc.so; free remains a guarded boundary stub that audits harness/boundary pointers and tail-calls the real libc free for mmap-allocation pointers. libc Scudo top-byte header tags are neutralized by the adapter's hash-pinned runtime_library_patches because the Unicorn CPU TLB lacks the AArch64 TBI data path."
+}

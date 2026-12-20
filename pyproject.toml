@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools==82.0.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stonemu"
+version = "0.1.0"
+description = "Artifact-driven ARM64 native and bytecode VM research emulator"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["unicorn==2.1.4", "capstone==5.0.9"]
+
+[project.scripts]
+stonemu = "stonemu.cli:main"
+
+[tool.setuptools]
+packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.vm", "stonemu.tests"]
+
+[tool.setuptools.package-data]
+stonemu = ["adapters/*.json", "examples/*.json", "docs/*.md"]

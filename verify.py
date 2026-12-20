@@ -1,0 +1,47 @@
+"""Run the complete offline self-check; optionally require real artifact regression."""
+from __future__ import annotations
+
+import argparse
+import ast
+from pathlib import Path
+import unittest
+
+from .cli import doctor, emit
+from .errors import ResearchError
+from .io import write_json
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, help="if supplied, matching known-artifact regression is required, never skipped")
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args(argv)
+    if args.report and args.report.exists():
+        parser.error("report destination already exists")
+    root = Path(__file__).resolve().parent
+    sources = sorted(root.glob("*.py")) + sorted(root.glob("core/*.py")) + sorted(root.glob("android/*.py")) + sorted(root.glob("vm/*.py")) + sorted(root.glob("tests/*.py"))
+    for source in sources:
+        ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    environment = doctor()
+    if not environment["ok"]:
+        emit(environment, args.report)
+        return 1
+    suite = unittest.defaultTestLoader.discover(str(root / "tests"), top_level_dir=str(root.parent))
+    tests = unittest.TextTestRunner(verbosity=2).run(suite)
+    result = {"ok": tests.wasSuccessful() and not tests.skipped, "sources_parsed": len(sources), "doctor": environment,
+              "tests": {"run": tests.testsRun, "failures": len(tests.failures), "errors": len(tests.errors), "skipped": len(tests.skipped)},
+              "artifact_regression": "not requested", "production_requests": 0, "device_access": False}
+    if args.workspace:
+        try:
+            from .workspace import Workspace
+            from .verify_artifacts import verify
+            result["artifact_regression"] = verify(Workspace(args.workspace))
+        except (ResearchError, OSError, ValueError) as error:
+            result["ok"] = False
+            result["artifact_regression"] = {"ok": False, "error": str(error)}
+    emit(result, args.report)
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

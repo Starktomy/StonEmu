@@ -1,0 +1,101 @@
+"""Declarative Java/JNI boundary models; no ART bytecode is executed here.
+
+Specs bind method signatures to explicit symbolic results. The core does not
+contain application class names; each build/workspace supplies its own model.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from ..errors import ArtifactError
+from ..io import digest, load_json, read_bytes
+
+
+def validate_model(document):
+    if not isinstance(document, dict) or document.get("schema") != 1:
+        raise ArtifactError("Java model schema must be 1")
+    if not isinstance(document.get("source"), str) or not document["source"].strip():
+        raise ArtifactError("Java model needs a provenance source")
+    # Local import avoids a module cycle with jni.py, which owns signature().
+    from .jni import signature
+
+    objects = document.get("objects", {})
+    if not isinstance(objects, dict) or len(objects) > 4096:
+        raise ArtifactError("Java model objects must be a bounded dictionary")
+    for key, item in objects.items():
+        if (not isinstance(key, str) or not key or not isinstance(item, dict) or
+                not isinstance(item.get("class"), str) or not item["class"] or
+                any(c.isspace() for c in item["class"])):
+            raise ArtifactError("invalid Java model object: " + str(key))
+        if item.get("model", "plain") not in ("class_loader", "plain"):
+            raise ArtifactError("unknown Java object model for " + key)
+        fields = item.get("fields", {})
+        if not isinstance(fields, dict) or len(fields) > 4096:
+            raise ArtifactError("Java object fields must be a bounded dictionary: " + key)
+        for field_name, value in fields.items():
+            if not isinstance(field_name, str) or not field_name or any(c.isspace() for c in field_name):
+                raise ArtifactError("invalid Java object field name: " + str(field_name))
+            if type(value) in (int, bool):
+                if not -(1 << 63) <= int(value) < 1 << 64:
+                    raise ArtifactError("Java object integer field out of range")
+            elif isinstance(value, dict) and value.get("type") == "string" and isinstance(value.get("value"), str) and len(value["value"]) <= 1024 * 1024:
+                pass
+            elif isinstance(value, dict) and value.get("type") == "object" and value.get("object") in objects:
+                pass
+            else:
+                raise ArtifactError("unsupported Java object field value: " + str(field_name))
+    methods = document.get("methods", [])
+    if not isinstance(methods, list) or len(methods) > 4096:
+        raise ArtifactError("Java model methods must be a bounded list")
+    seen = set()
+    for item in methods:
+        if not isinstance(item, dict):
+            raise ArtifactError("Java model method must be an object")
+        cls, name, descriptor = item.get("class"), item.get("name"), item.get("signature")
+        static = item.get("static")
+        if (not isinstance(cls, str) or not cls or any(c.isspace() for c in cls) or
+                not isinstance(name, str) or not name or any(c.isspace() for c in name) or
+                not isinstance(static, bool)):
+            raise ArtifactError("invalid Java model method identity")
+        signature(descriptor)
+        key = (cls, name, descriptor, static)
+        if key in seen:
+            raise ArtifactError("duplicate Java model method: " + repr(key))
+        seen.add(key)
+        action = item.get("action")
+        if not isinstance(action, dict):
+            raise ArtifactError("unsupported Java model action for " + repr(key))
+        kind = action.get("kind")
+        if kind == "return_object":
+            if action.get("object") not in objects:
+                raise ArtifactError("Java model action references unknown object: " + str(action.get("object")))
+        elif kind == "constant":
+            value = action.get("value")
+            if type(value) not in (int, bool) or not -(1 << 63) <= int(value) < 1 << 64:
+                raise ArtifactError("Java model constant must be boolean or 64-bit integer")
+        elif kind == "string":
+            value = action.get("value")
+            if not isinstance(value, str) or len(value) > 1024 * 1024:
+                raise ArtifactError("Java model string action needs a bounded string")
+        elif kind == "field":
+            field_name = action.get("name")
+            if not isinstance(field_name, str) or not field_name or any(c.isspace() for c in field_name):
+                raise ArtifactError("Java model field action needs a field name")
+        elif kind == "store_fields":
+            params, _ = signature(descriptor)
+            mapping = action.get("fields")
+            if (not isinstance(mapping, dict) or not mapping or len(mapping) > 64 or any(
+                    not isinstance(name, str) or not name or any(c.isspace() for c in name) or
+                    type(index) is not int or not 0 <= index < len(params) for name, index in mapping.items())):
+                raise ArtifactError("Java model store_fields action needs valid parameter indices")
+        else:
+            raise ArtifactError("unsupported Java model action for " + repr(key))
+    return document
+
+
+def load_model(path):
+    path = Path(path)
+    raw = read_bytes(path)
+    document = load_json(path)
+    validate_model(document)
+    return {"document": document, "sha256": digest(raw), "name": path.name}

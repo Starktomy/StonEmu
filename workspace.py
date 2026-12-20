@@ -1,0 +1,198 @@
+"""Portable artifact bundles: SHA256 binds the ELF, companions, handlers and dumps."""
+from __future__ import annotations
+
+from pathlib import Path
+import posixpath
+
+from .core.elf import Elf
+from .errors import ArtifactError
+from .io import checked_bytes, child_path, digest, integer, load_json, read_bytes, write_json
+from .profile import load_adapter
+
+
+def create(directory, so, *, dependencies=(), modules=(), handler_source=None, adapter=None,
+           java_model=None, vfs_files=()):
+    directory = Path(directory)
+    if directory.exists():
+        raise ArtifactError("workspace must be a new directory")
+    artifacts = [("primary", Path(so)), *[(Path(p).name, Path(p)) for p in dependencies]]
+    if len({key for key, _ in artifacts}) != len(artifacts):
+        raise ArtifactError("duplicate dependency keys")
+    loaded = [(key, path, Elf.open(path)) for key, path in artifacts]
+    main = loaded[0][2]
+    adapter_doc = load_adapter(adapter, main) if adapter else None
+    handler_doc = None
+    if handler_source:
+        from .vm.handlers import import_table
+        handler_doc = import_table(handler_source, main)
+    elif adapter_doc and adapter_doc.get("dispatch"):
+        from .vm.handlers import from_dispatch
+        dispatch = adapter_doc["dispatch"]
+        handler_doc = from_dispatch(main, integer(dispatch["table_rva"]), integer(dispatch["count"]),
+            vpc_register=adapter_doc["vm"]["registers"]["vpc"], source=dispatch["source"], adjustments=dispatch.get("adjustments", []))
+    module_data = [(Path(path).stem, Path(path), read_bytes(path)) for path in modules]
+    if len({name for name, _, _ in module_data}) != len(module_data):
+        raise ArtifactError("duplicate module dump labels")
+    java_model_file = None
+    if java_model is not None:
+        from .android.javamodel import load_model
+        java_model_file = (read_bytes(java_model), load_model(java_model)["sha256"], Path(java_model).name)
+    prepared_vfs = []
+    seen_vfs = set()
+    for item in vfs_files:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ArtifactError("vfs_files needs (VFS path, host path) pairs")
+        vfs_path, host_path = item
+        if not isinstance(vfs_path, str) or not vfs_path.startswith("/") or "\0" in vfs_path:
+            raise ArtifactError("VFS file path must be a bounded absolute string")
+        if posixpath.normpath(vfs_path) != vfs_path or vfs_path == "/":
+            raise ArtifactError("VFS file path must be normalized absolute: " + vfs_path)
+        if vfs_path in seen_vfs:
+            raise ArtifactError("duplicate VFS file path: " + vfs_path)
+        seen_vfs.add(vfs_path)
+        host_path = Path(host_path)
+        data = read_bytes(host_path, limit=512 * 1024 * 1024)
+        prepared_vfs.append((vfs_path, host_path, data, digest(data)))
+    directory.mkdir(parents=True)
+    (directory / "artifacts").mkdir()
+    manifest = {"schema": 1, "format": "stonemu-workspace", "target": "primary", "images": [],
+                "modules": {}, "vfs_files": [],
+                "environment": {"wall_time_ns": 0, "pid": 1000, "uid": 1000,
+                "seed": 0, "single_thread": False, "properties": {}, "files": {}},
+                "boundary": "empty/synthetic environment, no automatic device collection or unknown-input fallback"}
+    for index, (key, path, elf) in enumerate(loaded):
+        name = f"artifacts/{elf.sha256}.so"
+        if not (directory / name).exists():
+            with (directory / name).open("xb") as stream:
+                stream.write(elf.data)
+        manifest["images"].append({"key": key, "file": name, "sha256": elf.sha256,
+                                  "size": len(elf.data), "base": hex(0x40000000 + index * 0x40000000),
+                                  "source_name": path.name})
+    for name, path, data in module_data:
+        filename = "artifacts/" + digest(data) + ".bin"
+        if not (directory / filename).exists():
+            with (directory / filename).open("xb") as stream:
+                stream.write(data)
+        manifest["modules"][name] = {"file": filename, "sha256": digest(data), "size": len(data),
+                                     "source_name": path.name, "data_base": None,
+                                     "provenance": "explicit input dump; runtime identity not inferred from filename"}
+    if adapter_doc:
+        write_json(directory / "adapter.json", adapter_doc)
+        manifest["adapter"] = "adapter.json"
+    if handler_doc:
+        write_json(directory / "handlers.json", handler_doc)
+        manifest["handlers"] = "handlers.json"
+    if java_model_file:
+        data, sha, source_name = java_model_file
+        with (directory / "java-model.json").open("xb") as stream:
+            stream.write(data)
+        manifest["java_model"] = {"file": "java-model.json", "sha256": sha, "source_name": source_name}
+    for vfs_path, host_path, data, sha in prepared_vfs:
+        filename = f"artifacts/{sha}.bin"
+        if not (directory / filename).exists():
+            with (directory / filename).open("xb") as stream:
+                stream.write(data)
+        manifest["vfs_files"].append({"path": vfs_path, "file": filename, "sha256": sha,
+                                      "size": len(data), "source_name": host_path.name, "mode": 0o100644})
+    write_json(directory / "workspace.json", manifest)
+    return manifest
+
+
+class Workspace:
+    def __init__(self, path):
+        self.path = Path(path)
+        if self.path.is_dir():
+            self.path = self.path / "workspace.json"
+        self.root = self.path.parent
+        self.doc = load_json(self.path)
+        if not isinstance(self.doc, dict) or self.doc.get("schema") != 1 or self.doc.get("format") != "stonemu-workspace":
+            raise ArtifactError("invalid workspace manifest")
+        rows = self.doc.get("images")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+            raise ArtifactError("invalid ELF image list")
+        self.images = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("key"), str) or not row["key"]:
+                raise ArtifactError("invalid ELF image record")
+            data = checked_bytes(child_path(self.root, row.get("file")), row.get("sha256"), size=row.get("size"))
+            elf = Elf(data, row.get("source_name", row["key"]))
+            self.images.append((row["key"], elf, integer(row.get("base"), "ELF load bias")))
+        if len({key for key, _, _ in self.images}) != len(self.images):
+            raise ArtifactError("duplicate workspace image keys")
+        self.target = self.doc.get("target")
+        if self.target not in {key for key, _, _ in self.images}:
+            raise ArtifactError("workspace target missing")
+        self.main_elf = next(elf for key, elf, _ in self.images if key == self.target)
+        self.adapter = load_adapter(child_path(self.root, self.doc["adapter"]), self.main_elf) if self.doc.get("adapter") else None
+        self.handlers = load_json(child_path(self.root, self.doc["handlers"])) if self.doc.get("handlers") else None
+        if self.handlers:
+            from .vm.handlers import verify_table
+            verify_table(self.handlers, self.main_elf)
+        self.java_model = None
+        self.vfs_files = []
+        vfs_rows = self.doc.get("vfs_files", [])
+        if not isinstance(vfs_rows, list) or len(vfs_rows) > 256:
+            raise ArtifactError("invalid workspace VFS file list")
+        seen_vfs = set()
+        for row in vfs_rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("path"), str) or not row["path"].startswith("/") or
+                    "\0" in row["path"] or posixpath.normpath(row["path"]) != row["path"] or row["path"] == "/"):
+                raise ArtifactError("invalid workspace VFS file path")
+            if row["path"] in seen_vfs or not isinstance(row.get("file"), str) or not row.get("sha256"):
+                raise ArtifactError("duplicate or incomplete workspace VFS file record")
+            if type(row.get("mode", 0o100644)) is not int or not 0 <= row.get("mode", 0o100644) <= 0o177777:
+                raise ArtifactError("invalid workspace VFS file mode")
+            checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
+            seen_vfs.add(row["path"])
+            self.vfs_files.append(row)
+        if self.doc.get("java_model"):
+            from .android.javamodel import load_model
+            row = self.doc["java_model"]
+            if not isinstance(row, dict) or not row.get("file") or not row.get("sha256"):
+                raise ArtifactError("workspace Java model needs file and sha256")
+            model_path = child_path(self.root, row["file"])
+            checked_bytes(model_path, row["sha256"])
+            model = load_model(model_path)
+            if model["sha256"] != row["sha256"]:
+                raise ArtifactError("workspace Java model identity mismatch")
+            self.java_model = model
+
+    def module(self, name):
+        modules = self.doc.get("modules", {})
+        if name not in modules:
+            raise ArtifactError("workspace module not found: " + name)
+        row = modules[name]
+        raw = checked_bytes(child_path(self.root, row["file"]), row.get("sha256"), size=row.get("size"))
+        from .vm.module import Module
+        # A runtime dump can have its TLV erased. Explicit execution only needs its
+        # header/code bytes; do not import unrelated old-version template tables.
+        module = Module(raw, template=self._template(row) if row.get("template") else None)
+        return module, row
+
+    def _template(self, row):
+        from .vm.module import Module
+        if not isinstance(row.get("template"), dict):
+            raise ArtifactError("runtime module needs an explicit hash-bound compact template")
+        template = row["template"]
+        return Module(checked_bytes(child_path(self.root, template["file"]), template["sha256"]))
+
+    def build(self, *, environment=None, trace=False):
+        from .core.machine import Machine
+        from .core.loader import Loader
+        from .android.runtime import Android
+        machine = Machine(trace=trace)
+        android = Android(machine, self.doc.get("environment") if environment is None else environment)
+        loader = Loader(machine, android)
+        android.loader = loader
+        for key, elf, base in self.images:
+            loader.add(key, elf, base)
+        loader.relocate()
+        for row in self.vfs_files:
+            if row["path"] in android.files:
+                raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])
+            data = checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
+            android.add_file(row["path"], data, mode=row.get("mode", 0o100644))
+        if self.adapter and self.adapter.get("runtime_hooks") is not None:
+            from .runtime_hooks import install_runtime_hooks
+            android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)
+        return machine, android, loader
