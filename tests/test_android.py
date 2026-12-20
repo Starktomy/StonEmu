@@ -250,6 +250,28 @@ class AndroidTests(unittest.TestCase):
         self.assertFalse(m.contains(reserved, PAGE))
         self.assertEqual(raw(226, 0x100000, PAGE, 3), -12)
 
+    def test_rlimit_syscall_model(self):
+        m = Machine()
+        android = Android(m, {"rlimits": {"7": [1024, 4096]}})
+        buffer = m.alloc(16)
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        self.assertEqual(raw(163, 7, buffer), 0)
+        self.assertEqual(struct.unpack("<QQ", m.read(buffer, 16)), (1024, 4096))
+        m.write(buffer, struct.pack("<QQ", 2048, 4096))
+        self.assertEqual(raw(164, 7, buffer), 0)
+        self.assertEqual(raw(163, 7, buffer), 0)
+        self.assertEqual(struct.unpack("<QQ", m.read(buffer, 16)), (2048, 4096))
+        with self.assertRaisesRegex(Unsupported, "rlimit resource"):
+            raw(163, 3, buffer)
+        with self.assertRaises(ArtifactError):
+            Android(m, {"rlimits": {"7": [4096, 1024]}})
+
     def test_auxv_shared_globals_and_loader_overrides(self):
         m = Machine()
         android = Android(m, {"auxv": {"16": 0, "26": 0}, "runtime_import_overrides": ["malloc"]})
@@ -553,6 +575,43 @@ class JniTests(unittest.TestCase):
             self.jni.load_model({"schema": 1, "source": "bad", "methods": [{
                 "class": "x", "name": "y", "signature": "()V", "static": True,
                 "action": {"kind": "return_object", "object": "missing"}}]})
+
+    def test_conditional_java_model_dispatch(self):
+        doc = {
+            "schema": 1, "source": "synthetic conditional actions",
+            "methods": [
+                {"class": "test/Cap", "name": "cmd", "signature": "(I)Ljava/lang/String;", "static": True,
+                 "when": [{"index": 0, "equals": 135}], "action": {"kind": "string", "value": "token"}},
+                {"class": "test/Cap", "name": "cmd", "signature": "(I)Ljava/lang/String;", "static": True,
+                 "when": [{"index": 0, "in": [122, 123]}], "action": {"kind": "string", "value": "name"}},
+                {"class": "test/Cap", "name": "cmd", "signature": "(I)Ljava/lang/String;", "static": True,
+                 "action": {"kind": "string", "value": "default"}},
+                {"class": "test/Cap", "name": "lookup", "signature": "(I)I", "static": True,
+                 "when": [{"index": 0, "equals": -1}], "action": {"kind": "constant", "value": 9}},
+                {"class": "test/Cap", "name": "lookup", "signature": "(I)I", "static": True,
+                 "when": [{"index": 0, "equals": 1}], "action": {"kind": "constant", "value": 11}},
+                {"class": "test/Read", "name": "sp", "signature": "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                 "static": True, "when": [{"index": 0, "equals": "LOCAL"}, {"index": 1, "equals": "hash"}],
+                 "action": {"kind": "string", "value": "utdid"}}]}
+        self.jni.load_model(doc)
+        cls = self.jni.class_handle("test/Cap")
+        cmd = self.jni.method("test/Cap", "cmd", "(I)Ljava/lang/String;", static=True)
+        for argument, expected in ((135, "token"), (122, "name"), (123, "name"), (7, "default")):
+            self.assertEqual(self.jni.text(self.call("CallStaticObjectMethod", cls, cmd, argument)), expected)
+        lookup = self.jni.method("test/Cap", "lookup", "(I)I", static=True)
+        self.assertEqual(self.call("CallStaticIntMethod", cls, lookup, 0xFFFFFFFF), 9)
+        self.assertEqual(self.call("CallStaticIntMethod", cls, lookup, 1), 11)
+        read_cls = self.jni.class_handle("test/Read")
+        sp = self.jni.method("test/Read", "sp", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", static=True)
+        result = self.call("CallStaticObjectMethod", read_cls, sp, self.jni.string("LOCAL"), self.jni.string("hash"))
+        self.assertEqual(self.jni.text(result), "utdid")
+        with self.assertRaisesRegex(ExecutionError, "no matching condition"):
+            self.call("CallStaticObjectMethod", read_cls, sp, self.jni.string("LOCAL"), self.jni.string("other"))
+        bad = {"schema": 1, "source": "bad condition", "methods": [{
+            "class": "x", "name": "y", "signature": "(Ljava/lang/Object;)V", "static": True,
+            "when": [{"index": 0, "equals": 1}], "action": {"kind": "constant", "value": 0}}]}
+        with self.assertRaises(ArtifactError):
+            self.jni.load_model(bad)
 
     def test_thread_stacktrace_and_java_call_arguments(self):
         thread_cls = self.call("FindClass", self.m.alloc(b"java/lang/Thread\0"))

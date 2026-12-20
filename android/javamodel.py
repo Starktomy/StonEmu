@@ -11,6 +11,37 @@ from ..errors import ArtifactError
 from ..io import digest, load_json, read_bytes
 
 
+def _validate_when(raw, params, label):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 16:
+        raise ArtifactError(label + " when must be a bounded nonempty condition list")
+    for index, condition in enumerate(raw):
+        clabel = f"{label} when[{index}]"
+        if not isinstance(condition, dict):
+            raise ArtifactError(clabel + " must be an object")
+        if set(condition) not in ({"index", "equals"}, {"index", "in"}):
+            raise ArtifactError(clabel + " needs exact index and equals/in fields")
+        position = condition["index"]
+        if type(position) is not int or not 0 <= position < len(params):
+            raise ArtifactError(clabel + " index out of range")
+        param = params[position]
+        values = condition["equals"] if "equals" in condition else condition["in"]
+        if "in" in condition:
+            if not isinstance(values, list) or not 1 <= len(values) <= 64:
+                raise ArtifactError(clabel + " in must be a bounded list")
+        else:
+            values = [values]
+        if param == "Ljava/lang/String;":
+            if any(not isinstance(value, str) or len(value) > 1024 * 1024 for value in values):
+                raise ArtifactError(clabel + " string condition values must be bounded strings")
+        elif param in ("Z", "B", "C", "S", "I", "J"):
+            if any(type(value) not in (int, bool) or
+                   not -(1 << 63) <= int(value) < 1 << 64 or
+                   (param == "Z" and type(value) is int and value not in (0, 1)) for value in values):
+                raise ArtifactError(clabel + " integer condition values out of range")
+        else:
+            raise ArtifactError(clabel + " supports only primitive integer or Ljava/lang/String; parameters")
+
+
 def validate_model(document):
     if not isinstance(document, dict) or document.get("schema") != 1:
         raise ArtifactError("Java model schema must be 1")
@@ -47,7 +78,7 @@ def validate_model(document):
     methods = document.get("methods", [])
     if not isinstance(methods, list) or len(methods) > 4096:
         raise ArtifactError("Java model methods must be a bounded list")
-    seen = set()
+    unconditional = set()
     for item in methods:
         if not isinstance(item, dict):
             raise ArtifactError("Java model method must be an object")
@@ -57,11 +88,15 @@ def validate_model(document):
                 not isinstance(name, str) or not name or any(c.isspace() for c in name) or
                 not isinstance(static, bool)):
             raise ArtifactError("invalid Java model method identity")
-        signature(descriptor)
+        params, _ = signature(descriptor)
         key = (cls, name, descriptor, static)
-        if key in seen:
+        when = item.get("when")
+        if when is not None:
+            _validate_when(when, params, "Java model method " + repr(key))
+        elif key in unconditional:
             raise ArtifactError("duplicate Java model method: " + repr(key))
-        seen.add(key)
+        if when is None:
+            unconditional.add(key)
         action = item.get("action")
         if not isinstance(action, dict):
             raise ArtifactError("unsupported Java model action for " + repr(key))

@@ -136,39 +136,83 @@ class Jni:
             self.objects[handle]["model"] = model
         return handle
 
+    def _action_handler(self, action):
+        kind = action.get("kind")
+        if kind == "return_object":
+            target = action["object"]
+            def handler(obj, args, target=target):
+                return self.named_object(target)
+        elif kind == "constant":
+            value = (1 if action["value"] else 0) if type(action["value"]) is bool else action["value"]
+            def handler(obj, args, value=value):
+                return value
+        elif kind == "string":
+            value = action["value"]
+            def handler(obj, args, value=value):
+                return self.string(value)
+        elif kind == "field":
+            field_name = action["name"]
+            def handler(obj, args, field_name=field_name):
+                return self.get(obj)["fields"][field_name]
+        elif kind == "store_fields":
+            mapping = dict(action["fields"])
+            def handler(obj, args, mapping=mapping):
+                record = self.get(obj)
+                for field_name, index in mapping.items():
+                    record["fields"][field_name] = args[index]
+                return None
+        else:
+            raise ArtifactError("unsupported Java model action")
+        return handler
+
+    def _condition_matches(self, param, actual, values):
+        if param == "Ljava/lang/String;":
+            if not actual:
+                return False
+            record = self.objects.get(actual)
+            if not record or record.get("class") != "java/lang/String":
+                return False
+            return record.get("value") in values
+        if param in ("Z", "B", "C", "S", "I"):
+            if not isinstance(actual, int):
+                return False
+            normalized = actual & 0xFFFFFFFF
+            return any(normalized == (int(value) & 0xFFFFFFFF) for value in values)
+        if param == "J":
+            if not isinstance(actual, int):
+                return False
+            normalized = actual & ((1 << 64) - 1)
+            return any(normalized == (int(value) & ((1 << 64) - 1)) for value in values)
+        return False
+
     def load_model(self, document):
         """Install a validated declarative Java method boundary model."""
         from .javamodel import validate_model
         validate_model(document)
         self.object_specs = dict(document.get("objects", {}))
+        grouped, order = {}, []
         for item in document.get("methods", []):
-            action = item["action"]
-            if action["kind"] == "return_object":
-                target = action["object"]
-                def handler(obj, args, target=target):
-                    return self.named_object(target)
-            elif action["kind"] == "constant":
-                value = (1 if action["value"] else 0) if type(action["value"]) is bool else action["value"]
-                def handler(obj, args, value=value):
-                    return value
-            elif action["kind"] == "string":
-                value = action["value"]
-                def handler(obj, args, value=value):
-                    return self.string(value)
-            elif action["kind"] == "field":
-                field_name = action["name"]
-                def handler(obj, args, field_name=field_name):
-                    return self.get(obj)["fields"][field_name]
-            elif action["kind"] == "store_fields":
-                mapping = dict(action["fields"])
-                def handler(obj, args, mapping=mapping):
-                    record = self.get(obj)
-                    for field_name, index in mapping.items():
-                        record["fields"][field_name] = args[index]
-                    return None
-            else:
-                raise ArtifactError("unsupported Java model action")
-            self.register(item["class"], item["name"], item["signature"], handler, static=item["static"])
+            key = (item["class"], item["name"], item["signature"], item["static"])
+            params, _ = signature(item["signature"])
+            conditions = []
+            for condition in item.get("when") or []:
+                position = condition["index"]
+                values = condition["in"] if "in" in condition else [condition["equals"]]
+                conditions.append((position, params[position], list(values)))
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            grouped[key].append((conditions, self._action_handler(item["action"])))
+        for key in order:
+            entries = grouped[key]
+            ordered = [entry for entry in entries if entry[0]] + [entry for entry in entries if not entry[0]]
+            def handler(obj, args, ordered=ordered, key=key):
+                for conditions, action in ordered:
+                    if all(self._condition_matches(param, args[position], values)
+                           for position, param, values in conditions):
+                        return action(obj, args)
+                raise ExecutionError("Java model method has no matching condition: " + repr(key))
+            self.register(key[0], key[1], key[2], handler, static=key[3])
         self.model_meta = {"source": document["source"], "objects": len(self.object_specs),
                            "methods": len(document.get("methods", []))}
 

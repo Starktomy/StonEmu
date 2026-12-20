@@ -376,6 +376,12 @@ class BundleTests(unittest.TestCase):
                 create(root / "dup", source, vfs_files=[("/a", host), ("/a", host)])
             with self.assertRaisesRegex(ArtifactError, "both environment and workspace"):
                 work.build(environment={"files": {"/data/app/demo/base.apk": {"text": "x"}}})
+            timed = root / "timed"
+            create(timed, source, vfs_files=[("/data/app/demo/base.apk", host, 1796283221)])
+            _, timed_android, _ = Workspace(timed).build(environment={"files": {}})
+            self.assertEqual(timed_android.files["/data/app/demo/base.apk"]["mtime"], 1796283221)
+            with self.assertRaises(ArtifactError):
+                create(root / "bad-time", source, vfs_files=[("/a", host, -1)])
             artifact = directory / work.doc["vfs_files"][0]["file"]
             artifact.write_bytes(payload + b"\0")
             with self.assertRaisesRegex(ArtifactError, "identity mismatch"):

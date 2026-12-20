@@ -270,7 +270,7 @@ class RuntimeHooks:
                 state["normalized"] = True
                 return
             if value != expected:
-                raise ExecutionError("runtime hook observed an unexpected init status value")
+                raise ExecutionError(f"runtime hook observed an unexpected init status value: {value:#x}")
             machine.wq(x25 + vreg * 8, replace)
             state["normalized"] = True
             machine.substitute("runtime-helper-status-normalized", hook=row["name"], handler_rva=hex(handler_rva),

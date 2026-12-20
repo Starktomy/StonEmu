@@ -43,6 +43,19 @@ class Android:
         self.auxv = {integer(k, "auxv key"): integer(v, "auxv value") for k, v in self.env.get("auxv", {}).items()}
         self.clocks = {integer(k, "clock id"): integer(v, "clock nanoseconds", maximum=(1 << 63) - 1)
                        for k, v in self.env.get("clocks_ns", {}).items()}
+        rlimits = self.env.get("rlimits", {})
+        if not isinstance(rlimits, dict) or len(rlimits) > 64:
+            raise ArtifactError("rlimits must be a bounded resource map")
+        self.rlimits = {}
+        for key, value in rlimits.items():
+            resource = integer(key, "rlimit resource", maximum=0xFFFFFFFF)
+            if (not isinstance(value, list) or len(value) != 2):
+                raise ArtifactError("rlimit value must be [current, maximum]")
+            current = integer(value[0], "rlimit current")
+            maximum = integer(value[1], "rlimit maximum")
+            if current > maximum:
+                raise ArtifactError("rlimit current exceeds maximum")
+            self.rlimits[resource] = (current, maximum)
         self.generic_models = self.env.get("imports", {})
         if not isinstance(self.generic_models, dict) or len(self.generic_models) > 4096:
             raise ArtifactError("invalid explicit import models")
@@ -1001,6 +1014,22 @@ class Android:
                 raise ExecutionError("getrandom size budget")
             m.write(pointer, self.rng.randbytes(size))
             return size
+        if number == 163:  # AArch64 getrlimit.
+            resource, pointer = args[0], args[1]
+            if resource not in self.rlimits:
+                raise Unsupported(f"rlimit resource {resource} not supplied")
+            current, maximum = self.rlimits[resource]
+            m.write(pointer, struct.pack("<QQ", current, maximum))
+            return 0
+        if number == 164:  # AArch64 setrlimit.
+            resource, pointer = args[0], args[1]
+            if resource not in self.rlimits:
+                raise Unsupported(f"rlimit resource {resource} not supplied")
+            current, maximum = struct.unpack("<QQ", m.read(pointer, 16))
+            if current > maximum:
+                return -22
+            self.rlimits[resource] = (current, maximum)
+            return 0
         if number in (172, 178):
             return self.pid
         if number == 32:  # AArch64 flock: uncontended single-process advisory lock.

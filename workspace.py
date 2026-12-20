@@ -40,9 +40,9 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
     prepared_vfs = []
     seen_vfs = set()
     for item in vfs_files:
-        if not isinstance(item, (tuple, list)) or len(item) != 2:
-            raise ArtifactError("vfs_files needs (VFS path, host path) pairs")
-        vfs_path, host_path = item
+        if not isinstance(item, (tuple, list)) or len(item) not in (2, 3):
+            raise ArtifactError("vfs_files needs (VFS path, host path) or (VFS path, host path, mtime) pairs")
+        vfs_path, host_path = item[0], item[1]
         if not isinstance(vfs_path, str) or not vfs_path.startswith("/") or "\0" in vfs_path:
             raise ArtifactError("VFS file path must be a bounded absolute string")
         if posixpath.normpath(vfs_path) != vfs_path or vfs_path == "/":
@@ -52,7 +52,8 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
         seen_vfs.add(vfs_path)
         host_path = Path(host_path)
         data = read_bytes(host_path, limit=512 * 1024 * 1024)
-        prepared_vfs.append((vfs_path, host_path, data, digest(data)))
+        mtime = integer(item[2], "VFS file mtime", maximum=(1 << 63) - 1) if len(item) == 3 else None
+        prepared_vfs.append((vfs_path, host_path, data, digest(data), mtime))
     directory.mkdir(parents=True)
     (directory / "artifacts").mkdir()
     manifest = {"schema": 1, "format": "stonemu-workspace", "target": "primary", "images": [],
@@ -87,13 +88,16 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
         with (directory / "java-model.json").open("xb") as stream:
             stream.write(data)
         manifest["java_model"] = {"file": "java-model.json", "sha256": sha, "source_name": source_name}
-    for vfs_path, host_path, data, sha in prepared_vfs:
+    for vfs_path, host_path, data, sha, mtime in prepared_vfs:
         filename = f"artifacts/{sha}.bin"
         if not (directory / filename).exists():
             with (directory / filename).open("xb") as stream:
                 stream.write(data)
-        manifest["vfs_files"].append({"path": vfs_path, "file": filename, "sha256": sha,
-                                      "size": len(data), "source_name": host_path.name, "mode": 0o100644})
+        row = {"path": vfs_path, "file": filename, "sha256": sha,
+               "size": len(data), "source_name": host_path.name, "mode": 0o100644}
+        if mtime is not None:
+            row["mtime"] = mtime
+        manifest["vfs_files"].append(row)
     write_json(directory / "workspace.json", manifest)
     return manifest
 
@@ -143,6 +147,8 @@ class Workspace:
                 raise ArtifactError("duplicate or incomplete workspace VFS file record")
             if type(row.get("mode", 0o100644)) is not int or not 0 <= row.get("mode", 0o100644) <= 0o177777:
                 raise ArtifactError("invalid workspace VFS file mode")
+            if "mtime" in row and (type(row["mtime"]) is not int or not 0 <= row["mtime"] < 1 << 63):
+                raise ArtifactError("invalid workspace VFS file mtime")
             data = checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
             self._vfs_data[row["path"]] = data
             seen_vfs.add(row["path"])
@@ -195,7 +201,8 @@ class Workspace:
         for row in self.vfs_files:
             if row["path"] in android.files:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])
-            android.add_file(row["path"], self._vfs_data[row["path"]], mode=row.get("mode", 0o100644))
+            android.add_file(row["path"], self._vfs_data[row["path"]], mtime=row.get("mtime"),
+                             mode=row.get("mode", 0o100644))
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)
