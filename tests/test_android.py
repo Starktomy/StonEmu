@@ -52,6 +52,9 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(self.call("getauxval", 16), 0)
         with self.assertRaisesRegex(ExecutionError, "auxv key not supplied"):
             self.call("getauxval", 1)
+        missing = self.m.alloc(b"missing\0")
+        with self.assertRaisesRegex(ExecutionError, "property not supplied"):
+            self.call("__system_property_get", missing, output)
         self.call("clock_gettime", 0, output)
         self.assertEqual(struct.unpack("<qq", self.m.read(output, 16)), (1, 234567890))
         with self.assertRaisesRegex(ExecutionError, "clock value not supplied"):
@@ -59,6 +62,14 @@ class AndroidTests(unittest.TestCase):
         self.call("gettimeofday", output, 0)
         self.assertEqual(struct.unpack("<qq", self.m.read(output, 16)), (1, 234567))
         self.assertTrue(self.m.last_report["substitutions"])
+        m = Machine()
+        android = Android(m, {"missing_property": "empty"})
+        out = m.alloc(8)
+        self.assertEqual(m.call(android.resolve("__system_property_get"), [m.alloc(b"missing\0"), out]), 0)
+        self.assertEqual(m.read(out, 1), b"\0")
+        self.assertTrue(any(item["kind"] == "property-missing" for item in m.last_report["substitutions"]))
+        with self.assertRaises(ArtifactError):
+            Android(Machine(), {"missing_property": "ignore"})
 
     def test_vfs_read_write_stat(self):
         path = self.m.alloc(b"/fixture\0")
@@ -74,6 +85,44 @@ class AndroidTests(unittest.TestCase):
         self.call("close", fd)
         self.assertEqual(self.call("read", fd, output, 1), MASK)
         self.assertEqual(self.call("open", self.m.alloc(b"/not-supplied\0"), 0), MASK)
+
+    def test_vfs_configured_inode_stat_identity(self):
+        m = Machine()
+        android = Android(m, {"directories": ["/data", "/data/state"],
+            "files": {"/data/state/entry": {"text": "value"}},
+            "inodes": {"/data/state": 28072, "/data/state/entry": 12345}})
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        def ptr(text):
+            return m.alloc(text.encode() + b"\0")
+        at = 0xFFFFFF9C
+        statbuf = m.alloc(128)
+        path = ptr("/data/state")
+        self.assertEqual(raw(79, at, path, statbuf, 0), 0)
+        self.assertEqual(struct.unpack("<Q", m.read(statbuf + 8, 8))[0], 28072)
+        fd = raw(56, at, path, 0x4000)
+        self.assertGreaterEqual(fd, 10)
+        self.assertEqual(raw(80, fd, statbuf), 0)
+        self.assertEqual(struct.unpack("<Q", m.read(statbuf + 8, 8))[0], 28072)
+        self.assertEqual(raw(57, fd), 0)
+        file_path = ptr("/data/state/entry")
+        self.assertEqual(raw(79, at, file_path, statbuf, 0), 0)
+        self.assertEqual(struct.unpack("<Q", m.read(statbuf + 8, 8))[0], 12345)
+        fd = raw(56, at, file_path, 0)
+        self.assertEqual(raw(80, fd, statbuf), 0)
+        self.assertEqual(struct.unpack("<Q", m.read(statbuf + 8, 8))[0], 12345)
+        self.assertEqual(raw(57, fd), 0)
+        self.assertEqual(raw(38, at, file_path, at, ptr("/data/state/renamed")), 0)
+        self.assertEqual(raw(79, at, ptr("/data/state/renamed"), statbuf, 0), 0)
+        self.assertEqual(struct.unpack("<Q", m.read(statbuf + 8, 8))[0], 12345)
+        for bad in ({"relative": 1}, {"/bad/../path": 1}, {"/zero": 0}):
+            with self.assertRaises(ArtifactError):
+                Android(Machine(), {"inodes": bad})
 
     def test_vfs_directory_descriptors(self):
         m = Machine()
@@ -300,6 +349,26 @@ class AndroidTests(unittest.TestCase):
         self.assertTrue(m.contains(heap, 32, 3))
         with self.assertRaises(ArtifactError):
             Android(m, {"runtime_import_overrides": ["not_a_real_model"]})
+
+    def test_dlsym_handle_respects_runtime_import_overrides(self):
+        m = Machine()
+        android = Android(m, {"properties": {"test": "hello"},
+                               "runtime_import_overrides": ["__system_property_get"]})
+        loader = Loader(m, android)
+        android.loader = loader
+        raw, _ = elf_image(export="__system_property_get", soname="libc.so")
+        image = loader.add("fixture", Elf(raw), 0x10000000)
+        loader.relocate()
+        dlopen = android.resolve("dlopen")
+        handle = m.call(dlopen, [m.alloc(b"/system/lib64/libc.so\0"), 2])
+        self.assertEqual(handle, 0xD100)
+        dlsym = android.resolve("dlsym")
+        resolved = m.call(dlsym, [handle, m.alloc(b"__system_property_get\0")])
+        self.assertEqual(resolved, android.resolve("__system_property_get"))
+        self.assertNotEqual(resolved, image.address("__system_property_get"))
+        out = m.alloc(32)
+        self.assertEqual(m.call(resolved, [m.alloc(b"test\0"), out]), 5)
+        self.assertEqual(m.cstr(out), b"hello")
 
     def test_dlopen_missing_is_null_and_dlerror(self):
         m = Machine()

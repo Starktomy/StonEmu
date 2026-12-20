@@ -40,6 +40,9 @@ class Android:
         self.props = dict(self.env.get("properties", {}))
         if any(not isinstance(k, str) or not isinstance(v, str) or "\0" in k + v for k, v in self.props.items()):
             raise ArtifactError("properties must be NUL-free string pairs")
+        self.missing_property = self.env.get("missing_property", "error")
+        if self.missing_property not in ("error", "empty"):
+            raise ArtifactError("missing_property must be 'error' or 'empty'")
         self.auxv = {integer(k, "auxv key"): integer(v, "auxv value") for k, v in self.env.get("auxv", {}).items()}
         self.clocks = {integer(k, "clock id"): integer(v, "clock nanoseconds", maximum=(1 << 63) - 1)
                        for k, v in self.env.get("clocks_ns", {}).items()}
@@ -61,6 +64,18 @@ class Android:
             raise ArtifactError("invalid explicit import models")
         self.files = {}
         self.directories = {"/"}
+        self.inodes = {}
+        inodes = self.env.get("inodes", {})
+        if not isinstance(inodes, dict) or len(inodes) > 4096:
+            raise ArtifactError("VFS inodes need a bounded dictionary")
+        for path, value in inodes.items():
+            if (not isinstance(path, str) or not path.startswith("/") or "\0" in path or
+                    posixpath.normpath(path) != path):
+                raise ArtifactError("VFS inode path must be normalized absolute: " + repr(path))
+            inode = integer(value, "VFS inode", maximum=(1 << 63) - 1)
+            if inode == 0:
+                raise ArtifactError("VFS inode must be positive")
+            self.inodes[path] = inode
         directories = self.env.get("directories", [])
         if not isinstance(directories, list) or len(directories) > 4096 or any(
                 not isinstance(path, str) or not path.startswith("/") or "\0" in path for path in directories):
@@ -110,7 +125,7 @@ class Android:
         self.runtime_import_overrides = frozenset(overrides)
         machine.syscall = self.syscall
 
-    def add_file(self, path, content, *, mtime=None, mode=0o100644):
+    def add_file(self, path, content, *, mtime=None, mode=0o100644, inode=None):
         """Register one hash-bound workspace/inline VFS file; large read-only files allowed."""
         if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
             raise ArtifactError("VFS file path must be a bounded absolute string")
@@ -126,13 +141,20 @@ class Android:
             mtime = self.now // 10**9
         if type(mtime) is not int:
             raise ArtifactError("VFS file mtime must be an integer")
+        if inode is None:
+            inode = self.inodes.get(path, 0)
+        else:
+            inode = integer(inode, "VFS inode", maximum=(1 << 63) - 1)
+            if inode == 0:
+                raise ArtifactError("VFS inode must be positive")
+            self.inodes[path] = inode
         current = posixpath.dirname(path)
         while current not in self.directories:
             self.directories.add(current)
             if current == "/":
                 break
             current = posixpath.dirname(current)
-        self.files[path] = {"content": bytearray(content), "mtime": mtime, "mode": mode}
+        self.files[path] = {"content": bytearray(content), "mtime": mtime, "mode": mode, "inode": inode}
 
     def resolve(self, name):
         if name in self.generic_models and name not in self.symbols:
@@ -443,6 +465,10 @@ class Android:
     def _property(self, m):
         key = m.cstr(m.reg(0)).decode()
         if key not in self.props:
+            if self.missing_property == "empty":
+                m.substitute("property-missing", key=key, result="empty")
+                m.write(m.reg(1), b"\0")
+                return 0
             raise Unsupported("property not supplied: " + key)
         value = self.props[key].encode()
         if len(value) > 91:
@@ -553,20 +579,21 @@ class Android:
 
     def _stat_path(self, path, pointer):
         if path in self.files:
-            return self._stat_record(self.files[path], pointer)
+            return self._stat_record(self.files[path], pointer, path)
         if path in self.directories:
             return self._stat_record({"content": bytearray(), "mtime": self.now // 10**9,
-                                      "mode": 0o040755}, pointer)
+                                      "mode": 0o040755, "inode": self.inodes.get(path, 0)}, pointer, path)
         return self.error(2)
 
     def _stat_raw(self, path, pointer):
         if path in self.files:
             record = self.files[path]
         elif path in self.directories:
-            record = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755}
+            record = {"content": bytearray(), "mtime": self.now // 10**9,
+                      "mode": 0o040755, "inode": self.inodes.get(path, 0)}
         else:
             return -2
-        self._stat_record(record, pointer)
+        self._stat_record(record, pointer, path)
         return 0
 
     def _open(self, raw_path, flags):
@@ -582,7 +609,8 @@ class Android:
                 return self.error(20 if path in self.files else 2)
             fd = self.next_fd
             self.next_fd += 1
-            pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755}
+            pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755,
+                      "inode": self.inodes.get(path, 0)}
             self.fds[fd] = {"path": path, "file": pseudo, "flags": flags, "position": 0, "eof": False,
                             "error": 0, "directory": True, "dir_index": 0}
             return fd
@@ -593,7 +621,8 @@ class Android:
                 return self.error(2)
             if posixpath.dirname(path) not in self.directories:
                 return self.error(2)
-            self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600}
+            self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600,
+                                "inode": self.inodes.get(path, 0)}
         elif flags & 0x40 and flags & 0x80:
             return self.error(17)
         if flags & 0x200:
@@ -653,9 +682,11 @@ class Android:
     def _stat(self, path, pointer):
         return self._stat_path(path, pointer)
 
-    def _stat_record(self, file, pointer):
+    def _stat_record(self, file, pointer, path=None):
         # Linux AArch64 asm-generic struct stat, 128 bytes (not host CRT stat).
         data = bytearray(128)
+        inode = file.get("inode", self.inodes.get(path, 0) if path is not None else 0)
+        struct.pack_into("<Q", data, 8, inode)
         struct.pack_into("<II", data, 16, file["mode"], 1)
         struct.pack_into("<II", data, 24, self.uid, self.uid)
         struct.pack_into("<q", data, 48, len(file["content"]))
@@ -920,17 +951,20 @@ class Android:
             if not 0 <= index < len(images):
                 raise ExecutionError("invalid dlopen handle")
             image = images[index]
-            symbol = next((s for s in image.elf.symbols if s.name == name and s.defined and
-                           s.visibility in (0, 3) and s.info >> 4 in (1, 2) and
-                           not (image.elf.versions[s.index] or {}).get("hidden")), None)
-            if symbol is None:
-                address = None
-            elif symbol.info & 15 == 10:
-                address = self.loader.resolve_ifunc(image, symbol)
-            elif symbol.info & 15 == 6:
-                raise Unsupported("dlsym TLS symbol needs explicit TLS resolution: " + name)
+            if name in self.loader.runtime_first:
+                address = self.resolve(name)
             else:
-                address = image.symbol_address(symbol)
+                symbol = next((s for s in image.elf.symbols if s.name == name and s.defined and
+                               s.visibility in (0, 3) and s.info >> 4 in (1, 2) and
+                               not (image.elf.versions[s.index] or {}).get("hidden")), None)
+                if symbol is None:
+                    address = None
+                elif symbol.info & 15 == 10:
+                    address = self.loader.resolve_ifunc(image, symbol)
+                elif symbol.info & 15 == 6:
+                    raise Unsupported("dlsym TLS symbol needs explicit TLS resolution: " + name)
+                else:
+                    address = image.symbol_address(symbol)
         if address is None:
             self.dlerror_text = (name + ": symbol not supplied").encode() + b"\0"
             m.substitute("dlsym-missing", symbol=name, result="NULL")
