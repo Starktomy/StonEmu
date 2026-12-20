@@ -48,6 +48,8 @@ class Loader:
         self.ifunc_cache = {}
         self.tls_next = machine.tls_static_start
         self.runtime_first = frozenset(getattr(runtime, "runtime_import_overrides", ()))
+        self._symbol_index = {}
+        self._provider_cache = {}
 
     def add(self, key, elf, base):
         if self.relocated or key in self.images or base < 0 or base % PAGE:
@@ -97,25 +99,42 @@ class Loader:
             image.tls_offset = offset
             self.tls_next = offset + segment.memsz
         self.images[key] = image
+        self._symbols_for(image)
+        self._provider_cache.clear()
         self.machine.flush()
         return image
 
+    def _symbols_for(self, image):
+        index = self._symbol_index.get(image.key)
+        if index is None:
+            index = {}
+            for symbol in image.elf.symbols:
+                if (symbol.defined and symbol.visibility in (0, 3) and
+                        symbol.info >> 4 in (1, 2)):
+                    index.setdefault(symbol.name, []).append(symbol)
+            self._symbol_index[image.key] = index
+        return index
+
     def _find_provider(self, name, version=None):
         # Lookup scope follows explicit manifest load order, not arbitrary disk search.
+        cache_key = (name, version["name"] if version else None)
+        if cache_key in self._provider_cache:
+            return self._provider_cache[cache_key]
         candidates = []
         for image in self.images.values():
-            for symbol in image.elf.symbols:
+            for symbol in self._symbols_for(image).get(name, ()):
                 actual = image.elf.versions[symbol.index]
                 if version and (not actual or actual["name"] != version["name"]):
                     continue
                 if version is None and actual and actual["hidden"]:
                     continue
-                if symbol.name == name and symbol.defined and symbol.visibility in (0, 3) and symbol.info >> 4 in (1, 2):
-                    candidates.append((symbol.weak, image, symbol))
+                candidates.append((symbol.weak, image, symbol))
+        result = None
         if candidates:
             _, image, symbol = next((c for c in candidates if not c[0]), candidates[0])
-            return image, symbol
-        return None
+            result = (image, symbol)
+        self._provider_cache[cache_key] = result
+        return result
 
     def _ifunc_arguments(self):
         if not hasattr(self, "_ifunc_arg"):

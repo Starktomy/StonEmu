@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from bisect import bisect_right
 import struct
 import time
 
@@ -31,6 +32,8 @@ class Machine:
         self.max_memory, self.max_events, self.trace = max_memory, max_events, trace
         self.events, self.substitutions = [], []
         self.recent = deque(maxlen=64)
+        self._region_index = None
+        self._reservation_index = None
         self.callbacks, self.probes = {}, {}
         self.address_hooks = {}
         self.failure = None
@@ -98,21 +101,61 @@ class Machine:
             raise ArtifactError(f"overlapping mapping: {label} @{address:#x}")
         self.uc.mem_map(address, size, permissions)
         self.regions.append(Region(address, size, permissions, label))
+        self._region_index = None
+
+    def _indexed_regions(self):
+        if self._region_index is None:
+            ordered = sorted(self.regions, key=lambda r: r.address)
+            self._region_index = ([r.address for r in ordered], ordered)
+        return self._region_index
 
     def contains(self, address, size=1, permissions=0):
         if not isinstance(address, int) or not isinstance(size, int) or size < 0 or address < 0:
             return False
+        if size == 0:
+            return True
         cursor, end = address, address + size
-        for region in sorted(self.regions, key=lambda r: r.address):
+        starts, ordered = self._indexed_regions()
+        index = bisect_right(starts, cursor) - 1
+        if index < 0:
+            return False
+        for region in ordered[index:]:
+            if region.address > cursor:
+                return False
             if region.address <= cursor < region.address + region.size and region.permissions & permissions == permissions:
                 cursor = min(end, region.address + region.size)
                 if cursor == end:
                     return True
-        return size == 0
+            elif region.address + region.size <= cursor:
+                continue
+            else:
+                return False
+        return False
+
+    def _exec_overlaps(self, address, end):
+        starts, ordered = self._indexed_regions()
+        index = bisect_right(starts, address) - 1
+        if index < 0:
+            index = 0
+        for region in ordered[index:]:
+            if region.address >= end:
+                return False
+            if region.address < end and region.address + region.size > address and region.permissions & 4:
+                return True
+        return False
 
     def _reservation(self, address, size):
-        return next((item for item in self.reservations
-                     if item["address"] <= address and address + size <= item["address"] + item["size"]), None)
+        if self._reservation_index is None:
+            ordered = sorted(self.reservations, key=lambda item: item["address"])
+            self._reservation_index = ([item["address"] for item in ordered], ordered)
+        starts, ordered = self._reservation_index
+        index = bisect_right(starts, address) - 1
+        if index < 0:
+            return None
+        item = ordered[index]
+        if item["address"] <= address and address + size <= item["address"] + item["size"]:
+            return item
+        return None
 
     def reserve(self, size, label):
         if type(size) is not int or size <= 0 or size % PAGE:
@@ -126,6 +169,7 @@ class Machine:
         self.mmap_next = address + size
         item = {"address": address, "size": size, "label": label}
         self.reservations.append(item)
+        self._reservation_index = None
         return address
 
     def mmap_anonymous(self, size, permissions, *, label="mmap"):
@@ -163,6 +207,7 @@ class Machine:
         for first, length in removed:
             self.uc.mem_unmap(first, length)
         self.regions = sorted(updated, key=lambda r: r.address)
+        self._region_index = None
         self.flush()
         if permissions:
             self.map(address, size, permissions, label)
@@ -185,6 +230,7 @@ class Machine:
         updated.sort(key=lambda r: r.address)
         self.uc.mem_protect(address, size, permissions)
         self.regions = updated
+        self._region_index = None
         self.flush()
 
     def protect(self, address, size, permissions):
@@ -236,6 +282,7 @@ class Machine:
         for first, length in unmapped:
             self.uc.mem_unmap(first, length)
         self.regions = sorted(updated, key=lambda r: r.address)
+        self._region_index = None
         self.flush()
 
     def discard_pages(self, address, size):
@@ -265,7 +312,7 @@ class Machine:
         if not data:
             return
         self.uc.mem_write(address, data)
-        if data and any(r.permissions & 4 and address < r.address + r.size and r.address < address + len(data) for r in self.regions):
+        if data and self._exec_overlaps(address, address + len(data)):
             self.flush()
 
     def rq(self, address):

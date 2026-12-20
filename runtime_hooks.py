@@ -173,9 +173,8 @@ class RuntimeHooks:
     def names(self):
         return sorted(set(self._rewrites) | set(self._actions))
 
-    def _module_at(self, address, spec):
-        if (type(address) is not int or address < 0 or address % 16 or
-                not self.m.contains(address, 12, 1)):
+    def _module_at(self, address, magic, total):
+        if type(address) is not int or address < 0 or address % 16:
             return False
         if address not in self.m.allocations and self.m._reservation(address, 12) is None:
             return False
@@ -183,8 +182,7 @@ class RuntimeHooks:
             head = self.m.read(address, 12)
         except ExecutionError:
             return False
-        magic = bytes.fromhex(spec["magic"])
-        return head[:4] == magic and struct.unpack_from("<I", head, 8)[0] == spec["total"]
+        return head[:4] == magic and struct.unpack_from("<I", head, 8)[0] == total
 
     def _path(self, row):
         if isinstance(row.get("vfs_path_env"), str):
@@ -252,6 +250,8 @@ class RuntimeHooks:
 
     def _install_branch(self, row, branch, state):
         module_spec = _module_spec(branch["module"], row["name"] + " branch module")
+        magic = bytes.fromhex(module_spec["magic"])
+        total = module_spec["total"]
         handler_rva = integer(branch["handler_rva"], "branch handler RVA")
         offset = integer(branch["vpc_offset"], "branch vpc_offset")
         vreg = integer(branch["vreg"], "branch vreg", maximum=255)
@@ -262,7 +262,7 @@ class RuntimeHooks:
             if not state["fired"] or state["normalized"]:
                 return
             vpc = machine.reg(21)
-            if vpc < offset or not self._module_at(vpc - offset, module_spec):
+            if vpc < offset or not self._module_at(vpc - offset, magic, total):
                 return
             x25 = machine.reg(25)
             value = machine.rq(x25 + vreg * 8)
@@ -280,8 +280,10 @@ class RuntimeHooks:
     def _install_enter(self, row):
         state = {"fired": False}
         module_spec = _module_spec(row["module"], row["name"] + " module")
+        magic = bytes.fromhex(module_spec["magic"])
+        total = module_spec["total"]
         handler_rva = integer(row["handler_rva"], "enter handler RVA")
-        offsets = {integer(value, "enter action offset", maximum=0xFFFFFFFF) for value in row["offsets"]}
+        offsets = sorted({integer(value, "enter action offset", maximum=0xFFFFFFFF) for value in row["offsets"]})
         once = row.get("once", True)
 
         def on_enter(machine, address):
@@ -289,8 +291,8 @@ class RuntimeHooks:
                 return
             vpc = machine.reg(21)
             offset = None
-            for candidate in sorted(offsets):
-                if vpc >= candidate and self._module_at(vpc - candidate, module_spec):
+            for candidate in offsets:
+                if vpc >= candidate and self._module_at(vpc - candidate, magic, total):
                     offset = candidate
                     break
             if offset is None:

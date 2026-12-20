@@ -130,6 +130,7 @@ class Workspace:
             verify_table(self.handlers, self.main_elf)
         self.java_model = None
         self.vfs_files = []
+        self._vfs_data = {}
         vfs_rows = self.doc.get("vfs_files", [])
         if not isinstance(vfs_rows, list) or len(vfs_rows) > 256:
             raise ArtifactError("invalid workspace VFS file list")
@@ -142,7 +143,8 @@ class Workspace:
                 raise ArtifactError("duplicate or incomplete workspace VFS file record")
             if type(row.get("mode", 0o100644)) is not int or not 0 <= row.get("mode", 0o100644) <= 0o177777:
                 raise ArtifactError("invalid workspace VFS file mode")
-            checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
+            data = checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
+            self._vfs_data[row["path"]] = data
             seen_vfs.add(row["path"])
             self.vfs_files.append(row)
         if self.doc.get("java_model"):
@@ -193,8 +195,7 @@ class Workspace:
         for row in self.vfs_files:
             if row["path"] in android.files:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])
-            data = checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
-            android.add_file(row["path"], data, mode=row.get("mode", 0o100644))
+            android.add_file(row["path"], self._vfs_data[row["path"]], mode=row.get("mode", 0o100644))
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)

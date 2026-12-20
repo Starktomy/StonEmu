@@ -88,6 +88,19 @@ class ElfTests(unittest.TestCase):
         with self.assertRaises(ArtifactError):
             elf.at(0x7000 + 0x2000, 1)
 
+    def test_provider_index_cache_weak_precedence_and_add_invalidation(self):
+        weak, _ = elf_image(export="provider")
+        changed = bytearray(weak)
+        struct.pack_into("<B", changed, 0x1A00 + 24 + 4, 0x22)  # STB_WEAK | STT_FUNC
+        m = Machine()
+        loader = Loader(m)
+        self.assertIsNone(loader._find_provider("provider"))
+        loader.add("weak", Elf(bytes(changed)), 0x10000000)
+        self.assertEqual(loader._find_provider("provider")[0].key, "weak")
+        strong, _ = elf_image(layout=1, export="provider")
+        loader.add("strong", Elf(strong), 0x20000000)
+        self.assertEqual(loader._find_provider("provider")[0].key, "strong")
+
     def test_android_aps2(self):
         info = 1027
         packed = b"APS2" + b"".join(sleb(i) for i in (3, 0x1000, 2, 15, 8, info, 42, 1, 8, 8, info, -2))
@@ -255,6 +268,18 @@ class MachineTests(unittest.TestCase):
         self.assertTrue(m.contains(base + PAGE, PAGE, 1))
         with self.assertRaises(ExecutionError):
             m.unmap(0x100000, PAGE)
+
+    def test_region_index_adjacent_regions_and_invalidation(self):
+        m = Machine()
+        m.map(0x500000, PAGE, 1, "read")
+        m.map(0x501000, PAGE, 3, "rw")
+        self.assertTrue(m.contains(0x500000, 2 * PAGE, 1))
+        self.assertTrue(m.contains(0x500000, 2 * PAGE))
+        self.assertFalse(m.contains(0x500000, 2 * PAGE, 2))
+        m.protect(0x500000, PAGE, 3)
+        self.assertTrue(m.contains(0x500000, 2 * PAGE, 2))
+        m.protect(0x500000, PAGE, 0)
+        self.assertFalse(m.contains(0x500000, PAGE, 1))
 
     def test_heap_and_permissions(self):
         ptr = self.m.alloc(b"hello\0")
