@@ -132,8 +132,9 @@ class RuntimeHookTests(unittest.TestCase):
                 "vm_enter_actions": [{
                     **entry("0x2404", code_bytes), "name": "test-view", "kind": "apk-entry-view",
                     "module": {"magic": "1a0825b2", "total": "0x100"},
-                    "offsets": ["0x20"], "vfs_path": "/data/app/demo/base.apk",
-                    "entry": "keep.txt", "once": True,
+                    "offsets": ["0x20"], "restore_offsets": ["0x30"],
+                    "vfs_path": "/data/app/demo/base.apk",
+                    "entry": "keep.txt", "once": False,
                 }],
             },
         }
@@ -177,6 +178,10 @@ class RuntimeHookTests(unittest.TestCase):
         raw, _ = elf_image(code=bytes.fromhex("c0035fd6c0035fd6"))
         elf = Elf(raw, "fixture.so")
         adapter = self._adapter(elf)
+        bad = self._adapter(elf)
+        bad["runtime_hooks"]["vm_enter_actions"][0]["restore_offsets"] = ["0x20"]
+        with self.assertRaisesRegex(ArtifactError, "restore_offsets must be disjoint"):
+            validate_runtime_hooks(bad, elf)
         m = Machine()
         android = Android(m)
         source = io.BytesIO()
@@ -200,6 +205,12 @@ class RuntimeHookTests(unittest.TestCase):
             self.assertEqual(archive.read("keep.txt"), b"kept-data")
         self.assertIn("runtime-vfs-view-switch", [item["kind"] for item in m.substitutions])
         self.assertEqual(android.files["/data/app/demo/base.apk"]["content"], bytearray(view))
+        m.call(0x102404, registers={a.UC_ARM64_REG_X21: module + 0x30})
+        self.assertEqual(bytes(android.files["/data/app/demo/base.apk"]["content"]), original)
+        self.assertIn("runtime-vfs-view-restore", [item["kind"] for item in m.substitutions])
+        m.call(0x102404, registers={a.UC_ARM64_REG_X21: module + 0x20})
+        self.assertEqual(bytes(android.files["/data/app/demo/base.apk"]["content"]), view)
+        self.assertEqual([item["kind"] for item in m.substitutions].count("runtime-vfs-view-switch"), 2)
 
     def test_entry_view_builder_is_deterministic_and_bounded(self):
         source = io.BytesIO()

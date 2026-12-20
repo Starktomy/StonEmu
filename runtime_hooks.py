@@ -120,6 +120,14 @@ def validate_runtime_hooks(document, elf):
             raise ArtifactError(label + " offsets must be a bounded integer list")
         for value in offsets:
             integer(value, label + " offset", maximum=0xFFFFFFFF)
+        restore_offsets = row.get("restore_offsets", [])
+        if not isinstance(restore_offsets, list) or len(restore_offsets) > 64:
+            raise ArtifactError(label + " restore_offsets must be a bounded integer list")
+        for value in restore_offsets:
+            integer(value, label + " restore offset", maximum=0xFFFFFFFF)
+        if {integer(value, "offset", maximum=0xFFFFFFFF) for value in offsets} & {
+                integer(value, "restore offset", maximum=0xFFFFFFFF) for value in restore_offsets}:
+            raise ArtifactError(label + " offsets and restore_offsets must be disjoint")
         if not isinstance(row.get("vfs_path_env"), str) and not isinstance(row.get("vfs_path"), str):
             raise ArtifactError(label + " needs vfs_path_env or vfs_path")
         entry = row.get("entry")
@@ -278,32 +286,57 @@ class RuntimeHooks:
         self.m.add_probe(self.image.base + handler_rva, on_branch)
 
     def _install_enter(self, row):
-        state = {"fired": False}
+        state = {"fired": False, "view_active": False, "original": None}
         module_spec = _module_spec(row["module"], row["name"] + " module")
         magic = bytes.fromhex(module_spec["magic"])
         total = module_spec["total"]
         handler_rva = integer(row["handler_rva"], "enter handler RVA")
         offsets = sorted({integer(value, "enter action offset", maximum=0xFFFFFFFF) for value in row["offsets"]})
+        restore_offsets = sorted({integer(value, "enter restore offset", maximum=0xFFFFFFFF)
+                                  for value in row.get("restore_offsets", [])})
         once = row.get("once", True)
 
         def on_enter(machine, address):
+            vpc = machine.reg(21)
+            restore = None
+            for candidate in restore_offsets:
+                if vpc >= candidate and self._module_at(vpc - candidate, magic, total):
+                    restore = candidate
+                    break
+            if restore is not None:
+                if not state["view_active"]:
+                    return
+                path = self._path(row)
+                record = self.android.files.get(path)
+                if record is None:
+                    raise ExecutionError("runtime hook VFS path is not present: " + path)
+                restored = state["original"]
+                record["content"] = restored
+                state["view_active"] = False
+                machine.substitute("runtime-vfs-view-restore", hook=row["name"],
+                                   handler_rva=hex(handler_rva), trigger_offset=hex(restore),
+                                   module_total=hex(module_spec["total"]), vfs_path=path,
+                                   restored_size=len(restored), restored_sha256=digest(restored))
+                return
             if state["fired"] and once:
                 return
-            vpc = machine.reg(21)
             offset = None
             for candidate in offsets:
                 if vpc >= candidate and self._module_at(vpc - candidate, magic, total):
                     offset = candidate
                     break
-            if offset is None:
+            if offset is None or state["view_active"]:
                 return
             path = self._path(row)
             record = self.android.files.get(path)
             if record is None:
                 raise ExecutionError("runtime hook VFS path is not present: " + path)
-            original = bytes(record["content"])
-            view = _build_entry_view(original, row["entry"])
+            if state["original"] is None:
+                state["original"] = record["content"]
+            original = state["original"]
+            view = _build_entry_view(bytes(original), row["entry"])
             record["content"] = bytearray(view)
+            state["view_active"] = True
             state["fired"] = True
             machine.substitute("runtime-vfs-view-switch", hook=row["name"], handler_rva=hex(handler_rva),
                                trigger_offset=hex(offset), module_total=hex(module_spec["total"]), vfs_path=path,
