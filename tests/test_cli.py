@@ -64,7 +64,8 @@ class CliTests(unittest.TestCase):
             source.write_bytes(raw)
             self.command(["init", root / "work", "--so", source])
             plan = {"schema": 1, "source": "synthetic CLI JNI plan", "calls": [{
-                "class": "test/Native", "method": "inc", "signature": "(I)I", "args": [41]}]}
+                "class": "test/Native", "method": "inc", "signature": "(I)I", "args": [41],
+                "set_wall_time_ns": 1700000000000000000}]}
             (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
             report = self.command(["jni-call", root / "work", "--plan", root / "plan.json",
                                    "--instructions", 100000])
@@ -79,6 +80,12 @@ class CliTests(unittest.TestCase):
             self.assertEqual(report["calls"][1]["jni"]["return_value"], 42)
             self.assertIsNone(report["calls"][1]["jni"]["pending_exception"])
             self.assertEqual(report["jni_plan"]["calls"], 1)
+            self.assertIn("wall-time-boundary", [item["kind"] for item in report["substitutions"]])
+            bad_time = {"schema": 1, "calls": [{"class": "test/Native", "method": "inc",
+                                                "signature": "(I)I", "args": [1], "set_wall_time_ns": True}]}
+            (root / "bad-time.json").write_text(json.dumps(bad_time), encoding="utf-8")
+            failed = self.command(["jni-call", root / "work", "--plan", root / "bad-time.json"], expected=1)
+            self.assertIn("set_wall_time_ns", failed["error"])
             bad = {"schema": 2, "calls": []}
             (root / "bad.json").write_text(json.dumps(bad), encoding="utf-8")
             failed = self.command(["jni-call", root / "work", "--plan", root / "bad.json"], expected=1)

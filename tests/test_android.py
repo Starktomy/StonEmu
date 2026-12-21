@@ -71,6 +71,32 @@ class AndroidTests(unittest.TestCase):
         with self.assertRaises(ArtifactError):
             Android(Machine(), {"missing_property": "ignore"})
 
+    def test_explicit_wall_time_boundary_preserves_monotonic_clock(self):
+        m = Machine()
+        android = Android(m, {"wall_time_ns": 1797785816000000000, "clocks_ns": {"1": 123456789000}})
+        timeval = m.alloc(16)
+        timespec = m.alloc(16)
+        self.assertEqual(m.call(android.resolve("gettimeofday"), [timeval, 0]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(timeval, 16)), (1797785816, 0))
+        self.assertEqual(android.set_wall_time_ns(1797785817000000000, source="test boundary"),
+                         1797785817000000000)
+        self.assertEqual(m.substitutions[-1]["kind"], "wall-time-boundary")
+        self.assertEqual(m.substitutions[-1]["previous_ns"], 1797785816000000000)
+        self.assertEqual(m.substitutions[-1]["wall_time_ns"], 1797785817000000000)
+        self.assertEqual(m.call(android.resolve("gettimeofday"), [timeval, 0]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(timeval, 16)), (1797785817, 0))
+        self.assertEqual(m.call(android.resolve("time"), [0]), 1797785817)
+        self.assertEqual(m.call(android.resolve("clock_gettime"), [0, timespec]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(timespec, 16)), (1797785817, 0))
+        self.assertEqual(m.call(android.resolve("clock_gettime"), [1, timespec]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(timespec, 16)), (123, 456789000))
+        with self.assertRaises(ArtifactError):
+            android.set_wall_time_ns(-1)
+        with self.assertRaises(ArtifactError):
+            android.set_wall_time_ns(1 << 63)
+        with self.assertRaises(ArtifactError):
+            android.set_wall_time_ns(True)
+
     def test_vfs_read_write_stat(self):
         path = self.m.alloc(b"/fixture\0")
         output = self.m.alloc(128)

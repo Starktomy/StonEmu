@@ -220,11 +220,18 @@ def run(args):
                                   "source": plan.get("source")}
             for call in plan["calls"]:
                 if (not isinstance(call, dict) or
-                        any(k not in ("class", "method", "signature", "args", "target", "activate_runtime_hooks")
+                        any(k not in ("class", "method", "signature", "args", "target", "activate_runtime_hooks",
+                                      "set_wall_time_ns")
                             for k in call)
                         or not all(isinstance(call.get(k), str) and call[k] for k in ("class", "method", "signature"))
                         or not isinstance(call.get("args", []), list)):
-                    raise ArtifactError("JNI call plan entry needs class, method, signature and optional args/target")
+                    raise ArtifactError("JNI call plan entry needs class, method, signature and optional "
+                                        "args/target/activate_runtime_hooks/set_wall_time_ns")
+                if "set_wall_time_ns" in call:
+                    boundary_time = call["set_wall_time_ns"]
+                    if type(boundary_time) is not int or not 0 <= boundary_time < 1 << 63:
+                        raise ArtifactError("JNI call plan set_wall_time_ns must be an integer in 0..2^63-1")
+                    android.set_wall_time_ns(boundary_time, source="jni-call plan entry")
                 requested_hooks = call.get("activate_runtime_hooks", [])
                 if (not isinstance(requested_hooks, list) or len(requested_hooks) > 16 or
                         any(not isinstance(name, str) or not name for name in requested_hooks)):

@@ -433,6 +433,15 @@ class Android:
         self._sub("__loader_shared_globals", self._linker_shared_globals)
         f["syscall"] = lambda m: self.syscall(m, explicit=True)
 
+    def set_wall_time_ns(self, value, *, source="explicit environment boundary"):
+        """Move the explicit wall clock at a caller-defined boundary; monotonic clocks do not change."""
+        if type(value) is not int or not 0 <= value < 1 << 63:
+            raise ArtifactError("wall_time_ns must be an integer in 0..2^63-1")
+        previous = self.now
+        self.now = value
+        self.m.substitute("wall-time-boundary", previous_ns=previous, wall_time_ns=value, source=source)
+        return self.now
+
     def _gettimeofday(self, pointer, timezone):
         if timezone:
             raise Unsupported("gettimeofday timezone not modeled")
