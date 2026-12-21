@@ -450,7 +450,7 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(m.call(dlclose, [handle]), 0)
         self.assertEqual(m.call(dlclose, [0x1234]), MASK)
         self.assertEqual(struct.unpack("<i", m.read(android.errno, 4))[0], 22)
-        with self.assertRaisesRegex(ExecutionError, "dynamic linker service"):
+        with self.assertRaisesRegex(ExecutionError, "callback is not executable"):
             m.call(android.resolve("__loader_dl_iterate_phdr"), [0, 0])
 
         def raw(number, *args):

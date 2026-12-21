@@ -38,6 +38,19 @@ class Android:
             raise ArtifactError("explicit cpus must be positive")
         machine.configure_thread(self.pid)
         self.props = dict(self.env.get("properties", {}))
+        self.prop_handles = {}
+        environ = self.env.get("environ", {})
+        if (not isinstance(environ, dict) or len(environ) > 256 or any(
+                not isinstance(k, str) or not isinstance(v, str) or not k or "\0" in k + v or len(k) > 1024 or len(v) > 1024 * 1024
+                for k, v in environ.items())):
+            raise ArtifactError("environ must be a bounded NUL-free string dictionary")
+        self.environ = dict(environ)
+        self.environ_strings = {}
+        socket_domains = self.env.get("allowed_socket_domains", [])
+        if (not isinstance(socket_domains, list) or len(socket_domains) > 64 or any(
+                type(domain) is not int or not 0 <= domain <= 0xFFFFFFFF for domain in socket_domains)):
+            raise ArtifactError("allowed_socket_domains must be a bounded integer list")
+        self.allowed_socket_domains = frozenset(socket_domains)
         if any(not isinstance(k, str) or not isinstance(v, str) or "\0" in k + v for k, v in self.props.items()):
             raise ArtifactError("properties must be NUL-free string pairs")
         self.missing_property = self.env.get("missing_property", "error")
@@ -115,6 +128,10 @@ class Android:
         self.altstack = bytes(24)
         self.thread_name = b""
         self.deferred_threads = []
+        self.file_mmaps = []
+        self._dl_phdr_cache = {}
+        self._dl_iterate_states = []
+        self._dl_return_stub = None
         self.jni = None
         self.loader = None
         self._real_free_address = 0
@@ -358,6 +375,10 @@ class Android:
             m.write(m.reg(0), bytes(self.rng.randrange(256) for _ in range(n)))
         self._sub("arc4random_buf", arc4)
         self._sub("__system_property_get", self._property)
+        self._sub("__system_property_find", self._property_find)
+        self._sub("__system_property_read", self._property_read)
+        self._sub("getenv", self._getenv)
+        self._sub("secure_getenv", self._getenv)
         self._sub("open", lambda m: self._open(self._vfs_path(m, m.reg(0)), m.reg(1)))
         self._sub("__open_2", lambda m: self._open(self._vfs_path(m, m.reg(0)), m.reg(1)))
         self._sub("read", lambda m: self._read(m.reg(0), m.reg(1), m.reg(2)))
@@ -419,7 +440,7 @@ class Android:
         self._sub("__loader_dlclose", self._dlclose)
         self._sub("__loader_dladdr", self._dladdr)
         for name in (
-                "__loader_dl_iterate_phdr", "__loader_cfi_fail",
+                "__loader_cfi_fail",
                 "__loader_android_get_LD_LIBRARY_PATH", "__loader_android_get_application_target_sdk_version",
                 "__loader_android_dlopen_ext", "__loader_android_create_namespace",
                 "__loader_android_dlwarning", "__loader_android_get_exported_namespace",
@@ -430,6 +451,7 @@ class Android:
             def loader_service(m, name=name):
                 raise Unsupported("Android dynamic linker service not modeled: " + name)
             self._sub(name, loader_service)
+        self._sub("__loader_dl_iterate_phdr", self._dl_iterate_phdr)
         self._sub("__loader_shared_globals", self._linker_shared_globals)
         f["syscall"] = lambda m: self.syscall(m, explicit=True)
 
@@ -484,6 +506,58 @@ class Android:
             raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
         m.write(m.reg(1), value + b"\0")
         return len(value)
+
+    def _property_find(self, m):
+        key = m.cstr(m.reg(0)).decode()
+        if key not in self.props:
+            m.substitute("property-find", key=key, found=False)
+            return 0
+        handle = self.prop_handles.get(key)
+        if handle is None:
+            value = self.props[key].encode()
+            if len(value) > 91:
+                raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
+            name = key.encode()
+            blob = bytearray(0x60 + len(name) + 1)
+            # Bionic short-prop layout: serial's high byte is the value length,
+            # value at +4 (NUL included), name at +0x60. Real libc find/read
+            # callers may consume the returned prop_info through either path.
+            blob[0:4] = struct.pack("<I", (len(value) & 0xFF) << 24)
+            blob[4:4 + len(value)] = value
+            blob[0x60:0x60 + len(name)] = name
+            handle = m.alloc(bytes(blob))
+            self.prop_handles[key] = handle
+            self.prop_handles[handle] = key
+        m.substitute("property-find", key=key, found=True)
+        return handle
+
+    def _property_read(self, m):
+        pi, name_out, value_out = m.reg(0), m.reg(1), m.reg(2)
+        key = self.prop_handles.get(pi)
+        if key is None:
+            raise ExecutionError("__system_property_read on unknown property handle")
+        name = key.encode() + b"\0"
+        value = self.props[key].encode()
+        if len(value) > 91:
+            raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
+        if name_out:
+            m.write(name_out, name)
+        if value_out:
+            m.write(value_out, value + b"\0")
+        m.substitute("property-read", key=key, length=len(value))
+        return len(value)
+
+    def _getenv(self, m):
+        key = m.cstr(m.reg(0)).decode()
+        if key not in self.environ:
+            m.substitute("getenv-missing", key=key)
+            return 0
+        pointer = self.environ_strings.get(key)
+        if pointer is None:
+            pointer = m.alloc(self.environ[key].encode() + b"\0")
+            self.environ_strings[key] = pointer
+        m.substitute("getenv", key=key, value=self.environ[key])
+        return pointer
 
     def _strtol(self, m, name):
         raw = m.cstr(m.reg(0))
@@ -607,6 +681,7 @@ class Android:
 
     def _open(self, raw_path, flags):
         path = raw_path
+        self._sync_file_mmaps(path=path)
         if flags & ~(3 | 0x40 | 0x80 | 0x4000 | 0x8000 | 0x200 | 0x400 | 0x80000 | 0x20000) or flags & 3 == 3:
             raise Unsupported(f"VFS open flags {flags:#x}")
         if flags & 0x4000:
@@ -685,8 +760,30 @@ class Android:
     def _close(self, fd):
         if fd not in self.fds:
             return self.error(9)
+        self._sync_file_mmaps(fd=fd)
         del self.fds[fd]
         return 0
+
+    def _sync_file_mmaps(self, *, path=None, fd=None):
+        for mapping in tuple(self.file_mmaps):
+            if not mapping["shared"] or not mapping["writable"]:
+                continue
+            if path is not None and mapping["path"] != path:
+                continue
+            if fd is not None and mapping["fd"] != fd:
+                continue
+            record = self.files.get(mapping["path"])
+            if record is None:
+                continue
+            try:
+                data = self.m.read(mapping["address"], mapping["length"])
+            except ExecutionError:
+                continue
+            offset, length = mapping["offset"], mapping["length"]
+            if offset >= len(record["content"]):
+                continue
+            end = min(len(record["content"]), offset + length)
+            record["content"][offset:end] = data[:end - offset]
 
     def _stat(self, path, pointer):
         return self._stat_path(path, pointer)
@@ -839,6 +936,75 @@ class Android:
                 attr=hex(attr), scheduling="serially deferred; no concurrent execution")
         return 0
 
+    def _dl_iterate_prepare(self, m):
+        info_size = 64
+        entries = []
+        for image in self.loader.images.values():
+            cached = self._dl_phdr_cache.get(image.key)
+            if cached is None:
+                if len(image.elf.segments) > 4096:
+                    raise ExecutionError("dl_iterate_phdr segment budget")
+                phdr_blob = b"".join(struct.pack("<IIQQQQQQ", s.kind, s.flags, s.offset, s.vaddr,
+                                                 0, s.filesz, s.memsz, s.align)
+                                     for s in image.elf.segments)
+                name = image.elf.name
+                if re.fullmatch(r"[0-9a-f]{64}\.so", name or "") or not name:
+                    name = image.elf.soname or image.key
+                name_addr = m.alloc_boundary(("/" + name).encode() + b"\0", "dl_phdr_info:name")
+                phdr_addr = m.alloc_boundary(phdr_blob, "dl_phdr_info:phdr")
+                info_addr = m.alloc_boundary(bytes(info_size), "dl_phdr_info:struct")
+                info = bytearray(info_size)
+                struct.pack_into("<QQQI", info, 0, image.base, name_addr, phdr_addr,
+                                 len(image.elf.segments))
+                struct.pack_into("<QQQQ", info, 32, 1, 0, 0, 0)
+                m.write(info_addr, info)
+                cached = (info_addr, name_addr, phdr_addr)
+                self._dl_phdr_cache[image.key] = cached
+            entries.append(cached[0])
+        return entries
+
+    def _dl_iterate_phdr(self, m):
+        if self.loader is None:
+            raise Unsupported("dl_iterate_phdr without explicit loaded dependencies")
+        callback, data = m.reg(0), m.reg(1)
+        if not callback or callback % 4 or not m.contains(callback, 4, 4):
+            raise ExecutionError("dl_iterate_phdr callback is not executable")
+        if self._dl_return_stub is None:
+            self._dl_return_stub = m.stub("__loader_dl_iterate_phdr.callback-return",
+                                          self._dl_iterate_return)
+        state = {"saved_lr": m.reg(30), "callback": callback, "data": data,
+                 "entries": self._dl_iterate_prepare(m), "index": 0}
+        self._dl_iterate_states.append(state)
+        return self._dl_iterate_next(m)
+
+    def _dl_iterate_next(self, m):
+        state = self._dl_iterate_states[-1]
+        if state["index"] >= len(state["entries"]):
+            self._dl_iterate_states.pop()
+            m.set_reg(0, 0)
+            m.set_reg(30, state["saved_lr"])
+            m.substitute("dl-iterate-phdr", images=state["index"], callback_result=0)
+            return None
+        info_addr = state["entries"][state["index"]]
+        m.set_reg(0, info_addr)
+        m.set_reg(1, 64)
+        m.set_reg(2, state["data"])
+        m.set_reg(30, self._dl_return_stub)
+        m.tail_call(state["callback"])
+        return None
+
+    def _dl_iterate_return(self, m):
+        state = self._dl_iterate_states[-1]
+        result = m.reg(0)
+        state["index"] += 1
+        if result or state["index"] >= len(state["entries"]):
+            self._dl_iterate_states.pop()
+            m.set_reg(0, result)
+            m.set_reg(30, state["saved_lr"])
+            m.substitute("dl-iterate-phdr", images=state["index"], callback_result=result)
+            return None
+        return self._dl_iterate_next(m)
+
     def _linker_shared_globals(self, m):
         # libc initializes linker-owned pointers inside this struct; zeroing
         # it is an explicit model, not a reconstruction of the linker state.
@@ -866,7 +1032,8 @@ class Android:
     def _dlopen(self, m):
         if self.loader is None:
             raise Unsupported("dlopen without explicit loaded dependencies")
-        name = m.cstr(m.reg(0)).decode()
+        pointer = m.reg(0)
+        name = "" if pointer == 0 else m.cstr(pointer).decode()
         leaf = name.rsplit("/", 1)[-1]
         if name == "":
             return 0xD1FF  # RTLD_DEFAULT-like handle for the manifest's global scope.
@@ -1308,22 +1475,73 @@ class Android:
             m.substitute("signal-mask", how=how, delivery="not modeled")
             return 0
         if number == 198:  # AArch64 socket: no network, process IPC or logd transport is modeled.
-            m.substitute("socket-denied", domain=args[0] & 0xFFFFFFFF, type=hex(args[1]), result="-EACCES")
-            return -13
+            domain, stype, protocol = args[0] & 0xFFFFFFFF, args[1], args[2] & 0xFFFFFFFF
+            if domain not in self.allowed_socket_domains:
+                m.substitute("socket-denied", domain=domain, type=hex(stype), result="-EACCES")
+                return -13
+            fd = self.next_fd
+            self.next_fd += 1
+            self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
+                            "flags": 0, "position": 0, "eof": False, "error": 0}
+            m.substitute("socket-modeled", domain=domain, type=hex(stype), protocol=protocol, fd=fd,
+                         transport="no kernel delivery; explicit socket-domain model")
+            return fd
+        if number == 206:  # AArch64 sendto on explicitly modeled socket domains.
+            fd, buffer, length, flags, address, address_length = args
+            record = self.fds.get(fd)
+            if not record or not record.get("socket"):
+                return -9  # EBADF / ENOTSOCK
+            if length > 16 * 1024 * 1024:
+                raise ExecutionError("sendto payload budget")
+            m.read(buffer, length)
+            if address != 0:
+                raise Unsupported("sendto with destination address is not modeled")
+            m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
+                         flags=flags, result=length)
+            return length
         if number == 220:  # AArch64 clone: this harness has no guest thread scheduler.
             if not self.env.get("single_thread", False):
                 raise Unsupported("clone requires an explicit thread scheduler model")
             m.substitute("clone-thread-unavailable", flags=hex(args[0]), result="-EAGAIN")
             return -11
         if number == 215:  # AArch64 munmap, restricted to mmap reservations.
+            self._sync_file_mmaps()
             try:
                 m.unmap(args[0], args[1])
+                self.file_mmaps = [item for item in self.file_mmaps
+                                   if not (args[0] <= item["address"] < args[0] + args[1])]
                 return 0
             except ExecutionError:
                 return -22
-        if number == 222:  # AArch64 mmap: anonymous private; MAP_FIXED only inside a reservation.
+        if number == 222:  # AArch64 mmap: anonymous mappings plus explicit VFS file mappings.
             address, length, prot, flags, fd, offset = args
-            if length == 0 or length > 1 << 40 or offset != 0 or fd & 0xFFFFFFFF != 0xFFFFFFFF:
+            if length == 0 or length > 1 << 40:
+                return -22
+            if fd & 0xFFFFFFFF != 0xFFFFFFFF:
+                record = self.fds.get(fd)
+                if not record or record.get("directory") or record.get("socket") or "file" not in record:
+                    return -9
+                if offset % 4096 or offset < 0 or flags & ~(0x1 | 0x2 | 0x10) or flags & 0x10:
+                    raise Unsupported(f"VFS mmap flags {flags:#x} or non-page offset not modeled")
+                if prot & ~7:
+                    return -22
+                path = record.get("path")
+                content = record["file"]["content"]
+                if offset + length > len(content):
+                    return -22
+                size = (length + 0xFFF) & -0x1000
+                if size > 512 * 1024 * 1024:
+                    return -12
+                base = m.mmap_anonymous(size, prot, label="vfs-mmap:" + (path or "?"))
+                m.write(base, bytes(content[offset:offset + length]).ljust(size, b"\0"), force=True)
+                self.file_mmaps.append({"address": base, "length": length, "size": size,
+                                         "path": path, "offset": offset, "fd": fd,
+                                         "prot": prot, "shared": bool(flags & 1),
+                                         "writable": bool(prot & 2), "file": record["file"]})
+                m.substitute("vfs-mmap-file", path=path, length=hex(length), prot=prot,
+                             flags=hex(flags), shared=bool(flags & 1), offset=offset)
+                return base
+            if offset != 0:
                 return -22
             if flags & 0x10:  # MAP_FIXED
                 if flags & ~(0x2 | 0x20 | 0x10 | 0x4000) or flags & 0x2 == 0 or flags & 0x20 == 0:

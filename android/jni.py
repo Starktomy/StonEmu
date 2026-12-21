@@ -161,6 +161,10 @@ class Jni:
                 for field_name, index in mapping.items():
                     record["fields"][field_name] = args[index]
                 return None
+        elif kind == "class_array":
+            classes = list(action["classes"])
+            def handler(obj, args, classes=classes):
+                return self.object("[Ljava/lang/Class;", [self.class_handle(name) for name in classes])
         else:
             raise ArtifactError("unsupported Java model action")
         return handler
@@ -190,6 +194,17 @@ class Jni:
         from .javamodel import validate_model
         validate_model(document)
         self.object_specs = dict(document.get("objects", {}))
+        for item in document.get("static_fields", []):
+            raw = item["value"]
+            if isinstance(raw, dict) and raw["type"] == "string":
+                value = self.string(raw["value"])
+            elif isinstance(raw, dict) and raw["type"] == "object":
+                value = self.named_object(raw["object"])
+            elif type(raw) is bool:
+                value = int(raw)
+            else:
+                value = raw
+            self.static_fields[(item["class"], item["name"])] = value
         grouped, order = {}, []
         for item in document.get("methods", []):
             key = (item["class"], item["name"], item["signature"], item["static"])
@@ -626,7 +641,10 @@ class Jni:
                 raise ExecutionError("GetArrayLength on non-array")
             return len(record["value"]) // record.get("width", 1)
         if name in ("GetObjectArrayElement", "SetObjectArrayElement"):
-            values = self.get(m.reg(1), "[Ljava/lang/Object;")["value"]
+            record = self.get(m.reg(1))
+            if not record["class"].startswith("[L"):
+                raise ExecutionError("object array operation on non-object array")
+            values = record["value"]
             if m.reg(2) >= len(values):
                 raise ExecutionError("JNI object index out of bounds")
             if name == "GetObjectArrayElement":

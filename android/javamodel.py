@@ -78,6 +78,32 @@ def validate_model(document):
     methods = document.get("methods", [])
     if not isinstance(methods, list) or len(methods) > 4096:
         raise ArtifactError("Java model methods must be a bounded list")
+    static_fields = document.get("static_fields", [])
+    if not isinstance(static_fields, list) or len(static_fields) > 4096:
+        raise ArtifactError("Java model static_fields must be a bounded list")
+    static_keys = set()
+    for item in static_fields:
+        if not isinstance(item, dict):
+            raise ArtifactError("Java model static field must be an object")
+        cls, field_name, descriptor = item.get("class"), item.get("name"), item.get("signature")
+        if (not isinstance(cls, str) or not cls or any(c.isspace() for c in cls) or
+                not isinstance(field_name, str) or not field_name or any(c.isspace() for c in field_name) or
+                not isinstance(descriptor, str) or not descriptor or any(c.isspace() for c in descriptor)):
+            raise ArtifactError("invalid Java model static field identity")
+        key = (cls, field_name)
+        if key in static_keys:
+            raise ArtifactError("duplicate Java model static field: " + repr(key))
+        static_keys.add(key)
+        value = item.get("value")
+        if type(value) in (int, bool):
+            if not -(1 << 63) <= int(value) < 1 << 64:
+                raise ArtifactError("Java model static field integer value out of range")
+        elif isinstance(value, dict) and value.get("type") == "string" and isinstance(value.get("value"), str) and len(value["value"]) <= 1024 * 1024:
+            pass
+        elif isinstance(value, dict) and value.get("type") == "object" and value.get("object") in objects:
+            pass
+        else:
+            raise ArtifactError("unsupported Java model static field value: " + repr(key))
     unconditional = set()
     for item in methods:
         if not isinstance(item, dict):
@@ -123,6 +149,12 @@ def validate_model(document):
                     not isinstance(name, str) or not name or any(c.isspace() for c in name) or
                     type(index) is not int or not 0 <= index < len(params) for name, index in mapping.items())):
                 raise ArtifactError("Java model store_fields action needs valid parameter indices")
+        elif kind == "class_array":
+            classes = action.get("classes")
+            if (not isinstance(classes, list) or not 1 <= len(classes) <= 4096 or any(
+                    not isinstance(value, str) or not value or len(value) > 1024 or any(c.isspace() for c in value)
+                    for value in classes)):
+                raise ArtifactError("Java model class_array action needs bounded class names")
         else:
             raise ArtifactError("unsupported Java model action for " + repr(key))
     return document

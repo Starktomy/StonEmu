@@ -449,6 +449,57 @@ class Machine:
             raise ArtifactError("tail call target must be an aligned 64-bit address")
         self.tail_target = address
 
+    def call_nested(self, address, args=(), *, timeout=10, max_instructions=1_000_000,
+                    stack_pointer=None):
+        """Call a guest callback from inside a hook/stub while preserving caller registers."""
+        if not self.contains(address, 4, 4) or address % 4:
+            raise ArtifactError("call entry is not aligned executable memory")
+        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
+            raise ArtifactError("invalid call execution budget")
+        if len(args) > 8:
+            raise ArtifactError("nested callback argument count limit")
+        if stack_pointer is None or not self.contains(stack_pointer, 64, 2) or stack_pointer % 16:
+            raise ArtifactError("nested callback stack pointer is not aligned writable memory")
+        saved = self.uc.context_save()
+        old_failure, old_instructions = self.failure, self.instructions
+        old_report = self.last_report
+        event_start = len(self.events)
+        substitution_start = len(self.substitutions)
+        try:
+            for index, value in enumerate(args):
+                self.set_reg(index, value)
+            self.uc.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
+            self.set_reg(29, stack_pointer)
+            self.set_reg(30, self.sentinel)
+            self.failure, self.instructions = None, 0
+            start = time.monotonic()
+            try:
+                self.uc.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000),
+                                  count=max_instructions)
+            except Exception as error:
+                if self.failure is None:
+                    self.failure = (f"{type(error).__name__}: {error} at pc="
+                                    f"{self.uc.reg_read(a.UC_ARM64_REG_PC):#x}")
+            pc = self.uc.reg_read(a.UC_ARM64_REG_PC)
+            returned = pc == self.sentinel and self.failure is None
+            if not returned and self.failure is None:
+                self.failure = "instruction budget or timeout reached before return"
+            result = self.reg(0)
+            report = {"ok": returned, "returned": returned, "return_value": hex(result),
+                      "entry": hex(address), "pc": hex(pc),
+                      "instructions": self.instructions if self.trace else None,
+                      "trace_enabled": self.trace, "seconds": round(time.monotonic() - start, 6),
+                      "error": self.failure, "events": self.events[event_start:],
+                      "substitutions": self.substitutions[substitution_start:],
+                      "environment_complete": False, "recent": list(self.recent)}
+        finally:
+            self.uc.context_restore(saved)
+            self.failure, self.instructions = old_failure, old_instructions
+            self.last_report = old_report
+        if not returned:
+            raise ExecutionError(report["error"], report)
+        return result
+
     def _watch(self, address):
         if self.trace or address in self.address_hooks:
             return
@@ -524,7 +575,7 @@ class Machine:
         except Exception as error:
             self.stop(f"{type(error).__name__}: {error}")
 
-    def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None):
+    def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None, stack_pointer=None):
         if not self.contains(address, 4, 4) or address % 4:
             raise ArtifactError("call entry is not aligned executable memory")
         if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
@@ -538,7 +589,9 @@ class Machine:
         self.uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
         for index in range(32):
             self.uc.reg_write(getattr(a, "UC_ARM64_REG_Q" + str(index)), 0)
-        sp = self.stack + self.stack_size - 0x10000
+        sp = self.stack + self.stack_size - 0x10000 if stack_pointer is None else stack_pointer
+        if not self.contains(sp, 16, 2) or sp % 16:
+            raise ArtifactError("call stack pointer is not aligned writable memory")
         self.uc.reg_write(a.UC_ARM64_REG_SP, sp)
         self.set_reg(29, sp)
         self.set_reg(30, self.sentinel)
