@@ -582,6 +582,78 @@ class AndroidTests(unittest.TestCase):
         readonly = raw(56, 0xFFFFFF9C, path, 0)
         self.assertEqual(raw(46, readonly, 1), -22)
 
+    def test_explicit_mmap_layout_environment(self):
+        machine = Machine()
+        Android(machine, {"mmap": {"base": 0x300000000000, "limit": 0x400000000000,
+                                   "source": "synthetic layout fixture"}})
+        self.assertEqual(machine.mmap_next, 0x300000000000)
+        self.assertEqual(machine.mmap_limit, 0x400000000000)
+        address = machine.mmap_anonymous(0x2000, 3, label="layout-test")
+        self.assertEqual(address, 0x300000000000)
+        self.assertEqual(machine.mmap_next, 0x300000002000)
+        for bad in (
+            "layout",
+            {},
+            {"base": 0x300000000001, "limit": 0x400000000000},
+            {"base": 0x400000000000, "limit": 0x400000000000},
+            {"base": 0x600000000000},
+            {"base": 0x300000000000, "extra": 1},
+            {"base": 0x300000000000, "source": ""},
+            {"base": 0x300000000000, "source": 1},
+        ):
+            with self.assertRaises(ArtifactError):
+                Android(Machine(), {"mmap": bad})
+
+    def test_pipe2_syscall_model(self):
+        m = self.m
+        android = self.android
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        pipefd = m.alloc(8)
+        self.assertEqual(raw(59, pipefd, 0x80000), 0)  # O_CLOEXEC only: blocking ends.
+        read_fd, write_fd = struct.unpack("<ii", m.read(pipefd, 8))
+        self.assertGreaterEqual(read_fd, 10)
+        self.assertEqual(write_fd, read_fd + 1)
+        self.assertTrue(any(s["kind"] == "pipe2-modeled" for s in m.substitutions))
+        self.assertEqual(raw(25, read_fd, 1), 1)  # F_GETFD: O_CLOEXEC
+        self.assertEqual(raw(62, read_fd, 0, 0), -29)  # ESPIPE
+        self.assertEqual(raw(64, read_fd, m.alloc(b"x"), 1), -9)
+        self.assertEqual(raw(63, write_fd, m.alloc(1), 1), -9)
+        statbuf = m.alloc(128)
+        self.assertEqual(raw(80, read_fd, statbuf), 0)
+        self.assertEqual(struct.unpack("<I", m.read(statbuf + 16, 4))[0] & 0o170000, 0o010000)
+        self.assertEqual(raw(64, write_fd, m.alloc(b"abcde"), 5), 5)
+        out = m.alloc(8)
+        self.assertEqual(raw(63, read_fd, out, 3), 3)
+        self.assertEqual(m.read(out, 3), b"abc")
+        self.assertEqual(raw(63, read_fd, out, 8), 2)
+        self.assertEqual(m.read(out, 2), b"de")
+        with self.assertRaisesRegex(Unsupported, "blocking pipe read"):
+            raw(63, read_fd, out, 8)
+        self.assertEqual(raw(57, write_fd), 0)
+        self.assertEqual(raw(63, read_fd, out, 8), 0)  # write end closed: EOF
+        self.assertEqual(raw(57, read_fd), 0)
+
+        self.assertEqual(raw(59, pipefd, 0x800), 0)
+        read_fd, write_fd = struct.unpack("<ii", m.read(pipefd, 8))
+        self.assertTrue(raw(25, read_fd, 3) & 0x800)  # F_GETFL: O_NONBLOCK
+        self.assertTrue(raw(25, write_fd, 3) & 1)  # O_WRONLY
+        self.assertEqual(raw(63, read_fd, out, 1), -11)  # EAGAIN on empty nonblocking pipe
+        self.assertEqual(raw(59, pipefd, 0x10), -22)
+        self.assertEqual(raw(59, 0, 0), -14)
+        self.assertEqual(raw(64, write_fd, m.alloc(b"z"), 1), 1)
+        self.assertEqual(raw(25, read_fd, 4, 0), 0)  # F_SETFL clear O_NONBLOCK
+        self.assertEqual(raw(63, read_fd, out, 1), 1)
+        self.assertEqual(m.read(out, 1), b"z")
+        self.assertEqual(raw(57, read_fd), 0)
+        self.assertEqual(raw(64, write_fd, m.alloc(b"q"), 1), -32)  # EPIPE when read end closed
+        self.assertEqual(raw(57, write_fd), 0)
+
     def test_example_environment_override_names_are_modeled(self):
         env = load_json(Path(__file__).resolve().parents[1] / "examples" / "environment.synthetic.json")
         android = Android(Machine(), env)

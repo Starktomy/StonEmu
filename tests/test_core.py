@@ -210,6 +210,28 @@ class MachineTests(unittest.TestCase):
         with self.assertRaisesRegex(ExecutionError, "invalid memory"):
             self.m.call(0x100000, [0x1234])
 
+    def test_call_event_budget_is_scoped_and_restored(self):
+        m = Machine()
+        m.map(0x100000, PAGE, 5, "code")
+        m.write(0x100000, bytes.fromhex("c0035fd6"), force=True)
+        old_limit = m.max_events
+        emitted = []
+
+        def callback(machine, address):
+            emitted.append(1)
+            machine.event("probe-event")
+            machine.event("probe-event-2")
+
+        m.add_probe(0x100000, callback)
+        with self.assertRaisesRegex(ExecutionError, "event budget exceeded"):
+            m.call(0x100000, event_budget=1)
+        self.assertEqual(m.max_events, old_limit)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(sum(1 for e in m.events if e.get("kind") == "probe-event"), 1)
+        for bad in (0, -1, True, 1.5, "3"):
+            with self.assertRaises(ArtifactError):
+                m.call(0x100000, event_budget=bad)
+
     def test_patch_and_probe_flush(self):
         self.m.write(0x100000, bytes.fromhex("00040091c0035fd6"), force=True)
         self.assertEqual(self.m.call(0x100000, [4]), 5)

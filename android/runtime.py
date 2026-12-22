@@ -77,6 +77,23 @@ class Android:
             if current > maximum:
                 raise ArtifactError("rlimit current exceeds maximum")
             self.rlimits[resource] = (current, maximum)
+        layout = self.env.get("mmap")
+        if layout is not None:
+            if (not isinstance(layout, dict) or not layout or
+                    set(layout) - {"base", "limit", "source"} or
+                    ("base" not in layout and "limit" not in layout)):
+                raise ArtifactError("mmap layout needs optional base/limit integer values and source")
+            if "source" in layout and (not isinstance(layout["source"], str) or not layout["source"].strip()):
+                raise ArtifactError("mmap layout source must be a nonempty string")
+            base = machine.mmap_next if "base" not in layout else integer(
+                layout["base"], "mmap layout base", maximum=(1 << 64) - 1)
+            limit = machine.mmap_limit if "limit" not in layout else integer(
+                layout["limit"], "mmap layout limit", maximum=(1 << 64) - 1)
+            if base % 4096 or limit % 4096:
+                raise ArtifactError("mmap layout base and limit must be page aligned")
+            if not 0 < base < limit:
+                raise ArtifactError("mmap layout requires 0 < base < limit")
+            machine.mmap_next, machine.mmap_limit = base, limit
         self.generic_models = self.env.get("imports", {})
         if not isinstance(self.generic_models, dict) or len(self.generic_models) > 4096:
             raise ArtifactError("invalid explicit import models")
@@ -899,6 +916,22 @@ class Android:
         if size > 16 * 1024 * 1024:
             raise ExecutionError("VFS read budget")
         record = self.fds[fd]
+        if "pipe" in record:
+            if not record["read"]:
+                return self.error(9)
+            if size == 0:
+                return 0
+            pipe = record["pipe"]
+            data = bytes(pipe["buffer"][:size])
+            del pipe["buffer"][:len(data)]
+            if data:
+                self.m.write(pointer, data)
+                return len(data)
+            if pipe["write_closed"]:
+                return 0
+            if record["flags"] & 0x800:
+                return self.error(11)  # EAGAIN for a nonblocking empty pipe.
+            raise Unsupported("blocking pipe read would stall the single-thread harness")
         if record["flags"] & 3 == 1 or record.get("directory"):
             return self.error(21 if record.get("directory") else 9)
         content = record["file"]["content"]
@@ -918,6 +951,18 @@ class Android:
         if fd not in self.fds:
             return self.error(9)
         record = self.fds[fd]
+        if "pipe" in record:
+            if record["read"]:
+                return self.error(9)
+            pipe = record["pipe"]
+            if pipe["read_closed"]:
+                return self.error(32)  # EPIPE; signal delivery is not modeled.
+            if len(pipe["buffer"]) + size > 64 * 1024:
+                if record["flags"] & 0x800:
+                    return self.error(11)
+                raise Unsupported("blocking pipe write would stall the single-thread harness")
+            pipe["buffer"].extend(self.m.read(pointer, size))
+            return size
         if record.get("directory"):
             return self.error(21)
         if not record["flags"] & 3:
@@ -935,6 +980,14 @@ class Android:
     def _close(self, fd):
         if fd not in self.fds:
             return self.error(9)
+        record = self.fds[fd]
+        if "pipe" in record:
+            if record["read"]:
+                record["pipe"]["read_closed"] = True
+            else:
+                record["pipe"]["write_closed"] = True
+            del self.fds[fd]
+            return 0
         self._sync_file_mmaps(fd=fd)
         del self.fds[fd]
         return 0
@@ -1004,6 +1057,8 @@ class Android:
         if offset >= 1 << 63:
             offset -= 1 << 64
         record = self.fds[fd]
+        if "pipe" in record:
+            return self.error(29)
         if whence not in (0, 1, 2):
             return self.error(22)
         offset += (0, record["position"], len(record["file"]["content"]))[whence]
@@ -1435,6 +1490,28 @@ class Android:
                 return -22
             self.rlimits[resource] = (current, maximum)
             return 0
+        if number == 59:  # AArch64 pipe2: anonymous in-process FIFO pair with bounded buffering.
+            pointer, flags = args[0], args[1] & 0xFFFFFFFF
+            if flags & ~(0x800 | 0x80000):  # O_NONBLOCK | O_CLOEXEC
+                return -22
+            if pointer == 0:
+                return -14
+            read_fd, write_fd = self.next_fd, self.next_fd + 1
+            self.next_fd += 2
+            pipe = {"buffer": bytearray(), "read_closed": False, "write_closed": False}
+            nonblock = flags & 0x800
+            for fd, is_read in ((read_fd, True), (write_fd, False)):
+                self.fds[fd] = {
+                    "pipe": pipe, "read": is_read,
+                    "flags": (0 if is_read else 1) | nonblock,
+                    "fd_flags": 1 if flags & 0x80000 else 0,
+                    "file": {"content": bytearray(), "mtime": self.now // 10**9,
+                             "mode": 0o010600, "inode": 0},
+                }
+            m.write(pointer, struct.pack("<ii", read_fd, write_fd))
+            m.substitute("pipe2-modeled", read_fd=read_fd, write_fd=write_fd, flags=hex(flags),
+                         buffering="in-process byte queue, no kernel wait queue")
+            return 0
         if number in (172, 178):
             return self.pid
         if number == 32:  # AArch64 flock: uncontended single-process advisory lock.
@@ -1558,6 +1635,8 @@ class Android:
             record = self.fds.get(fd)
             if record is None:
                 return -9
+            if "pipe" in record:
+                return -29  # ESPIPE
             if offset >= 1 << 63:
                 offset -= 1 << 64
             if record.get("directory"):

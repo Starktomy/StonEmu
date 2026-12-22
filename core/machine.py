@@ -575,11 +575,14 @@ class Machine:
         except Exception as error:
             self.stop(f"{type(error).__name__}: {error}")
 
-    def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None, stack_pointer=None):
+    def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None,
+             stack_pointer=None, event_budget=None):
         if not self.contains(address, 4, 4) or address % 4:
             raise ArtifactError("call entry is not aligned executable memory")
         if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
             raise ArtifactError("invalid call execution budget")
+        if event_budget is not None and (type(event_budget) is not int or not 1 <= event_budget <= 10_000_000):
+            raise ArtifactError("invalid call event budget")
         if len(args) > 64:
             raise ArtifactError("native argument count limit")
         for index in range(31):
@@ -606,11 +609,17 @@ class Machine:
         self.recent.clear()
         start = time.monotonic()
         event_start = len(self.events)
+        old_max_events = self.max_events
+        if event_budget is not None:
+            self.max_events = event_start + event_budget
         try:
-            self.uc.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000), count=max_instructions)
-        except u.UcError as error:
-            if self.failure is None:
-                self.failure = str(error)
+            try:
+                self.uc.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000), count=max_instructions)
+            except u.UcError as error:
+                if self.failure is None:
+                    self.failure = str(error)
+        finally:
+            self.max_events = old_max_events
         pc = self.uc.reg_read(a.UC_ARM64_REG_PC)
         returned = pc == self.sentinel and self.failure is None
         if not returned and self.failure is None:
