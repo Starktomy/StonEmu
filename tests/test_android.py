@@ -416,6 +416,69 @@ class AndroidTests(unittest.TestCase):
         error_ptr = m.call(dlerror)
         self.assertIn(b"missing_symbol", m.cstr(error_ptr))
 
+    def test_model_library_handles_and_symbols(self):
+        m = Machine()
+        android = Android(m, {"model_libraries": {
+            "libandroid.so": ["ALooper_prepare", "ALooper_acquire"],
+            "libfixture.so": ["ALooper_release"],
+        }})
+        self.assertIn("ALooper_prepare", android.runtime_import_overrides)
+        loader = Loader(m, android)
+        android.loader = loader
+        dlopen = android.resolve("dlopen")
+        handle = m.call(dlopen, [m.alloc(b"/system/lib64/libandroid.so\0"), 2])
+        self.assertEqual(handle, 0xD200)
+        other = m.call(dlopen, [m.alloc(b"libfixture.so\0"), 2])
+        self.assertEqual(other, 0xD201)
+        dlsym = android.resolve("dlsym")
+        resolved = m.call(dlsym, [handle, m.alloc(b"ALooper_prepare\0")])
+        self.assertEqual(resolved, android.resolve("ALooper_prepare"))
+        self.assertEqual(m.call(dlsym, [handle, m.alloc(b"ALooper_release\0")]), 0)
+        self.assertEqual(m.substitutions[-1]["kind"], "dlsym-missing")
+        self.assertEqual(m.call(dlsym, [0, m.alloc(b"ALooper_release\0")]),
+                         android.resolve("ALooper_release"))
+        dlclose = android.resolve("dlclose")
+        self.assertEqual(m.call(dlclose, [handle]), 0)
+        self.assertFalse(m.substitutions[-1]["unloaded"])
+        self.assertEqual(m.call(dlopen, [m.alloc(b"libmissing.so\0"), 2]), 0)
+        self.assertEqual(m.substitutions[-1]["kind"], "dlopen-missing")
+        for bad in (["libandroid.so"], {"a/b.so": ["ALooper_prepare"]},
+                    {"libandroid.so": []}, {"libandroid.so": "ALooper_prepare"},
+                    {"libandroid.so": ["not_a_modeled_symbol"]},
+                    {"libandroid.so": ["ALooper_prepare", "ALooper_prepare"]}):
+            with self.subTest(bad=bad), self.assertRaises(ArtifactError):
+                Android(Machine(), {"model_libraries": bad})
+
+    def test_libandroid_looper_and_sensor_models(self):
+        m = Machine()
+        android = Android(m)
+        for name in ("ALooper_prepare", "ALooper_acquire", "ALooper_release", "ALooper_pollOnce",
+                     "ASensorManager_getInstance", "ASensorManager_getDefaultSensor",
+                     "ASensorManager_createEventQueue", "ASensorManager_destroyEventQueue",
+                     "ASensorEventQueue_enableSensor", "ASensorEventQueue_disableSensor",
+                     "ASensorEventQueue_setEventRate", "ASensorEventQueue_getEvents"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(android.resolve(name))
+        # ALooper/ASensor are explicit boundary models, not Android SensorService state.
+        looper = m.call(android.resolve("ALooper_prepare"), [0])
+        self.assertNotEqual(looper, 0)
+        self.assertTrue(m.contains(looper, 16))
+        self.assertEqual(m.call(android.resolve("ALooper_prepare"), [0]), looper)
+        self.assertEqual(m.call(android.resolve("ALooper_acquire"), [looper]), 0)
+        self.assertEqual(m.call(android.resolve("ALooper_release"), [looper]), 0)
+        self.assertEqual(m.call(android.resolve("ALooper_pollOnce"), [0, 0, 0, 0]), MASK - 2)
+        manager = m.call(android.resolve("ASensorManager_getInstance"))
+        self.assertNotEqual(manager, 0)
+        self.assertEqual(m.call(android.resolve("ASensorManager_getInstance")), manager)
+        self.assertEqual(m.call(android.resolve("ASensorManager_getDefaultSensor"), [manager, 1]), 0)
+        queue = m.call(android.resolve("ASensorManager_createEventQueue"), [manager, looper, 0, 0, 0])
+        self.assertNotEqual(queue, 0)
+        self.assertEqual(m.call(android.resolve("ASensorManager_destroyEventQueue"), [manager, queue]), 0)
+        for name in ("ASensorEventQueue_enableSensor", "ASensorEventQueue_disableSensor",
+                     "ASensorEventQueue_setEventRate"):
+            self.assertEqual(m.call(android.resolve(name), [queue, 0, 1000]), 0)
+        self.assertEqual(m.call(android.resolve("ASensorEventQueue_getEvents"), [queue, 0, 0]), 0)
+
     def test_loader_services_and_prctl_models(self):
         m = Machine()
         overrides = ["__loader_shared_globals", "__loader_dlopen", "__loader_dlsym", "__loader_dlvsym",
@@ -644,6 +707,35 @@ class JniTests(unittest.TestCase):
         self.assertEqual(struct.unpack("<d", struct.pack("<Q", bits))[0], 2.5)
         with self.assertRaisesRegex(ExecutionError, "return type"):
             self.call("CallStaticIntMethodA", cls, method, values)
+
+    def test_direct_jni_arguments_beyond_register_banks(self):
+        from stonemu.android.jni import JNI
+        entry = self.m.rq(self.jni.table + JNI["CallStaticVoidMethod"] * 8)
+        seen = []
+        cls = self.jni.class_handle("test/Stack")
+        self.jni.register("test/Stack", "ints", "(IIIIIIIIII)V",
+                          lambda obj, args: seen.append(args), static=True)
+        int_mid = self.jni.method("test/Stack", "ints", "(IIIIIIIIII)V", static=True)
+        values = list(range(1, 11))
+        self.call("CallStaticVoidMethod", cls, int_mid, *values)
+        self.assertEqual(seen[-1], values)
+
+        self.jni.register("test/Stack", "mixed", "(IIIIIIIIID)V",
+                          lambda obj, args: seen.append(args), static=True)
+        mixed_mid = self.jni.method("test/Stack", "mixed", "(IIIIIIIIID)V", static=True)
+        self.m.call(entry, [self.jni.env, cls, mixed_mid, *range(1, 10)],
+                    registers={a.UC_ARM64_REG_D0: struct.unpack("<Q", struct.pack("<d", 2.5))[0]})
+        self.assertEqual(seen[-1], list(range(1, 10)) + [2.5])
+
+        self.jni.register("test/Stack", "doubles", "(DDDDDDDDDD)V",
+                          lambda obj, args: seen.append(args), static=True)
+        double_mid = self.jni.method("test/Stack", "doubles", "(DDDDDDDDDD)V", static=True)
+        sp = self.m.stack + self.m.stack_size - 0x10000
+        self.m.write(sp, struct.pack("<dd", 9.5, 10.5))
+        registers = {getattr(a, "UC_ARM64_REG_D" + str(i)):
+                     struct.unpack("<Q", struct.pack("<d", i + 1.5))[0] for i in range(8)}
+        self.m.call(entry, [self.jni.env, cls, double_mid], registers=registers)
+        self.assertEqual(seen[-1], [i + 1.5 for i in range(8)] + [9.5, 10.5])
 
     def test_declarative_java_model_and_symbolic_classloader(self):
         doc = {

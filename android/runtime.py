@@ -141,12 +141,39 @@ class Android:
         self.jni = None
         self.loader = None
         self._real_free_address = 0
+        self._alooper_handles = {}
+        self._sensor_manager_handle = None
         self._install()
+        model_libraries = self.env.get("model_libraries", {})
+        if not isinstance(model_libraries, dict) or len(model_libraries) > 64:
+            raise ArtifactError("model_libraries must be a bounded dictionary")
+        self.model_libraries = {}
+        model_symbols = []
+        for library, symbols in model_libraries.items():
+            if (not isinstance(library, str) or not library or "/" in library or "\0" in library
+                    or len(library) > 256):
+                raise ArtifactError("model_libraries keys must be nonempty sonames without path separators")
+            if not isinstance(symbols, list) or not 1 <= len(symbols) <= 1024:
+                raise ArtifactError("model_libraries symbols must be a bounded nonempty list: " + library)
+            normalized = []
+            for symbol in symbols:
+                if not isinstance(symbol, str) or not symbol or "\0" in symbol or len(symbol) > 256:
+                    raise ArtifactError("model_libraries symbols must be bounded NUL-free names: " + library)
+                if symbol not in self.functions:
+                    raise ArtifactError("model_libraries symbol has no explicit Android model: " + symbol)
+                if symbol in normalized:
+                    raise ArtifactError("model_libraries duplicate symbol: " + symbol)
+                normalized.append(symbol)
+            self.model_libraries[library] = frozenset(normalized)
+            model_symbols.extend(normalized)
+        if len(model_symbols) > 4096:
+            raise ArtifactError("model_libraries total symbol budget exceeded")
         overrides = self.env.get("runtime_import_overrides", [])
         if not isinstance(overrides, list) or len(overrides) > 256 or any(not isinstance(name, str) or name not in self.functions for name in overrides):
             raise ArtifactError("runtime_import_overrides must list explicitly modeled import names")
         entropy_imports = [row["op"] for row in self._entropy_rules if row["op"] in ENTROPY_IMPORT_OPS]
-        self.runtime_import_overrides = frozenset(list(dict.fromkeys(list(overrides) + entropy_imports)))
+        self.runtime_import_overrides = frozenset(
+            list(dict.fromkeys(list(overrides) + entropy_imports + model_symbols)))
         machine.syscall = self.syscall
 
     def _parse_entropy(self, raw):
@@ -541,6 +568,20 @@ class Android:
             self._sub(name, lambda m: 0)  # Explicit model: does not advance configured wall clock.
         self._sub("__android_log_print", lambda m: 0)
         self._sub("__android_log_write", lambda m: 0)
+        # Explicit minimal libandroid.so ALooper/ASensor surface. Symbol resolution is
+        # required by imported modules; behavior is a model, not a SensorService.
+        self._sub("ALooper_prepare", self._alooper_prepare)
+        self._sub("ALooper_acquire", lambda m: 0)
+        self._sub("ALooper_release", lambda m: 0)
+        self._sub("ALooper_pollOnce", lambda m: -3)  # ALOOPER_POLL_TIMEOUT: no modeled event sources.
+        self._sub("ASensorManager_getInstance", self._sensor_manager_get_instance)
+        self._sub("ASensorManager_getDefaultSensor", lambda m: 0)  # No sensor inventory is modeled.
+        self._sub("ASensorManager_createEventQueue", lambda m: m.alloc(16))
+        self._sub("ASensorManager_destroyEventQueue", lambda m: 0)
+        for name in ("ASensorEventQueue_enableSensor", "ASensorEventQueue_disableSensor",
+                     "ASensorEventQueue_setEventRate"):
+            self._sub(name, lambda m: 0)
+        self._sub("ASensorEventQueue_getEvents", lambda m: 0)
         for name in ("__cxa_atexit", "__cxa_finalize"):
             self._sub(name, lambda m: 0)
         for name in ("abort", "exit", "_exit", "__stack_chk_fail"):
@@ -1163,6 +1204,18 @@ class Android:
             m.wq(self.shared_globals + 0x470, 0x48)
         return self.shared_globals
 
+    def _alooper_prepare(self, m):
+        handle = self._alooper_handles.get(m.thread)
+        if handle is None:
+            handle = m.alloc(16)
+            self._alooper_handles[m.thread] = handle
+        return handle
+
+    def _sensor_manager_get_instance(self, m):
+        if self._sensor_manager_handle is None:
+            self._sensor_manager_handle = m.alloc(16)
+        return self._sensor_manager_handle
+
     def _dlopen(self, m):
         if self.loader is None:
             raise Unsupported("dlopen without explicit loaded dependencies")
@@ -1174,6 +1227,9 @@ class Android:
         for i, image in enumerate(self.loader.images.values()):
             if name in (image.key, image.elf.name, image.elf.soname) or leaf in (image.elf.name, image.elf.soname):
                 return 0xD100 + i
+        for i, library in enumerate(self.model_libraries):
+            if name == library or leaf == library:
+                return 0xD200 + i
         self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
         m.substitute("dlopen-missing", name=name, result="NULL")
         return 0
@@ -1190,7 +1246,8 @@ class Android:
     def _dlclose(self, m):
         handle = m.reg(0)
         images = list(self.loader.images.values()) if self.loader is not None else []
-        valid = handle in (0, 0xD1FF) or 0xD100 <= handle < 0xD100 + len(images)
+        valid = (handle in (0, 0xD1FF) or 0xD100 <= handle < 0xD100 + len(images)
+                 or 0xD200 <= handle < 0xD200 + len(self.model_libraries))
         if not valid:
             self._set_dlerror_text("invalid dlopen handle")
             m.substitute("dlclose", handle=hex(handle), result=-1)
@@ -1255,6 +1312,9 @@ class Android:
             address, _ = self.loader.resolve(name)
         elif handle == (1 << 64) - 1:
             raise Unsupported("dlsym RTLD_NEXT scope")
+        elif 0xD200 <= handle < 0xD200 + len(self.model_libraries):
+            library = list(self.model_libraries)[handle - 0xD200]
+            address = self.resolve(name) if name in self.model_libraries[library] else None
         else:
             images = list(self.loader.images.values())
             index = handle - 0xD100

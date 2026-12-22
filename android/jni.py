@@ -411,22 +411,28 @@ class Jni:
                     result.append(bits)
             return result
         if mode == "":
-            result, gp, fp = [], 0, 0
+            sp = self.m.uc.reg_read(a.UC_ARM64_REG_SP)
+            result, gp, fp, stack_offset = [], 0, 0, 0
             for param in params:
                 if param in ("F", "D"):
-                    if fp >= 8:
-                        raise Unsupported("direct JNI FP argument beyond v0..v7 not modeled")
-                    bits = self.m.uc.reg_read(getattr(a, "UC_ARM64_REG_D" + str(fp)))
+                    if fp < 8:
+                        bits = self.m.uc.reg_read(getattr(a, "UC_ARM64_REG_D" + str(fp)))
+                        fp += 1
+                    else:
+                        slot = sp + stack_offset
+                        bits = self.m.rq(slot)
+                        stack_offset += 8
                     if param == "F":
                         result.append(struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0])
                     else:
                         result.append(struct.unpack("<d", struct.pack("<Q", bits & MASK))[0])
-                    fp += 1
                 else:
-                    if 3 + gp >= 8:
-                        raise Unsupported("direct JNI argument beyond x7 not modeled")
-                    result.append(self.m.reg(3 + gp))
-                    gp += 1
+                    if 3 + gp < 8:
+                        result.append(self.m.reg(3 + gp))
+                        gp += 1
+                    else:
+                        result.append(self.m.rq(sp + stack_offset))
+                        stack_offset += 8
             return result
         source = Arguments(self.m, first=3, va_list=self.m.reg(3) if mode == "V" else None)
         return [source.take(param in ("F", "D")) for param in params]
