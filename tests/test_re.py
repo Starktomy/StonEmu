@@ -212,6 +212,91 @@ class RuntimeHookTests(unittest.TestCase):
         self.assertEqual(bytes(android.files["/data/app/demo/base.apk"]["content"]), view)
         self.assertEqual([item["kind"] for item in m.substitutions].count("runtime-vfs-view-switch"), 2)
 
+    def test_vm_helper_external_response_provider(self):
+        raw, _ = elf_image(code=bytes.fromhex("c0035fd6c0035fd6"))
+        elf = Elf(raw, "fixture.so")
+        adapter = self._adapter(elf)
+        adapter["runtime_hooks"]["vm_helper_provider"] = {
+            "handler_rva": "0x2400", "handler_bytes": "c0035fd6", "helper": 2,
+            "module": {"magic": "1a0825b2", "total": "0x100"},
+            "argument_vregs": [8, 9, 10], "result_vreg": 8,
+            "source": "synthetic helper provider fixture",
+        }
+        validate_runtime_hooks(adapter, elf)
+        bad = self._adapter(elf)
+        bad["runtime_hooks"]["vm_helper_provider"] = dict(adapter["runtime_hooks"]["vm_helper_provider"])
+        bad["runtime_hooks"]["vm_helper_provider"]["handler_bytes"] = "ffffffff"
+        with self.assertRaisesRegex(ArtifactError, "evidence bytes mismatch"):
+            validate_runtime_hooks(bad, elf)
+        bad = self._adapter(elf)
+        bad["runtime_hooks"]["vm_helper_provider"] = dict(adapter["runtime_hooks"]["vm_helper_provider"])
+        bad["runtime_hooks"]["vm_helper_provider"]["argument_vregs"] = [8, 8]
+        with self.assertRaisesRegex(ArtifactError, "unique"):
+            validate_runtime_hooks(bad, elf)
+        m = Machine()
+        m.map(0x100000, 0x4000, 5, "fixture.image")
+        m.write(0x102400, bytes.fromhex("c0035fd6c0035fd6"), force=True)
+        m.map(0x200000, 0x4000, 3, "fixture.module")
+        m.write(0x200570, b"\x1a\x08\x25\xb2\x00\x04\x04\x00" + struct.pack("<I", 0x100) + bytes(16))
+        image = SimpleNamespace(base=0x100000, elf=elf)
+        android = Android(m, {"vm_helper_responses": [
+            {"arguments": [7, 1, 7], "result": 2, "source": "synthetic integer response"},
+            {"arguments": [7, 1, 0x23], "result": {"string": "alpha"}, "source": "synthetic string response"},
+        ]})
+        install_runtime_hooks(m, android, image, adapter)
+        self.assertIn(0x102400, m.address_hooks)
+        vregs = m.alloc(bytes(0x100))
+        registers = {a.UC_ARM64_REG_X2: 2, a.UC_ARM64_REG_X25: vregs, a.UC_ARM64_REG_X21: 0x200600}
+        m.wq(vregs + 8 * 8, 7)
+        m.wq(vregs + 9 * 8, 1)
+        m.wq(vregs + 10 * 8, 7)
+        m.call(0x102400, registers=registers)
+        self.assertEqual(m.rq(vregs + 8 * 8), 2)
+        self.assertEqual(m.reg(0), 0)
+        responses = [row for row in m.substitutions if row["kind"] == "vm-helper-response"]
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(responses[0]["arguments"], [7, 1, 7])
+        self.assertEqual(responses[0]["result_kind"], "integer")
+        self.assertEqual(responses[0]["result"], "0x2")
+        self.assertEqual(responses[0]["source"], "synthetic integer response")
+        m.wq(vregs + 8 * 8, 7)
+        m.wq(vregs + 10 * 8, 0x23)
+        m.call(0x102400, registers=registers)
+        pointer = m.rq(vregs + 8 * 8)
+        self.assertNotEqual(pointer, 7)
+        self.assertEqual(m.cstr(pointer), b"alpha")
+        responses = [row for row in m.substitutions if row["kind"] == "vm-helper-response"]
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(responses[-1]["result_kind"], "string")
+        self.assertEqual(responses[-1]["result"], "alpha")
+        self.assertEqual(responses[-1]["result_pointer"], hex(pointer))
+        m.wq(vregs + 8 * 8, 7)
+        m.wq(vregs + 10 * 8, 0x23)
+        bad_register = {**registers, a.UC_ARM64_REG_X21: 0x100600}
+        m.call(0x102400, registers=bad_register)
+        self.assertEqual(m.rq(vregs + 8 * 8), 7)
+        m.call(0x102400, registers={**registers, a.UC_ARM64_REG_X2: 3})
+        self.assertEqual(m.rq(vregs + 8 * 8), 7)
+        self.assertEqual(len([row for row in m.substitutions if row["kind"] == "vm-helper-response"]), 2)
+        for invalid, message in (
+                ({"arguments": [7, 1], "result": 1}, "provider argument vregs"),
+                ({"arguments": [7, 1, 7], "result": 1}, "duplicates"),
+                ({"arguments": [7, 1, 8], "result": 1, "extra": 0}, "needs arguments"),
+                ({"arguments": [7, 1, 8], "result": {"string": "a\0b"}}, "NUL-free"),
+                ({"arguments": [7, 1, 8], "result": -1}, "result outside")):
+            env = {"vm_helper_responses": [{"arguments": [7, 1, 7], "result": 2}, invalid] if "duplicates" in message else [invalid]}
+            with self.subTest(message=message), self.assertRaisesRegex(ArtifactError, message):
+                probe = Machine()
+                probe.map(0x100000, 0x4000, 5, "fixture.image")
+                probe.write(0x102400, bytes.fromhex("c0035fd6c0035fd6"), force=True)
+                install_runtime_hooks(probe, Android(probe, env), image, adapter)
+        with self.assertRaisesRegex(ArtifactError, "requires adapter"):
+            probe = Machine()
+            probe.map(0x100000, 0x4000, 5, "fixture.image")
+            probe.write(0x102400, bytes.fromhex("c0035fd6c0035fd6"), force=True)
+            install_runtime_hooks(probe, Android(probe, {"vm_helper_responses": [
+                {"arguments": [7, 1, 7], "result": 2}]}), image, self._adapter(elf))
+
     def test_entry_view_builder_is_deterministic_and_bounded(self):
         source = io.BytesIO()
         with zipfile.ZipFile(source, "w") as archive:

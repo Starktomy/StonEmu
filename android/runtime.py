@@ -14,6 +14,11 @@ from ..errors import ArtifactError, ExecutionError, Unsupported
 from ..io import integer
 from .formatting import Arguments, render
 
+ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
+ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
+ENTROPY_BUFFER_OPS = ("arc4random_buf", "getrandom")
+ENTROPY_IMPORT_OPS = frozenset(ENTROPY_SCALAR_OPS + ENTROPY_SEED_OPS + ("arc4random_buf",))
+
 
 class Android:
     def __init__(self, machine, environment=None):
@@ -75,6 +80,7 @@ class Android:
         self.generic_models = self.env.get("imports", {})
         if not isinstance(self.generic_models, dict) or len(self.generic_models) > 4096:
             raise ArtifactError("invalid explicit import models")
+        self._entropy_rules = self._parse_entropy(self.env.get("entropy"))
         self.files = {}
         self.directories = {"/"}
         self.inodes = {}
@@ -139,8 +145,131 @@ class Android:
         overrides = self.env.get("runtime_import_overrides", [])
         if not isinstance(overrides, list) or len(overrides) > 256 or any(not isinstance(name, str) or name not in self.functions for name in overrides):
             raise ArtifactError("runtime_import_overrides must list explicitly modeled import names")
-        self.runtime_import_overrides = frozenset(overrides)
+        entropy_imports = [row["op"] for row in self._entropy_rules if row["op"] in ENTROPY_IMPORT_OPS]
+        self.runtime_import_overrides = frozenset(list(dict.fromkeys(list(overrides) + entropy_imports)))
         machine.syscall = self.syscall
+
+    def _parse_entropy(self, raw):
+        if raw is None:
+            return []
+        if not isinstance(raw, dict) or set(raw) != {"source", "rules"}:
+            raise ArtifactError("entropy must contain exact source and rules fields")
+        source = raw["source"]
+        if not isinstance(source, str) or not source.strip():
+            raise ArtifactError("entropy source must be a nonempty string")
+        rules = raw["rules"]
+        if not isinstance(rules, list) or len(rules) > 512:
+            raise ArtifactError("entropy rules must be a bounded list")
+        parsed, seen = [], set()
+        for index, row in enumerate(rules):
+            label = f"entropy.rules[{index}]"
+            if not isinstance(row, dict) or not {"op", "values"} <= set(row) or set(row) - {"op", "values", "lr", "skip", "source"}:
+                raise ArtifactError(label + " needs op and values, optional lr, skip and source")
+            op = row["op"]
+            if op not in ENTROPY_SCALAR_OPS + ENTROPY_SEED_OPS + ENTROPY_BUFFER_OPS:
+                raise ArtifactError(label + " has unknown entropy operation: " + repr(op))
+            lr = integer(row["lr"], label + " lr") if "lr" in row else None
+            skip = integer(row["skip"], label + " skip", maximum=1_000_000) if "skip" in row else 0
+            if (op, lr) in seen:
+                raise ArtifactError(label + " duplicates an entropy op/lr rule")
+            seen.add((op, lr))
+            if "source" in row and (not isinstance(row["source"], str) or not row["source"].strip()):
+                raise ArtifactError(label + " source must be a nonempty string")
+            values = row["values"]
+            if not isinstance(values, list) or not 1 <= len(values) <= 4096:
+                raise ArtifactError(label + " values must be a bounded nonempty list")
+            normalized = []
+            if op in ENTROPY_SCALAR_OPS:
+                normalized = [integer(value, label + " value", maximum=0x7FFFFFFF) for value in values]
+            elif op in ENTROPY_SEED_OPS:
+                normalized = [integer(value, label + " seed value", maximum=0xFFFFFFFF) for value in values]
+            else:
+                total = 0
+                for value in values:
+                    if not isinstance(value, str) or len(value) % 2 or any(c not in "0123456789abcdefABCDEF" for c in value):
+                        raise ArtifactError(label + " buffer values must be even-length hex strings")
+                    chunk = bytes.fromhex(value)
+                    total += len(chunk)
+                    if total > 16 * 1024 * 1024:
+                        raise ArtifactError(label + " buffer values exceed the entropy budget")
+                    normalized.append(chunk)
+            parsed.append({"op": op, "lr": lr, "skip": skip, "values": list(normalized),
+                           "source": row.get("source") or source})
+        return parsed
+
+    def _entropy_take(self, op, machine, record=True):
+        lr = machine.reg(30)
+        for rule in self._entropy_rules:
+            if rule["op"] != op:
+                continue
+            if rule["lr"] is not None and rule["lr"] != lr:
+                continue
+            if rule["skip"] > 0:
+                rule["skip"] -= 1
+                if record:
+                    machine.substitute("entropy-stream-skip", op=op, lr=hex(lr),
+                                       remaining_skip=rule["skip"], source=rule["source"])
+                return None
+            if not rule["values"]:
+                raise ExecutionError(f"explicit entropy stream exhausted for {op} at lr {lr:#x}")
+            return rule["values"].pop(0), lr, rule
+        return None
+
+    def _entropy_real_address(self, name):
+        if self.loader is None:
+            return None
+        found = self.loader._find_provider(name)
+        if found is None:
+            return None
+        image, symbol = found
+        kind = symbol.info & 15
+        if kind == 6:
+            return None
+        if kind == 10:
+            return self.loader.resolve_ifunc(image, symbol)
+        return image.symbol_address(symbol)
+
+    def _entropy_delegate(self, name, machine):
+        address = self._entropy_real_address(name)
+        if address is None:
+            return False
+        machine.substitute("entropy-delegate", op=name, lr=hex(machine.reg(30)), target=hex(address),
+                           source="unmatched explicit entropy rule delegates to the loaded ELF provider")
+        machine.tail_call(address)
+        return True
+
+    def _entropy_scalar(self, name, machine):
+        taken = self._entropy_take(name, machine)
+        if taken is None:
+            if self._entropy_delegate(name, machine):
+                return None
+            return self.rng.getrandbits(31)
+        value, lr, rule = taken
+        machine.substitute("entropy-stream", op=name, lr=hex(lr), value=hex(value), source=rule["source"])
+        return value
+
+    def _entropy_seed(self, name, machine):
+        taken = self._entropy_take(name, machine)
+        if taken is None:
+            if self._entropy_delegate(name, machine):
+                return None
+            seed = machine.reg(0)
+        else:
+            seed, lr, rule = taken
+            machine.substitute("entropy-stream", op=name, lr=hex(lr), value=hex(seed), source=rule["source"])
+        self.rng.seed(seed)
+        return None
+
+    def _entropy_buffer(self, name, machine, size):
+        taken = self._entropy_take(name, machine)
+        if taken is None:
+            return None
+        value, lr, rule = taken
+        if len(value) != size:
+            raise ExecutionError(f"explicit entropy stream size mismatch for {name}: wanted {size}, got {len(value)}")
+        machine.substitute("entropy-stream", op=name, lr=hex(lr), length=size, hex=value.hex(),
+                           source=rule["source"])
+        return value
 
     def add_file(self, path, content, *, mtime=None, mode=0o100644, inode=None):
         """Register one hash-bound workspace/inline VFS file; large read-only files allowed."""
@@ -363,16 +492,21 @@ class Android:
         self._sub("clock_gettime", lambda m: self._clock(m.reg(0), m.reg(1)))
         self._sub("getauxval", self._auxval)
         self._sub("time", lambda m: self._time_seconds(m.reg(0)))
-        for name in ("random", "rand", "lrand48"):
-            self._sub(name, lambda m: self.rng.getrandbits(31))
-        for name in ("srandom", "srand", "srand48"):
-            self._sub(name, lambda m: self.rng.seed(m.reg(0)))
+        for name in ENTROPY_SCALAR_OPS:
+            self._sub(name, lambda m, name=name: self._entropy_scalar(name, m))
+        for name in ENTROPY_SEED_OPS:
+            self._sub(name, lambda m, name=name: self._entropy_seed(name, m))
 
         def arc4(m):
             n = m.reg(1)
             if n > 16 * 1024 * 1024:
                 raise ExecutionError("entropy buffer limit")
-            m.write(m.reg(0), bytes(self.rng.randrange(256) for _ in range(n)))
+            data = self._entropy_buffer("arc4random_buf", m, n)
+            if data is None:
+                if self._entropy_delegate("arc4random_buf", m):
+                    return
+                data = bytes(self.rng.randrange(256) for _ in range(n))
+            m.write(m.reg(0), data)
         self._sub("arc4random_buf", arc4)
         self._sub("__system_property_get", self._property)
         self._sub("__system_property_find", self._property_find)
@@ -1222,7 +1356,8 @@ class Android:
                 return -22
             if size > 16 * 1024 * 1024:
                 raise ExecutionError("getrandom size budget")
-            m.write(pointer, self.rng.randbytes(size))
+            data = self._entropy_buffer("getrandom", m, size)
+            m.write(pointer, self.rng.randbytes(size) if data is None else data)
             return size
         if number == 163:  # AArch64 getrlimit.
             resource, pointer = args[0], args[1]

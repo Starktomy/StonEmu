@@ -165,6 +165,10 @@ class Jni:
             classes = list(action["classes"])
             def handler(obj, args, classes=classes):
                 return self.object("[Ljava/lang/Class;", [self.class_handle(name) for name in classes])
+        elif kind == "parameter":
+            index = action["index"]
+            def handler(obj, args, index=index):
+                return args[index]
         else:
             raise ArtifactError("unsupported Java model action")
         return handler

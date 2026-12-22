@@ -687,7 +687,12 @@ class JniTests(unittest.TestCase):
                  "when": [{"index": 0, "equals": 1}], "action": {"kind": "constant", "value": 11}},
                 {"class": "test/Read", "name": "sp", "signature": "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                  "static": True, "when": [{"index": 0, "equals": "LOCAL"}, {"index": 1, "equals": "hash"}],
-                 "action": {"kind": "string", "value": "utdid"}}]}
+                 "action": {"kind": "string", "value": "utdid"}},
+                {"class": "test/Read", "name": "sp", "signature": "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                 "static": True, "action": {"kind": "parameter", "index": 1}},
+                {"class": "test/Read", "name": "strict", "signature": "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                 "static": True, "when": [{"index": 0, "equals": "LOCAL"}],
+                 "action": {"kind": "string", "value": "fixed"}}]}
         self.jni.load_model(doc)
         cls = self.jni.class_handle("test/Cap")
         cmd = self.jni.method("test/Cap", "cmd", "(I)Ljava/lang/String;", static=True)
@@ -700,8 +705,17 @@ class JniTests(unittest.TestCase):
         sp = self.jni.method("test/Read", "sp", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", static=True)
         result = self.call("CallStaticObjectMethod", read_cls, sp, self.jni.string("LOCAL"), self.jni.string("hash"))
         self.assertEqual(self.jni.text(result), "utdid")
+        own = self.jni.string("caller-default")
+        self.assertEqual(self.call("CallStaticObjectMethod", read_cls, sp, self.jni.string("LOCAL"), own), own)
+        self.assertEqual(self.call("CallStaticObjectMethod", read_cls, sp, self.jni.string("LOCAL"), 0), 0)
+        strict = self.jni.method("test/Read", "strict", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", static=True)
         with self.assertRaisesRegex(ExecutionError, "no matching condition"):
-            self.call("CallStaticObjectMethod", read_cls, sp, self.jni.string("LOCAL"), self.jni.string("other"))
+            self.call("CallStaticObjectMethod", read_cls, strict, self.jni.string("OTHER"), self.jni.string("other"))
+        bad = {"schema": 1, "source": "bad parameter index", "methods": [{
+            "class": "x", "name": "y", "signature": "(I)I", "static": True,
+            "action": {"kind": "parameter", "index": 1}}]}
+        with self.assertRaises(ArtifactError):
+            self.jni.load_model(bad)
         bad = {"schema": 1, "source": "bad condition", "methods": [{
             "class": "x", "name": "y", "signature": "(Ljava/lang/Object;)V", "static": True,
             "when": [{"index": 0, "equals": 1}], "action": {"kind": "constant", "value": 0}}]}
@@ -917,3 +931,93 @@ class NativeCallTests(unittest.TestCase):
             with self.subTest(spec=str(spec)[:40]), self.assertRaises((ArtifactError, ExecutionError)):
                 jni.encode_argument("Ljava/lang/Object;", spec)
         self.assertEqual(jni.call_native("test/Native", "id", "(I)I", [41])["return_value"], 41)
+
+    def test_external_entropy_stream_boundaries(self):
+        m = Machine()
+        android = Android(m, {"entropy": {"source": "synthetic entropy fixture", "rules": [
+            {"op": "random", "lr": hex(0x1234), "values": [101, 202]},
+            {"op": "rand", "values": [303]},
+            {"op": "arc4random_buf", "values": ["01ff", "aabb"]},
+            {"op": "getrandom", "values": ["aabbcc"]},
+            {"op": "srandom", "values": [7], "source": "synthetic seed rule"},
+        ]}})
+        for name in ("random", "rand", "arc4random_buf", "srandom"):
+            self.assertIn(name, android.runtime_import_overrides)
+        m.set_reg(30, 0x1234)
+        self.assertEqual(android._entropy_scalar("random", m), 101)
+        self.assertEqual(m.substitutions[-1]["kind"], "entropy-stream")
+        self.assertEqual(m.substitutions[-1]["op"], "random")
+        self.assertEqual(m.substitutions[-1]["lr"], "0x1234")
+        self.assertEqual(m.substitutions[-1]["value"], "0x65")
+        self.assertEqual(m.substitutions[-1]["source"], "synthetic entropy fixture")
+        self.assertEqual(android._entropy_scalar("random", m), 202)
+        with self.assertRaisesRegex(ExecutionError, "entropy stream exhausted"):
+            android._entropy_scalar("random", m)
+        m.set_reg(30, 0x5678)
+        self.assertEqual(android._entropy_scalar("rand", m), 303)
+        # lr-scoped rules only apply at their declared caller site; other sites use the default deterministic RNG.
+        m2 = Machine()
+        android2 = Android(m2, {"entropy": {"source": "site-scoped fixture", "rules": [
+            {"op": "random", "lr": "0x99", "values": [5]}]}})
+        m2.set_reg(30, 0x100)
+        default_random = android2._entropy_scalar("random", m2)
+        self.assertNotEqual(default_random, 5)
+        m2.set_reg(30, 0x99)
+        self.assertEqual(android2._entropy_scalar("random", m2), 5)
+        m3 = Machine()
+        android3 = Android(m3, {"entropy": {"source": "skip fixture", "rules": [
+            {"op": "random", "lr": "0x77", "skip": 1, "values": [9]}]}})
+        m3.set_reg(30, 0x77)
+        self.assertNotEqual(android3._entropy_scalar("random", m3), 9)
+        self.assertEqual(m3.substitutions[-1]["kind"], "entropy-stream-skip")
+        self.assertEqual(m3.substitutions[-1]["remaining_skip"], 0)
+        self.assertEqual(android3._entropy_scalar("random", m3), 9)
+        self.assertEqual(m3.substitutions[-1]["kind"], "entropy-stream")
+        buffer = m.alloc(2)
+        self.assertEqual(m.call(android.resolve("arc4random_buf"), [buffer, 2]), buffer)
+        self.assertEqual(m.read(buffer, 2), b"\x01\xff")
+        self.assertEqual(m.substitutions[-1]["op"], "arc4random_buf")
+        self.assertEqual(m.substitutions[-1]["hex"], "01ff")
+        out = m.alloc(3)
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        self.assertEqual(raw(278, out, 3, 0), 3)
+        self.assertEqual(m.read(out, 3), b"\xaa\xbb\xcc")
+        self.assertEqual([row["op"] for row in m.substitutions if row["kind"] == "entropy-stream"][-2:],
+                         ["arc4random_buf", "getrandom"])
+        self.assertEqual(m.call(android.resolve("srandom"), [7]), 7)
+        self.assertEqual([row["op"] for row in m.substitutions if row["kind"] == "entropy-stream"][-1], "srandom")
+        with self.assertRaisesRegex(ExecutionError, "size mismatch"):
+            m.call(android.resolve("arc4random_buf"), [buffer, 1])
+        for bad in (
+                {"rules": []},
+                {"source": "x", "rules": [{"op": "unknown", "values": [1]}]},
+                {"source": "x", "rules": [{"op": "random", "values": [1]}, {"op": "random", "values": [2]}]},
+                {"source": "x", "rules": [{"op": "random", "values": [1 << 31]}]},
+                {"source": "x", "rules": [{"op": "arc4random_buf", "values": ["0"]}]},
+                {"source": "x", "rules": [{"op": "getrandom", "values": []}]},
+                {"source": "x", "rules": [{"op": "random", "values": [1], "unknown": 0}]}):
+            with self.subTest(bad=bad), self.assertRaises(ArtifactError):
+                Android(Machine(), {"entropy": bad})
+
+    def test_entropy_unmatched_calls_delegate_to_loaded_provider(self):
+        m = Machine()
+        android = Android(m, {"entropy": {"source": "delegation fixture", "rules": [
+            {"op": "random", "lr": hex(m.sentinel), "skip": 1, "values": [7]}]}})
+        raw, at = elf_image(export="random", code=bytes.fromhex("40058052c0035fd6"))
+        loader = Loader(m, android)
+        loader.add("provider", Elf(raw, "provider.so"), 0x10000000)
+        android.loader = loader
+        random = android.resolve("random")
+        self.assertEqual(m.call(random), 42)
+        kinds = [row["kind"] for row in m.substitutions]
+        self.assertIn("entropy-stream-skip", kinds)
+        self.assertIn("entropy-delegate", kinds)
+        self.assertEqual(m.call(random), 7)
+        self.assertEqual(m.substitutions[-1]["kind"], "entropy-stream")
+        self.assertEqual(m.substitutions[-1]["value"], "0x7")

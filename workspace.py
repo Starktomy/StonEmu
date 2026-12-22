@@ -206,4 +206,6 @@ class Workspace:
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)
+        elif android.env.get("vm_helper_responses"):
+            raise ArtifactError("environment vm_helper_responses requires workspace adapter runtime_hooks.vm_helper_provider")
         return machine, android, loader

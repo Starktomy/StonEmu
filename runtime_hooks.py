@@ -10,6 +10,8 @@ import io
 import struct
 import zipfile
 
+from unicorn import arm64_const as _a
+
 from .errors import ArtifactError, ExecutionError
 from .io import digest, integer
 
@@ -62,6 +64,32 @@ def _handler(elf, row, label):
     return rva
 
 
+def _helper_provider(elf, raw, label="vm_helper_provider"):
+    if not isinstance(raw, dict):
+        raise ArtifactError(label + " must be an object")
+    required = {"handler_rva", "handler_bytes", "helper", "module", "argument_vregs", "result_vreg"}
+    if not required <= set(raw) or set(raw) - required - {"source"}:
+        raise ArtifactError(label + " needs handler_rva, handler_bytes, helper, module, argument_vregs and result_vreg")
+    _handler(elf, raw, label)
+    helper = integer(raw["helper"], label + " helper", maximum=0xFFFFFFFF)
+    module = _module_spec(raw["module"], label + " module")
+    vregs = raw["argument_vregs"]
+    if not isinstance(vregs, list) or not 1 <= len(vregs) <= 16:
+        raise ArtifactError(label + " argument_vregs must be a bounded list")
+    normalized = []
+    for value in vregs:
+        index = integer(value, label + " argument vreg", maximum=255)
+        if index in normalized:
+            raise ArtifactError(label + " argument_vregs must be unique")
+        normalized.append(index)
+    result_vreg = integer(raw["result_vreg"], label + " result_vreg", maximum=255)
+    if "source" in raw and (not isinstance(raw["source"], str) or not raw["source"].strip()):
+        raise ArtifactError(label + " source must be a nonempty string")
+    return {"handler_rva": raw["handler_rva"], "handler_bytes": raw["handler_bytes"],
+            "helper": helper, "module": module, "argument_vregs": normalized,
+            "result_vreg": result_vreg}
+
+
 def validate_runtime_hooks(document, elf):
     hooks = document.get("runtime_hooks")
     if hooks is None:
@@ -76,6 +104,8 @@ def validate_runtime_hooks(document, elf):
         raise ArtifactError("vm_call_rewrites must be a bounded list")
     if not isinstance(actions, list) or len(actions) > 16:
         raise ArtifactError("vm_enter_actions must be a bounded list")
+    if "vm_helper_provider" in hooks:
+        _helper_provider(elf, hooks["vm_helper_provider"])
     names = set()
     for index, row in enumerate(rewrites):
         label = f"vm_call_rewrites[{index}]"
@@ -177,9 +207,121 @@ class RuntimeHooks:
         self._actions = {row["name"]: row for row in self.config.get("vm_enter_actions", [])}
         self._installed = set()
         self._activated = set()
+        self._provider = self.config.get("vm_helper_provider")
+        self._provider_header = None
+        self._provider_rules = {}
+        if self._provider is not None:
+            self._provider = _helper_provider(self.image.elf, self._provider)
+            self._load_helper_responses()
+        elif android.env.get("vm_helper_responses"):
+            raise ArtifactError("environment vm_helper_responses requires adapter runtime_hooks.vm_helper_provider")
 
     def names(self):
         return sorted(set(self._rewrites) | set(self._actions))
+
+    def _load_helper_responses(self):
+        raw = self.android.env.get("vm_helper_responses", [])
+        if not isinstance(raw, list) or len(raw) > 256:
+            raise ArtifactError("environment vm_helper_responses must be a bounded list")
+        vregs = self._provider["argument_vregs"]
+        rules = {}
+        for index, row in enumerate(raw):
+            label = f"vm_helper_responses[{index}]"
+            if not isinstance(row, dict) or not {"arguments", "result"} <= set(row) or set(row) - {"arguments", "result", "source"}:
+                raise ArtifactError(label + " needs arguments and result (optional source)")
+            arguments = row["arguments"]
+            if not isinstance(arguments, list) or len(arguments) != len(vregs):
+                raise ArtifactError(f"{label} arguments must match {len(vregs)} provider argument vregs")
+            normalized = tuple(integer(value, label + " argument") for value in arguments)
+            if normalized in rules:
+                raise ArtifactError(label + " duplicates an existing helper argument tuple")
+            result = row["result"]
+            if isinstance(result, dict):
+                if set(result) != {"string"} or not isinstance(result["string"], str):
+                    raise ArtifactError(label + " string result must be an object with a string field")
+                text = result["string"]
+                if "\0" in text or len(text.encode("utf-8")) > 1024 * 1024:
+                    raise ArtifactError(label + " string result is not a bounded NUL-free UTF-8 string")
+                value = ("string", text)
+            else:
+                value = ("integer", integer(result, label + " result"))
+            if "source" in row and (not isinstance(row["source"], str) or not row["source"].strip()):
+                raise ArtifactError(label + " source must be a nonempty string")
+            rules[normalized] = {"result": value, "source": row.get("source"), "pointer": None}
+        self._provider_rules = rules
+
+    def _module_header_at(self, address, magic, total):
+        if type(address) is not int or address < 0 or not self.m.contains(address, 12, 1):
+            return False
+        try:
+            head = self.m.read(address, 12)
+        except ExecutionError:
+            return False
+        return head[:4] == magic and struct.unpack_from("<I", head, 8)[0] == total
+
+    def _provider_module_contains(self, vpc):
+        spec = self._provider["module"]
+        magic, total = bytes.fromhex(spec["magic"]), spec["total"]
+        if self._provider_header is not None and self._module_header_at(self._provider_header, magic, total):
+            header = self._provider_header
+        else:
+            header = None
+            for region in self.m.regions:
+                if not (region.permissions & 1) or region.size > 16 * 1024 * 1024:
+                    continue
+                try:
+                    data = bytes(self.m.read(region.address, region.size))
+                except ExecutionError:
+                    continue
+                start = 0
+                while True:
+                    offset = data.find(magic, start)
+                    if offset < 0 or offset + 12 > len(data):
+                        break
+                    start = offset + 1
+                    if struct.unpack_from("<I", data, offset + 8)[0] == total:
+                        header = region.address + offset
+                        break
+                if header is not None:
+                    break
+            self._provider_header = header
+        if header is None:
+            return False
+        region = next((row for row in self.m.regions if row.address <= header < row.address + row.size), None)
+        return region is not None and region.address <= vpc < region.address + region.size
+
+    def _install_helper_provider(self):
+        if self._provider is None or not self._provider_rules:
+            return
+        provider = self._provider
+        helper = provider["helper"]
+        vregs = provider["argument_vregs"]
+        result_vreg = provider["result_vreg"]
+
+        def on_helper(machine, address):
+            if machine.reg(2) != helper:
+                return
+            x25 = machine.reg(25)
+            arguments = tuple(machine.rq(x25 + index * 8) for index in vregs)
+            rule = self._provider_rules.get(arguments)
+            if rule is None or not self._provider_module_contains(machine.reg(21)):
+                return
+            if rule["result"][0] == "string":
+                if rule["pointer"] is None:
+                    rule["pointer"] = machine.alloc_boundary(rule["result"][1].encode("utf-8") + b"\0",
+                                                             "vm-helper-response:string")
+                value, kind, described = rule["pointer"], "string", rule["result"][1]
+            else:
+                value, kind, described = rule["result"][1], "integer", hex(rule["result"][1])
+            machine.wq(x25 + result_vreg * 8, value)
+            machine.substitute("vm-helper-response", helper=helper, arguments=list(arguments),
+                               result_kind=kind, result=described, result_pointer=hex(value),
+                               vpc=hex(machine.reg(21)), call=hex(address),
+                               source=rule["source"] or "environment vm_helper_responses")
+            machine.set_reg(0, 0)
+            machine.uc.reg_write(_a.UC_ARM64_REG_PC, machine.reg(30))
+
+        self.m.add_probe(self.image.base + integer(provider["handler_rva"], "vm helper provider RVA"), on_helper)
 
     def _module_at(self, address, magic, total):
         if type(address) is not int or address < 0 or address % 16:
@@ -346,6 +488,8 @@ class RuntimeHooks:
         self.m.add_probe(self.image.base + handler_rva, on_enter)
 
     def install(self):
+        if self._provider is not None:
+            self._install_helper_provider()
         return self
 
 

@@ -155,6 +155,10 @@ def validate_model(document):
                     not isinstance(value, str) or not value or len(value) > 1024 or any(c.isspace() for c in value)
                     for value in classes)):
                 raise ArtifactError("Java model class_array action needs bounded class names")
+        elif kind == "parameter":
+            params, _ = signature(descriptor)
+            if set(action) != {"kind", "index"} or type(action.get("index")) is not int or not 0 <= action["index"] < len(params):
+                raise ArtifactError("Java model parameter action needs a valid parameter index")
         else:
             raise ArtifactError("unsupported Java model action for " + repr(key))
     return document
