@@ -10,7 +10,7 @@ from stonemu.runtime import ANDROID_API33_SDK, library_path, library_paths, load
 
 EXPECTED = {"libc.so", "libm.so", "libdl.so", "ld-android.so", "libz.so", "libc++.so", "liblog.so",
             "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libnativewindow.so", "libvulkan.so",
-            "libsqlite.so", "libandroid.so"}
+            "libsqlite.so", "libandroid.so", "libactivitymanager_aidl.so", "libutils.so"}
 
 
 class RuntimeBundleTests(unittest.TestCase):

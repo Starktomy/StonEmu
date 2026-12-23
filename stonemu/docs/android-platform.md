@@ -23,10 +23,11 @@ SDK `lib64/` 还提供 `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、
 
 SDK 清单将 `libandroid.so` 标为 `auto_load: false`。未提供同名镜像时，静态导入和
 `dlopen` 默认使用 StonEMU 的 `ALooper_*`、`ASensor*` 模型，绑定 APK 后还提供 `AAsset*`。
-可通过 `--dependency stonemu/resources/android/sdk33/lib64/libandroid.so` 研究真实 ELF 的重定位。
-仅当 SONAME 和 SHA256 匹配时，平台才为该 ELF 的 6 个缺失强数据符号分配零填充存储，
-并记录 `data-symbol-model`。读取这些占位值可能改变程序分支。当前 SDK 缺少框架实现，
-执行该库的构造函数会在 `android::ActivityManager` 构造调用处停止。
+加载真实 `libandroid.so` 时，SDK 按需补齐 `libactivitymanager_aidl.so` 和 `libutils.so`，
+分别提供 `android::ActivityManager` 和 `android::String16` 的构造函数。
+平台仅为 SONAME 和 SHA256 匹配的 SDK 镜像启用数据模型。默认环境下，仍有 5 个缺失的
+强数据符号使用零填充存储，报告中会记录 `data-symbol-model`。读取这些值可能改变程序分支。
+构造函数执行成功不代表 Binder 服务、传感器或其他 Android 框架功能可用。
 
 旧工作区仍使用创建时的库清单和哈希。包内保留上一版平台配置以支持重放。
 要使用新增库和属性，请从原始输入创建新工作区。

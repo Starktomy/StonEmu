@@ -21,10 +21,12 @@ The following files were supplied from `/system/lib64` on an Android 13
 - `libvulkan.so`
 - `libsqlite.so`
 - `libandroid.so`
+- `libactivitymanager_aidl.so`
+- `libutils.so`
 
-The graphics and SQLite libraries load on demand. The bundled `libandroid.so`
-requires explicit selection. Its six zero-filled data placeholders allow
-relocation, but initialization needs additional framework libraries. See
+The bundled `libandroid.so` uses `libactivitymanager_aidl.so` and `libutils.so`
+during initialization. StonEMU supplies five zero-filled placeholders for
+data symbols from other framework libraries. See
 [Android platform limitations](../../../docs/android-platform.md).
 
 The versioned resource layout follows the

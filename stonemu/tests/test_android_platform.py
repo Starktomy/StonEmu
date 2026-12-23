@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from stonemu.batch import timer_period
-from stonemu.errors import ArtifactError, ExecutionError, Unsupported
+from stonemu.errors import ArtifactError, Unsupported
 from stonemu.io import digest, load_json
 from stonemu.runtime import ANDROID_API33_SDK, library_path, library_paths
 from stonemu.workspace import Workspace, create
@@ -106,6 +106,19 @@ class AndroidPlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, "data symbol: xmlFree"):
             work.build()
 
+    def test_activity_manager_loads_utils_only_when_needed(self):
+        self.source.write_bytes(elf_image(needed=["libactivitymanager_aidl.so"])[0])
+        doc = create(self.work, self.source)
+        auto = doc["runtime"]["auto_dependencies"]
+        self.assertIn("libactivitymanager_aidl.so", auto)
+        self.assertIn("libutils.so", auto)
+        self.assertNotIn("libandroid.so", auto)
+        with timer_period(sys.platform == "win32"):
+            _, _, loader = Workspace(self.work).build()
+            loader.initialize("primary")
+            self.assertEqual(loader.resolve("_ZN7android15ActivityManagerC1Ev")[1], "libactivitymanager_aidl.so")
+            self.assertEqual(loader.resolve("_ZN7android8String16C1ERKS0_")[1], "libutils.so")
+
     def test_bundled_libandroid_loads_with_explicit_data_symbol_models(self):
         source = self.root / "main-libandroid.so"
         source.write_bytes(elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])[0])
@@ -117,12 +130,14 @@ class AndroidPlatformTests(unittest.TestCase):
         with timer_period(sys.platform == "win32"):
             machine, android, loader = Workspace(work).build()
             self.assertIn("explicit.so", loader.images)
-            with self.assertRaisesRegex(ExecutionError, "unmodeled import: .*ActivityManager"):
-                loader.initialize("primary")
+            loader.initialize("primary")
+            self.assertTrue(loader.images["explicit.so"].initialized)
+            self.assertEqual(loader.resolve("_ZN7android12IUidObserver10descriptorE")[1],
+                             "libactivitymanager_aidl.so")
         modeled = [item for item in machine.substitutions if item["kind"] == "data-symbol-model"]
-        self.assertEqual(len(modeled), 6)
+        self.assertEqual(len(modeled), 5)
         self.assertTrue(all(item["image"] == "explicit.so" for item in modeled))
-        self.assertEqual(sum(item["size"] for item in modeled), 8 + 8 + 8 + 104 + 56 + 8)
+        self.assertEqual(sum(item["size"] for item in modeled), 8 + 8 + 104 + 56 + 8)
         self.assertTrue(any(item["needed"] == "libhwui.so" for item in loader.missing_dependencies))
         self.assertIn("ALooper_prepare", android.runtime_import_overrides)
 

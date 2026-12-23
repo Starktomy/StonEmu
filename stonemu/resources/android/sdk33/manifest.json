@@ -93,6 +93,18 @@
       "sha256": "9739faf8d8d8bf1890e416c12568df81b97ed4d5f68147e9dac9e6539a433ba7",
       "size": 186368,
       "auto_load": false
+    },
+    {
+      "soname": "libactivitymanager_aidl.so",
+      "file": "lib64/libactivitymanager_aidl.so",
+      "sha256": "d2a0b3079d60f4710d2143cf2df29469ad1c1132029343d5ccbbdda646f2eab1",
+      "size": 41800
+    },
+    {
+      "soname": "libutils.so",
+      "file": "lib64/libutils.so",
+      "sha256": "dcfc339a4f0c03346c08c76e4c1221689745b864be56b037608a2f601d94c0a1",
+      "size": 116720
     }
   ],
   "build_properties": {
