@@ -310,8 +310,17 @@ class Machine:
 
     def _protect_mapped(self, address, size, permissions):
         end = address + size
+        starts, ordered = self._indexed_regions()
+        first = bisect_right(starts, address) - 1
+        last = bisect_right(starts, end - 1)
+        touched = ordered[first:last]
+        changed = any(r.permissions != permissions for r in touched)
+        if not changed and len(touched) == 1:
+            return
+        # Only the touched interval and its two neighbours can split or merge.
+        lo, hi = max(0, first - 1), min(len(ordered), last + 1)
         updated = []
-        for region in self.regions:
+        for region in ordered[lo:hi]:
             start, stop = region.address, region.address + region.size
             if stop <= address or start >= end:
                 updated.append(region)
@@ -323,22 +332,32 @@ class Machine:
                     bits = permissions if first >= address and last <= end else region.permissions
                     updated.append(Region(first, last - first, bits, region.label))
         merged = []
-        for region in sorted(updated, key=lambda r: r.address):
+        for region in updated:
             if (merged and merged[-1].address + merged[-1].size == region.address
-                    and merged[-1].permissions == region.permissions and merged[-1].label == region.label):
+                    and merged[-1].permissions == region.permissions and merged[-1].label == region.label
+                    and self._reservation(merged[-1].address, 1) is self._reservation(region.address, 1)):
                 previous = merged.pop()
                 region = Region(previous.address, previous.size + region.size, region.permissions, region.label)
             merged.append(region)
-        self.backend.mem_protect(address, size, permissions)
-        self.regions = merged
-        self._region_index = None
-        self.flush()
+        if changed:
+            self.backend.mem_protect(address, size, permissions)
+        ordered[lo:hi] = merged
+        starts[lo:hi] = [r.address for r in merged]
+        self.regions = ordered
+        self._last_region = None
+        # The backend enforces data permissions. Translated code only needs
+        # invalidation when executable pages enter or leave the protected range.
+        if changed and (permissions & 4 or any(r.permissions & 4 for r in touched)):
+            self.flush()
 
     def protect(self, address, size, permissions):
         if (type(address) is not int or type(size) is not int or type(permissions) is not int or
                 address < 0 or size <= 0 or address % PAGE or size % PAGE or
                 address + size >= 1 << 64 or permissions & ~7):
             raise ExecutionError("invalid protect range")
+        if self.contains(address, size):
+            self._protect_mapped(address, size, permissions)
+            return
         end = address + size
         reservation = self._reservation(address, size)
         if reservation is not None:
@@ -370,14 +389,13 @@ class Machine:
                         self.map(start, length, permissions, reservation["label"])
                     if mapped:
                         self._protect_mapped(address, size, permissions)
+                    elif permissions & 4:
+                        self.flush()
                 else:
                     for start, stop in mapped:
                         self._protect_mapped(start, stop - start, 0)
-                self.flush()
             return
-        if not self.contains(address, size):
-            raise ExecutionError("protect range is not fully mapped")
-        self._protect_mapped(address, size, permissions)
+        raise ExecutionError("protect range is not fully mapped")
 
     def unmap(self, address, size):
         if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or

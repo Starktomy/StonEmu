@@ -52,6 +52,41 @@ class MappingTests(unittest.TestCase):
         m.unmap(base + 2 * PAGE, size - 2 * PAGE)
         self.assertEqual(m.reservations, [])
 
+    def test_guest_store_observes_mprotect_immediately_inside_one_call(self):
+        m = self.m
+        m.map(0x100000, PAGE, 5, "store-protect-store")
+        # str x3,[x4] / mov x8,#226 / svc #0 / str x5,[x4] / ret
+        m.write(0x100000, bytes.fromhex("830000f9481c80d2010000d4850000f9c0035fd6"), force=True)
+        data = m.mmap_anonymous(PAGE, 3)
+        with patch.object(m.backend, "flush_tb", wraps=m.backend.flush_tb) as flush:
+            with self.assertRaisesRegex(ExecutionError, "invalid memory access"):
+                m.call(0x100000, [data, PAGE, 1, 17, data, 41])
+            self.assertEqual(m.rq(data), 17)
+            self.assertFalse(m.contains(data, PAGE, 2))
+            m.protect(data, PAGE, 3)
+            self.assertEqual(m.call(0x100000, [data, PAGE, 3, 17, data, 41]), 0)
+            self.assertEqual(m.rq(data), 41)
+            flush.assert_not_called()
+            m.protect(data, PAGE, 5)
+            m.protect(data, PAGE, 5)
+            m.protect(data, PAGE, 1)
+            self.assertEqual(flush.call_count, 2)
+
+    def test_protection_index_preserves_reservations_after_splits_and_merges(self):
+        m = self.m
+        base = m.mmap_anonymous(6 * PAGE, 3)
+        other = m.mmap_anonymous(2 * PAGE, 3)
+        for start, count, prot in ((2, 3, 1), (1, 5, 0), (0, 8, 1), (4, 3, 3), (0, 8, 3)):
+            m.protect(base + start * PAGE, count * PAGE, prot)
+            indexed, regions = m._indexed_regions()
+            self.assertEqual(indexed, sorted(r.address for r in m.regions))
+            self.assertEqual(regions, sorted(m.regions, key=lambda r: r.address))
+            for r in regions:
+                self.assertTrue(m.contains(r.address, r.size, r.permissions))
+                self.assertFalse(m.contains(r.address, r.size, 7 ^ r.permissions))
+        self.assertEqual([(r.address, r.size) for r in m.mapped_spans(base, 8 * PAGE)],
+                         [(base, 6 * PAGE), (other, 2 * PAGE)])
+
     def test_prot_none_file_keeps_initial_data_and_obeys_budget(self):
         m = self.m
         self.android.add_file("/data", b"contents")
