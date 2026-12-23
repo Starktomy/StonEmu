@@ -95,7 +95,7 @@ harness 分配记审计事件并忽略，位于 mmap 预留区的真实分配指
 
 环境 JSON 可用可选 `mmap` 对象显式声明匿名 mmap 起始地址 `base` 与上限 `limit`
 （须页对齐且 `0 < base < limit`），用于重放显式地址布局；缺省保持 harness 默认范围。
-`Machine.call(event_budget=N)` 可把单次调用的总事件预算限定为调用前事件数加 `N`，
+`Machine.call(event_budget=N)` 取调用前事件数加 `N` 与全局上限中的较小值，
 结束后恢复原上限，用于确定性停止后台执行而不依赖宿主机 wall-clock。
 zlib 使用宿主 Python zlib，报告为替代；兼容解压不保证不同 zlib 版本压缩产物相同。
 `dlsym` 找不到符号时返回 NULL 并设置可读取的 `dlerror` 文本，同时记录

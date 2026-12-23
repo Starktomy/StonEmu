@@ -28,17 +28,17 @@ class Arguments:
         if self.va is None:
             if floating:
                 if self.fp >= 8:
-                    bits = self.m.rq(self.m.uc.reg_read(a.UC_ARM64_REG_SP) + self.stack_index * 8)
+                    bits = self.m.rq(self.m.backend.reg_read(a.UC_ARM64_REG_SP) + self.stack_index * 8)
                     self.stack_index += 1
                 else:
-                    bits = self.m.uc.reg_read(getattr(a, "UC_ARM64_REG_D" + str(self.fp)))
+                    bits = self.m.backend.reg_read(getattr(a, "UC_ARM64_REG_D" + str(self.fp)))
                 self.fp += 1
                 return struct.unpack("<d", struct.pack("<Q", bits))[0]
             at = self.first + self.index
             self.index += 1
             if at < 8:
                 return self.m.reg(at)
-            result = self.m.rq(self.m.uc.reg_read(a.UC_ARM64_REG_SP) + self.stack_index * 8)
+            result = self.m.rq(self.m.backend.reg_read(a.UC_ARM64_REG_SP) + self.stack_index * 8)
             self.stack_index += 1
             return result
         if floating and self.vr_off < 0:

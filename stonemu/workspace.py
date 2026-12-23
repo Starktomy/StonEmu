@@ -184,20 +184,21 @@ class Workspace:
         template = row["template"]
         return Module(checked_bytes(child_path(self.root, template["file"]), template["sha256"]))
 
-    def build(self, *, environment=None, trace=False):
+    def build(self, *, environment=None, trace=False, backend=None):
         from .core.machine import Machine
         from .core.loader import Loader
         from .android.runtime import Android
-        machine = Machine(trace=trace)
+        machine = Machine(trace=trace, backend=backend)
         android = Android(machine, self.doc.get("environment") if environment is None else environment)
         loader = Loader(machine, android)
         android.loader = loader
-        for key, elf, base in self.images:
-            loader.add(key, elf, base)
-        loader.relocate()
-        if self.adapter and self.adapter.get("runtime_library_patches"):
-            from .runtime_patches import apply_library_patches
-            apply_library_patches(machine, loader, self.adapter["runtime_library_patches"])
+        with machine.batch_updates():
+            for key, elf, base in self.images:
+                loader.add(key, elf, base)
+            loader.relocate()
+            if self.adapter and self.adapter.get("runtime_library_patches"):
+                from .runtime_patches import apply_library_patches
+                apply_library_patches(machine, loader, self.adapter["runtime_library_patches"])
         for row in self.vfs_files:
             if row["path"] in android.files:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])

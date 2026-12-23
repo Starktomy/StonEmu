@@ -130,12 +130,21 @@ class Jni(JavaBridge):
         self.env = machine.alloc(struct.pack("<Q", self.table))
         self.vm_table = machine.alloc(8 * 8)
         self.vm = machine.alloc(struct.pack("<Q", self.vm_table))
-        for i in range(4, 233):
-            name = INVERSE.get(i, "unmodeled-slot-" + str(i))
-            self.m.wq(self.table + i * 8, machine.stub("JNI." + name, lambda m, name=name: self.dispatch(name), provenance="JNI 1.6 table model"))
-        for i, name in ((3, "DestroyJavaVM"), (4, "AttachCurrentThread"), (5, "DetachCurrentThread"), (6, "GetEnv"), (7, "AttachCurrentThreadAsDaemon")):
-            self.m.wq(self.vm_table + i * 8, machine.stub("JavaVM." + name, lambda m, name=name: self.vm_call(name), provenance="JavaVM invocation ABI"))
+        with machine.batch_updates():
+            self._install_tables(machine)
         self._standard_methods()
+
+    def _install_tables(self, machine):
+        def install(table, first, names, prefix, dispatch, provenance):
+            entries = [(prefix + name, lambda m, name=name: dispatch(name)) for name in names]
+            addresses = machine.stub_table(entries, provenance=provenance)
+            machine.write(table + first * 8, struct.pack(f"<{len(entries)}Q", *addresses))
+
+        install(self.table, 4, [INVERSE.get(i, f"unmodeled-slot-{i}") for i in range(4, 233)],
+                "JNI.", self.dispatch, "JNI 1.6 table model")
+        install(self.vm_table, 3, ["DestroyJavaVM", "AttachCurrentThread", "DetachCurrentThread",
+                                  "GetEnv", "AttachCurrentThreadAsDaemon"],
+                "JavaVM.", self.vm_call, "JavaVM invocation ABI")
 
     def object(self, class_name, value=None, *, model=None):
         handle = self.m.alloc(16)
@@ -317,16 +326,16 @@ class Jni(JavaBridge):
 
     def _fp_bits(self, kind):
         if kind == "Float":
-            return self.m.uc.reg_read(a.UC_ARM64_REG_S0)
-        return self.m.uc.reg_read(a.UC_ARM64_REG_D0)
+            return self.m.backend.reg_read(a.UC_ARM64_REG_S0)
+        return self.m.backend.reg_read(a.UC_ARM64_REG_D0)
 
     def _set_fp_result(self, kind, value):
         if kind == "Float":
             encoded = struct.pack("<f", float(value))
-            self.m.uc.reg_write(a.UC_ARM64_REG_S0, int.from_bytes(encoded, "little"))
+            self.m.backend.reg_write(a.UC_ARM64_REG_S0, int.from_bytes(encoded, "little"))
         else:
             encoded = struct.pack("<d", float(value))
-            self.m.uc.reg_write(a.UC_ARM64_REG_D0, int.from_bytes(encoded, "little"))
+            self.m.backend.reg_write(a.UC_ARM64_REG_D0, int.from_bytes(encoded, "little"))
 
     def register(self, cls, name, desc, function, *, static=False):
         signature(desc)
@@ -432,12 +441,12 @@ class Jni(JavaBridge):
                     result.append(bits)
             return result
         if mode == "":
-            sp = self.m.uc.reg_read(a.UC_ARM64_REG_SP)
+            sp = self.m.backend.reg_read(a.UC_ARM64_REG_SP)
             result, gp, fp, stack_offset = [], 0, 0, 0
             for param in params:
                 if param in ("F", "D"):
                     if fp < 8:
-                        bits = self.m.uc.reg_read(getattr(a, "UC_ARM64_REG_D" + str(fp)))
+                        bits = self.m.backend.reg_read(getattr(a, "UC_ARM64_REG_D" + str(fp)))
                         fp += 1
                     else:
                         slot = sp + stack_offset
@@ -624,7 +633,7 @@ class Jni(JavaBridge):
             result = self._invoke(method, m.reg(1), self._args(key[2], name[-1] if name[-1] in "VA" else ""))
             if descriptor in ("F", "D"):
                 encoded = struct.pack("<f" if descriptor == "F" else "<d", float(result))
-                m.uc.reg_write(a.UC_ARM64_REG_S0 if descriptor == "F" else a.UC_ARM64_REG_D0, int.from_bytes(encoded, "little"))
+                m.backend.reg_write(a.UC_ARM64_REG_S0 if descriptor == "F" else a.UC_ARM64_REG_D0, int.from_bytes(encoded, "little"))
                 return None
             return result
         if name == "NewStringUTF":
@@ -914,10 +923,10 @@ class Jni(JavaBridge):
         if descriptor == "J":
             return x0 - (1 << 64) if x0 & (1 << 63) else x0
         if descriptor == "F":
-            bits = self.m.uc.reg_read(a.UC_ARM64_REG_S0) & 0xFFFFFFFF
+            bits = self.m.backend.reg_read(a.UC_ARM64_REG_S0) & 0xFFFFFFFF
             return self._json_float(struct.unpack("<f", struct.pack("<I", bits))[0])
         if descriptor == "D":
-            bits = self.m.uc.reg_read(a.UC_ARM64_REG_D0) & MASK
+            bits = self.m.backend.reg_read(a.UC_ARM64_REG_D0) & MASK
             return self._json_float(struct.unpack("<d", struct.pack("<Q", bits))[0])
         if x0 == 0:
             return None

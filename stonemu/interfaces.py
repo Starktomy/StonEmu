@@ -23,6 +23,10 @@ class Backend(ABC):
     def reg_write(self, register: int, value: int) -> None:
         raise NotImplementedError
 
+    def reg_write_batch(self, values):
+        for register, value in values:
+            self.reg_write(register, value)
+
     @abstractmethod
     def mem_map(self, address: int, size: int, permissions: int) -> None:
         raise NotImplementedError

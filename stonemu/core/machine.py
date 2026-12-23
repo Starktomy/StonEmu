@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from bisect import bisect_right
 import struct
@@ -16,6 +17,9 @@ from .backend import UnicornBackend
 PAGE = 4096
 MASK64 = (1 << 64) - 1
 REGISTERS = [getattr(a, "UC_ARM64_REG_X" + str(i)) for i in range(31)]
+RESET_REGISTERS = tuple((reg, 0) for reg in (
+    *REGISTERS, a.UC_ARM64_REG_NZCV, a.UC_ARM64_REG_FPCR, a.UC_ARM64_REG_FPSR,
+    *(getattr(a, f"UC_ARM64_REG_Q{i}") for i in range(32))))
 
 
 @dataclass(frozen=True)
@@ -27,8 +31,12 @@ class Region:
 
 
 class Machine:
-    def __init__(self, *, max_memory=512 * 1024 * 1024, max_events=200000, trace=False):
-        self.backend = UnicornBackend()
+    def __init__(self, *, max_memory=512 * 1024 * 1024, max_events=200000, trace=False,
+                 backend=None):
+        self.backend = UnicornBackend() if backend is None else backend
+        self._flush_depth = 0
+        self._flush_pending = False
+        self._running = 0
         self.regions = []
         self.max_memory, self.max_events, self.trace = max_memory, max_events, trace
         self.events, self.substitutions = [], []
@@ -420,18 +428,59 @@ class Machine:
         self.substitutions.append(item)
 
     def flush(self):
-        self.backend.flush_tb()
+        if self._flush_depth and not self._running:
+            self._flush_pending = True
+        else:
+            self.backend.flush_tb()
+
+    def _commit_flush(self):
+        if self._flush_pending:
+            self.backend.flush_tb()
+            self._flush_pending = False
+
+    @contextmanager
+    def batch_updates(self):
+        """Coalesce translation cache invalidations during setup, never across execution."""
+        self._flush_depth += 1
+        try:
+            yield
+        finally:
+            self._flush_depth -= 1
+            if not self._flush_depth:
+                self._commit_flush()
+
+    def _execute(self, address, timeout, max_instructions):
+        self._commit_flush()
+        self._running += 1
+        try:
+            self.backend.emu_start(address, self.sentinel, timeout=max(1, int(timeout * 1_000_000)),
+                                   count=max_instructions)
+        finally:
+            self._running -= 1
 
     def stub(self, name, function, *, provenance="ABI model"):
-        if self.stub_next >= self.sentinel:
-            raise ExecutionError("stub pool exhausted")
-        address = self.stub_next
-        self.stub_next += 16
-        # AArch64 BRK triggers UC_HOOK_INTR without per-instruction code-hook
-        # instrumentation. Trace mode still dispatches stubs from _code.
-        if not self.trace:
-            self.write(address, bytes.fromhex("000020d4"), force=True)  # brk #0
+        return self.stub_table([(name, function)], provenance=provenance)[0]
 
+    def stub_table(self, entries, *, provenance):
+        """Install consecutive ABI stubs in one code write, preserving slot padding."""
+        end = self.stub_next + 16 * len(entries)
+        if end > self.sentinel:
+            raise ExecutionError("stub pool exhausted")
+        addresses = range(self.stub_next, end, 16)
+        # Trace mode dispatches directly from _code. Otherwise use BRK #0.
+        if not self.trace and entries:
+            size = end - self.stub_next - 12
+            code = bytearray(self.read(self.stub_next, size)) if size > 4 else bytearray(4)
+            for offset in range(0, size, 16):
+                struct.pack_into("<I", code, offset, 0xD4200000)
+            self.write(self.stub_next, code, force=True)
+        for address, (name, function) in zip(addresses, entries):
+            self.callbacks[address] = self._stub_callback(name, function, provenance)
+        self.stub_next = end
+        return addresses
+
+    @staticmethod
+    def _stub_callback(name, function, provenance):
         def invoke(machine):
             machine.event("import", name=name, lr=hex(machine.reg(30)), provenance=provenance)
             machine.tail_target = None
@@ -447,9 +496,7 @@ class Machine:
                 machine.set_reg(0, result)
             machine.backend.reg_write(a.UC_ARM64_REG_PC, machine.reg(30))
 
-        self.callbacks[address] = invoke
-        self.flush()
-        return address
+        return invoke
 
     def tail_call(self, address):
         """Request the active import stub to branch to address (preserving LR)."""
@@ -481,8 +528,7 @@ class Machine:
             self.set_reg(30, self.sentinel)
             self.failure, self.instructions = None, 0
             try:
-                self.backend.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000),
-                                  count=max_instructions)
+                self._execute(address, timeout, max_instructions)
             except Exception as error:
                 if self.failure is None:
                     self.failure = (f"{type(error).__name__}: {error} at pc="
@@ -506,13 +552,6 @@ class Machine:
         if not returned:
             raise ExecutionError(report["error"], report)
         return result
-
-    def _watch(self, address):
-        if self.trace or address in self.address_hooks:
-            return
-        def hook(_uc, pc, _size, _user):
-            self._dispatch_address(pc)
-        self.address_hooks[address] = self.backend.hook_add(u.UC_HOOK_CODE, hook, begin=address, end=address)
 
     def add_probe(self, address, callback):
         self.debugger.add_probe(address, callback)
@@ -580,13 +619,7 @@ class Machine:
             raise ArtifactError("invalid call event budget")
         if len(args) > 64:
             raise ArtifactError("native argument count limit")
-        for index in range(31):
-            self.set_reg(index, 0)
-        self.backend.reg_write(a.UC_ARM64_REG_NZCV, 0)
-        self.backend.reg_write(a.UC_ARM64_REG_FPCR, 0)
-        self.backend.reg_write(a.UC_ARM64_REG_FPSR, 0)
-        for index in range(32):
-            self.backend.reg_write(getattr(a, "UC_ARM64_REG_Q" + str(index)), 0)
+        self.backend.reg_write_batch(RESET_REGISTERS)
         sp = self.stack + self.stack_size - 0x10000 if stack_pointer is None else stack_pointer
         if not self.contains(sp, 16, 2) or sp % 16:
             raise ArtifactError("call stack pointer is not aligned writable memory")
@@ -605,10 +638,10 @@ class Machine:
         event_start = len(self.events)
         old_max_events = self.max_events
         if event_budget is not None:
-            self.max_events = event_start + event_budget
+            self.max_events = min(old_max_events, event_start + event_budget)
         try:
             try:
-                self.backend.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000), count=max_instructions)
+                self._execute(address, timeout, max_instructions)
             except u.UcError as error:
                 if self.failure is None:
                     self.failure = str(error)

@@ -33,7 +33,14 @@ def bind_vm(vm, document):
 
 
 def add_native_probes(machine, image, rows):
+    with machine.batch_updates():
+        _install_native_probes(machine, image, rows)
+
+
+def _install_native_probes(machine, image, rows):
     for row in rows:
+        if not isinstance(row, dict):
+            raise ArtifactError("native probe must be an object")
         rva = integer(row.get("rva"), "probe RVA")
         registers = row.get("registers", [0, 1, 2, 3, 30])
         if not isinstance(registers, list) or len(registers) > 31 or any(type(i) is not int or not 0 <= i <= 30 for i in registers):
@@ -63,6 +70,8 @@ def arguments(machine, values, buffers=None):
             except (ValueError, TypeError) as error:
                 raise ArtifactError("invalid argument hex") from error
         elif "text" in value:
+            if not isinstance(value["text"], str):
+                raise ArtifactError("text argument must be a string")
             data = value["text"].encode() + b"\0"
         elif "size" in value:
             size = integer(value["size"], maximum=16 * 1024 * 1024)

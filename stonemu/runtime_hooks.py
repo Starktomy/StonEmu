@@ -319,7 +319,7 @@ class RuntimeHooks:
                                vpc=hex(machine.reg(21)), call=hex(address),
                                source=rule["source"] or "environment vm_helper_responses")
             machine.set_reg(0, 0)
-            machine.uc.reg_write(_a.UC_ARM64_REG_PC, machine.reg(30))
+            machine.backend.reg_write(_a.UC_ARM64_REG_PC, machine.reg(30))
 
         self.m.add_probe(self.image.base + integer(provider["handler_rva"], "vm helper provider RVA"), on_helper)
 

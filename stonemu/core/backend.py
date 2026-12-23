@@ -18,6 +18,9 @@ class UnicornBackend(Backend):
     def reg_write(self, register, value):
         self.raw.reg_write(register, value)
 
+    def reg_write_batch(self, values):
+        self.raw.reg_write_batch(values)
+
     def mem_map(self, address, size, permissions):
         self.raw.mem_map(address, size, permissions)
 
