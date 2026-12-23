@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "api_level": 33,
+  "abi": "arm64-v8a",
+  "source": "API 33 arm64-v8a workspace artifacts; exact hashes are part of the runtime bundle contract",
+  "libraries": [
+    {
+      "soname": "libc.so",
+      "file": "libc.so",
+      "sha256": "551d916a4f38136a4e356b1012301be9e814336d48518aa7a655c001832e68a0",
+      "size": 1057216
+    },
+    {
+      "soname": "libm.so",
+      "file": "libm.so",
+      "sha256": "aeb1ffb01b7f35e05f9d2aee945882415acd68014c367354d39858b3e146c614",
+      "size": 229368
+    },
+    {
+      "soname": "libdl.so",
+      "file": "libdl.so",
+      "sha256": "5d94ec871da219cacd29fc90a26d9f774f36d5410c7b3b0ec8a9c0d892805679",
+      "size": 13808
+    },
+    {
+      "soname": "ld-android.so",
+      "file": "ld-android.so",
+      "sha256": "67bab4d008b430fade4e01f6d997cf517d3621388e23abedcd9269d85a43022a",
+      "size": 9496
+    },
+    {
+      "soname": "libz.so",
+      "file": "libz.so",
+      "sha256": "725ff5091bfe0d2ef40e69e1c6fc6a6a7774c864c5c257e2b3c61c6b3a1a07f5",
+      "size": 102208
+    },
+    {
+      "soname": "libc++.so",
+      "file": "libc++.so",
+      "sha256": "1f5be66cc40e90278421d34be611d97734bf7708fab23dbeb4fdf1c27663ca7b",
+      "size": 720976
+    },
+    {
+      "soname": "liblog.so",
+      "file": "liblog.so",
+      "sha256": "0b74a7a60ff75e3117613127af699c260b76d1a49d8df69af25d711d44964ed6",
+      "size": 66496
+    }
+  ]
+}

@@ -39,6 +39,7 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按�
 | `runtime_hooks.py` | adapter 声明式冷启动边界：handler 字节签名、vreg 改写、分支归一、VFS 视图切换 |
 | `runtime_patches.py` | adapter 声明的按库 SHA256/精确字节校验的内存代码补丁与替代审计 |
 | `reversing.py` | 通用 ELF/AArch64 逆向：字符串、原生反汇编、xref、wildcard 扫描、构建差分、报告摘要 |
+| `runtime/android-api33/` | 通用 Android API 33 arm64-v8a 运行时库及其 SHA256 manifest |
 | `verify.py` | 通用离线自检与外部回归插件加载 |
 
 ## 四条运行路径

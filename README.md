@@ -75,6 +75,28 @@ Android 初始化并生成有效签名”的成品**。当前只对一套真实�
 `compat-java-default`、`compat-java-condition-default`。结构/ABI 错误、非法内存访问和未建模
 JNIEnv slot 在两种模式下仍然停止，不会静默成功。
 
+## 内置 API 33 依赖库
+
+`stonemu/runtime/android-api33/` 内置 7 个通用 Android API 33 arm64-v8a 运行时库：
+
+```text
+libc.so  libm.so  libdl.so  ld-android.so  libz.so  libc++.so  liblog.so
+```
+
+每个文件的 SONAME、大小和 SHA256 记录在 `manifest.json`，可通过 Python API 校验和使用：
+
+```python
+from stonemu.runtime import verify_bundle, library_paths
+
+manifest = verify_bundle()
+paths = library_paths()   # {"libc.so": Path(...), ...}
+```
+
+这些库是通用平台依赖，不包含任何 SG profile 或私有夹具；目标特定的
+`libsgmainso.so`、APK、状态文件和模块 dump 仍在独立的 `StonEmu-SG` 仓库/私有 workspace。
+工作区仍按 SHA256 绑定每个依赖，`runtime_library_patches` 也会核对精确的 `libc.so` 哈希和字节，
+因此替换 API 33 runtime bundle 时必须同步更新对应 profile 的补丁证据。
+
 ## 安装与检查
 
 运行环境：Python **3.10+**；本机运行验证使用 Python 3.10.5、Unicorn 2.1.4、

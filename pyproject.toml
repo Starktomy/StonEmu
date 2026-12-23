@@ -14,7 +14,8 @@ dependencies = ["unicorn==2.1.4", "capstone==5.0.9"]
 stonemu = "stonemu.cli:main"
 
 [tool.setuptools]
-packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.vm", "stonemu.tests"]
+packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.vm", "stonemu.runtime", "stonemu.tests"]
 
 [tool.setuptools.package-data]
 stonemu = ["examples/*.json", "docs/*.md"]
+"stonemu.runtime" = ["android-api33/*.so", "android-api33/*.json", "android-api33/*.md"]
