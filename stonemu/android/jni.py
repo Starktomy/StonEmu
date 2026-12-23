@@ -186,6 +186,12 @@ class Jni(JavaBridge):
             index = action["index"]
             def handler(obj, args, index=index):
                 return args[index]
+        elif kind == "bytes":
+            raw = bytes.fromhex(action["value"])
+            def handler(obj, args, raw=raw):
+                handle = self.object("[B", bytearray(raw))
+                self.objects[handle]["width"] = 1
+                return handle
         else:
             raise ArtifactError("unsupported Java model action")
         return handler
@@ -276,6 +282,11 @@ class Jni(JavaBridge):
                     value = self.string(raw["value"])
                 elif isinstance(raw, dict) and raw["type"] == "object":
                     value = self.named_object(raw["object"])
+                elif isinstance(raw, dict) and raw["type"] == "object_array":
+                    value = self.object_array([self.named_object(name) for name in raw["objects"]])
+                elif isinstance(raw, dict) and raw["type"] == "bytes":
+                    value = self.object("[B", bytearray.fromhex(raw["value"]))
+                    self.objects[value]["width"] = 1
                 elif type(raw) is bool:
                     value = int(raw)
                 else:

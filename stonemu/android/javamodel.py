@@ -87,6 +87,17 @@ def validate_model(document):
                 pass
             elif isinstance(value, dict) and value.get("type") == "object" and value.get("object") in objects:
                 pass
+            elif (isinstance(value, dict) and set(value) == {"type", "value"} and value.get("type") == "bytes"
+                  and isinstance(value.get("value"), str) and len(value["value"]) <= 2 * 1024 * 1024
+                  and len(value["value"]) % 2 == 0):
+                try:
+                    bytes.fromhex(value["value"])
+                except ValueError as error:
+                    raise ArtifactError("invalid Java object bytes field: " + str(field_name)) from error
+            elif (isinstance(value, dict) and set(value) == {"type", "objects"} and value.get("type") == "object_array"
+                  and isinstance(value.get("objects"), list) and 1 <= len(value["objects"]) <= 4096
+                  and all(isinstance(name, str) and name in objects for name in value["objects"])):
+                pass
             else:
                 raise ArtifactError("unsupported Java object field value: " + str(field_name))
     methods = document.get("methods", [])
@@ -173,6 +184,15 @@ def validate_model(document):
             params, _ = signature(descriptor)
             if set(action) != {"kind", "index"} or type(action.get("index")) is not int or not 0 <= action["index"] < len(params):
                 raise ArtifactError("Java model parameter action needs a valid parameter index")
+        elif kind == "bytes":
+            value = action.get("value")
+            if (set(action) != {"kind", "value"} or not isinstance(value, str) or
+                    len(value) > 2 * 1024 * 1024 or len(value) % 2):
+                raise ArtifactError("Java model bytes action needs a bounded even-length hex string")
+            try:
+                bytes.fromhex(value)
+            except ValueError as error:
+                raise ArtifactError("Java model bytes action needs valid hex") from error
         else:
             raise ArtifactError("unsupported Java model action for " + repr(key))
     return document

@@ -1009,6 +1009,45 @@ class JniTests(unittest.TestCase):
         self.assertEqual(self.jni.text(fields["message"]), "x")
         self.assertEqual(fields["code"], 5)
 
+    def test_java_model_bytes_action_and_object_array_field(self):
+        doc = {
+            "schema": 1, "source": "synthetic bytes and object-array boundary",
+            "objects": {
+                "leaf": {"class": "test/Leaf"},
+                "holder": {"class": "test/Holder", "fields": {
+                    "items": {"type": "object_array", "objects": ["leaf"]},
+                    "raw": {"type": "bytes", "value": "00ff10"}}}},
+            "methods": [
+                {"class": "test/Api", "name": "digest", "signature": "()[B", "static": True,
+                 "action": {"kind": "bytes", "value": "01020304"}},
+                {"class": "test/Api", "name": "holder", "signature": "()Ltest/Holder;", "static": True,
+                 "action": {"kind": "return_object", "object": "holder"}}]}
+        self.jni.load_model(doc)
+        api = self.jni.class_handle("test/Api")
+        mid = self.call("GetStaticMethodID", api, self.m.alloc(b"digest\0"), self.m.alloc(b"()[B\0"))
+        array = self.call("CallStaticObjectMethod", api, mid)
+        self.assertEqual(self.call("GetArrayLength", array), 4)
+        out = self.m.alloc(4)
+        self.call("GetByteArrayRegion", array, 0, 4, out)
+        self.assertEqual(self.m.read(out, 4), b"\x01\x02\x03\x04")
+        holder_mid = self.call("GetStaticMethodID", api, self.m.alloc(b"holder\0"), self.m.alloc(b"()Ltest/Holder;\0"))
+        holder = self.call("CallStaticObjectMethod", api, holder_mid)
+        cls = self.jni.class_handle("test/Holder")
+        items_fid = self.call("GetFieldID", cls, self.m.alloc(b"items\0"), self.m.alloc(b"[Ljava/lang/Object;\0"))
+        items = self.call("GetObjectField", holder, items_fid)
+        self.assertEqual(self.call("GetArrayLength", items), 1)
+        self.assertEqual(self.call("GetObjectArrayElement", items, 0), self.jni.named_object("leaf"))
+        raw_fid = self.call("GetFieldID", cls, self.m.alloc(b"raw\0"), self.m.alloc(b"[B\0"))
+        raw = self.call("GetObjectField", holder, raw_fid)
+        self.call("GetByteArrayRegion", raw, 0, 3, out)
+        self.assertEqual(self.m.read(out, 3), b"\x00\xff\x10")
+        for bad in ({"kind": "bytes", "value": "0"}, {"kind": "bytes", "value": "zz"},
+                    {"kind": "bytes", "value": 7}):
+            invalid = {"schema": 1, "source": "bad bytes", "methods": [
+                {"class": "test/Api", "name": "bad", "signature": "()[B", "static": True, "action": bad}]}
+            with self.subTest(action=bad), self.assertRaises(ArtifactError):
+                self.jni.load_model(invalid)
+
     def test_jni_exception_boundaries(self):
         cls = self.jni.class_handle("java/lang/IllegalStateException")
         message = self.m.alloc(modified_utf8("bad\0message") + b"\0")
