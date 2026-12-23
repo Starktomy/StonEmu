@@ -28,6 +28,8 @@ class RuntimeCheckpoint:
         owners = [m, loader, *loader.images.values()]
         if runtime is not None:
             owners.extend([runtime, runtime.vfs, runtime.jni, getattr(runtime, "runtime_hooks", None)])
+            if getattr(runtime, "assets", None):
+                owners.append(runtime.assets)
             if getattr(runtime, "linker", None):
                 if runtime.linker.pending:
                     raise ArtifactError("cannot checkpoint an incomplete dynamic load")

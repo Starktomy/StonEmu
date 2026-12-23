@@ -1,0 +1,96 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+from stonemu.android.jni import Jni
+from stonemu.cli import main
+from stonemu.errors import ArtifactError, ExecutionError
+from stonemu.snapshot import RuntimeCheckpoint
+from stonemu.workspace import Workspace, create
+from .fixtures import elf_image
+
+
+class ApkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "work"
+        self.base = self.root / "demo.apk"
+        self.split = self.root / "config.arm64_v8a.apk"
+        with zipfile.ZipFile(self.base, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("lib/arm64-v8a/libmain.so", elf_image(soname="libmain.so", needed=["libapp.so"],
+                       imports=["dep", "dlopen", "AAssetManager_open"])[0])
+            z.writestr("lib/x86/libapp.so", b"ignored")
+            z.writestr("assets/data/a", b"example")
+        with zipfile.ZipFile(self.split, "w") as z:
+            z.writestr("lib/arm64-v8a/libapp.so", elf_image(soname="libapp.so", needed=["libdl.so"], export="dep")[0])
+            z.writestr("lib/arm64-v8a/liblate.so", elf_image(soname="liblate.so", constructors=True)[0])
+            z.writestr("assets/b", b"split")
+
+    def test_cli_base_and_split(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["init", str(self.work), "--apk", str(self.base), "--library", "libmain.so",
+                         "--split-apk", str(self.split), "--package-name", "com.example"])
+        self.assertEqual(code, 0, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["images"], 4)
+        self.assertEqual(result["runtime"]["auto_dependencies"], ["libdl.so", "ld-android.so"])
+        self.split.write_bytes(b"changed")
+        m, a, loader = Workspace(self.work).build()
+        self.assertEqual(a.env["package_code_path"], "/data/app/com.example/base.apk")
+        self.assertEqual(loader.resolve("dep")[1], "libapp.so")
+        self.assertFalse(loader.missing_dependencies)
+        self.assertNotIn("liblate.so", loader.images)
+        self.assertTrue(m.call(a.resolve("dlopen"), [m.alloc(b"liblate.so\0"), 2]))
+        self.assertTrue(loader.images["liblate.so"].initialized)
+        self.assertIn("config.arm64_v8a.apk!", loader.images["liblate.so"].guest_path)
+        self.assertIn(b"libmain.so", a.vfs.lookup("/proc/self/maps")["content"])
+
+    def test_jni_assets(self):
+        create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
+        m, a, loader = Workspace(self.work).build()
+        a.jni = jni = Jni(m)
+        def call(name, *args):
+            return m.call(a.resolve("AAsset" + name), args)
+        manager = call("Manager_fromJava", jni.env, jni.object("android/content/res/AssetManager"))
+        self.assertTrue(manager)
+        handle = call("Manager_open", manager, m.alloc(b"data/a\0"), 2)
+        self.assertEqual(call("_getLength64", handle), 7)
+        buffer = m.alloc(16)
+        self.assertEqual(call("_read", handle, buffer, 3), 3)
+        self.assertEqual(m.read(buffer, 3), b"exa")
+        checkpoint = RuntimeCheckpoint(loader)
+        self.assertEqual(call("_seek", handle, -1, 2), 6)
+        self.assertEqual(call("_getRemainingLength", handle), 1)
+        self.assertEqual(m.read(call("_getBuffer", handle), 7), b"example")
+        call("_close", handle)
+        with self.assertRaises(ExecutionError):
+            call("_getLength", handle)
+        checkpoint.restore()
+        self.assertEqual(call("_getRemainingLength", handle), 4)
+        self.assertEqual(call("Manager_open", manager, m.alloc(b"../missing\0"), 1), 0)
+        other = call("Manager_open", manager, m.alloc(b"b\0"), 1)
+        self.assertEqual(m.read(call("_getBuffer", other), 5), b"split")
+        call("_close", other)
+
+    def test_reject_broken_and_ambiguous_zips(self):
+        with self.assertRaisesRegex(ArtifactError, "missing"):
+            create(self.work, apk=self.base, library="libmissing.so")
+        with zipfile.ZipFile(self.split, "a") as z:
+            z.writestr("lib/arm64-v8a/libmain.so", b"ambiguous")
+        with self.assertRaisesRegex(ArtifactError, "ambiguous"):
+            create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("assets/../bad", b"x")
+        with self.assertRaisesRegex(ArtifactError, "unsafe"):
+            create(self.work, apk=self.base, library="libmain.so")
+        self.base.write_bytes(b"broken")
+        with self.assertRaisesRegex(ArtifactError, "invalid APK"):
+            create(self.work, apk=self.base, library="libmain.so")
+        self.assertFalse(self.work.exists())

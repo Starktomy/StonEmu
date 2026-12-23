@@ -12,18 +12,24 @@ from .runtime.platform import (DEFAULT_RUNTIME, combined_patches, environment_fo
                                mount_runtime, resolve_runtime, save_runtime)
 
 
-def create(directory, so, *, dependencies=(), modules=(), handler_source=None, adapter=None,
-           java_model=None, vfs_files=(), runtime=DEFAULT_RUNTIME):
+def create(directory, so=None, *, dependencies=(), modules=(), handler_source=None, adapter=None,
+           java_model=None, vfs_files=(), runtime=DEFAULT_RUNTIME, apk=None, library=None,
+           splits=(), package_name="stonemu"):
     directory = Path(directory)
     if directory.exists():
         raise ArtifactError("workspace must be a new directory")
-    artifacts = [("primary", Path(so)), *[(Path(p).name, Path(p)) for p in dependencies]]
-    if len({key for key, _ in artifacts}) != len(artifacts):
+    if (so is None) == (library is None) or (apk is None and (library is not None or splits)):
+        raise ArtifactError("provide --so or --apk with --library, split APKs require a base APK")
+    packages = None
+    if apk is not None:
+        from .android.apk import ApkSet
+        packages = ApkSet.open(apk, splits, package_name)
+    main_path, main = packages.library(library) if library is not None else (Path(so), Elf.open(so))
+    loaded = [("primary", main_path, main), *[(Path(p).name, Path(p), Elf.open(p)) for p in dependencies]]
+    if len({key for key, _, _ in loaded}) != len(loaded):
         raise ArtifactError("duplicate dependency keys")
-    loaded = [(key, path, Elf.open(path)) for key, path in artifacts]
-    main = loaded[0][2]
     adapter_doc = load_adapter(adapter, main) if adapter else None
-    extra, platform = resolve_runtime(runtime, loaded)
+    extra, platform = resolve_runtime(runtime, loaded, packages)
     loaded.extend(extra)
     if len(loaded) > 64:
         raise ArtifactError("workspace exceeds 64 ELF images including platform dependencies")
@@ -46,6 +52,10 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
         java_model_file = (read_bytes(java_model), load_model(java_model)["sha256"], Path(java_model).name)
     prepared_vfs = []
     seen_vfs = set()
+    if packages:
+        for path, data in packages.archives.items():
+            prepared_vfs.append((path, Path(path), data, digest(data), None))
+            seen_vfs.add(path)
     for item in vfs_files:
         if not isinstance(item, (tuple, list)) or len(item) not in (2, 3):
             raise ArtifactError("vfs_files needs (VFS path, host path) or (VFS path, host path, mtime) pairs")
@@ -61,6 +71,8 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
         data = read_bytes(host_path, limit=512 * 1024 * 1024)
         mtime = integer(item[2], "VFS file mtime", maximum=(1 << 63) - 1) if len(item) == 3 else None
         prepared_vfs.append((vfs_path, host_path, data, digest(data), mtime))
+    if len(prepared_vfs) > 256:
+        raise ArtifactError("too many workspace files")
     directory.mkdir(parents=True)
     (directory / "artifacts").mkdir()
     manifest = {"schema": 1, "format": "stonemu-workspace", "target": "primary", "images": [],
@@ -70,6 +82,9 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
                 "properties": {}, "files": {}},
                 "boundary": "synthetic environment, no automatic device collection or unknown-input fallback"}
     manifest["runtime"] = save_runtime(directory, platform)
+    if packages:
+        manifest["apk_paths"] = list(packages.archives)
+        manifest["environment"].update(package_code_path=manifest["apk_paths"][0], process_name=package_name)
     for index, (key, path, elf) in enumerate(loaded):
         name = f"artifacts/{elf.sha256}.so"
         if not (directory / name).exists():
@@ -78,6 +93,8 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
         manifest["images"].append({"key": key, "file": name, "sha256": elf.sha256,
                                   "size": len(elf.data), "base": hex(0x40000000 + index * 0x40000000),
                                   "source_name": path.name})
+        if packages and path.as_posix() == packages.libraries.get(elf.soname, "") + "!/lib/arm64-v8a/" + elf.soname:
+            manifest["images"][-1]["guest_path"] = path.as_posix()
     for name, path, data in module_data:
         filename = "artifacts/" + digest(data) + ".bin"
         if not (directory / filename).exists():
@@ -165,6 +182,15 @@ class Workspace:
             self._vfs_data[row["path"]] = data
             seen_vfs.add(row["path"])
             self.vfs_files.append(row)
+        self.packages = None
+        if "apk_paths" in self.doc:
+            from .android.apk import ApkSet
+            paths = self.doc["apk_paths"]
+            if (not isinstance(paths, list) or not paths or
+                    any(not isinstance(p, str) or p not in self._vfs_data for p in paths) or
+                    len(set(paths)) != len(paths)):
+                raise ArtifactError("invalid workspace APK paths")
+            self.packages = ApkSet({p: self._vfs_data[p] for p in paths})
         if self.doc.get("java_model"):
             from .android.javamodel import load_model
             row = self.doc["java_model"]
@@ -202,12 +228,24 @@ class Workspace:
         from .android.runtime import Android
         machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports)
         settings = self.doc.get("environment", {}) if environment is None else environment
+        if self.packages:
+            settings = {"package_code_path": self.doc["apk_paths"][0],
+                        "process_name": self.doc["environment"]["process_name"], **settings}
         android = Android(machine, environment_for(self.platform, settings))
+        if self.packages:
+            from .android.assets import Assets
+            android.assets = Assets(android, self.packages)
+            android.assets.install()
         loader = Loader(machine, android)
         android.loader = loader
         with machine.batch_updates():
-            for key, elf, base in self.images:
-                loader.add(key, elf, base)
+            for (key, elf, base), row in zip(self.images, self.doc["images"]):
+                image = loader.add(key, elf, base)
+                if "guest_path" in row:
+                    if not self.packages or row["guest_path"] != (
+                            self.packages.libraries.get(elf.soname, "") + "!/lib/arm64-v8a/" + elf.soname):
+                        raise ArtifactError("invalid workspace APK image path")
+                    image.guest_path = row["guest_path"]
             loader.relocate()
             patches = combined_patches(self.platform, self.adapter)
             if patches:

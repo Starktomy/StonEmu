@@ -8,9 +8,10 @@ from ..runtime_patches import apply_library_patches
 
 
 class AndroidLinker:
-    def __init__(self, android, catalog):
+    def __init__(self, android, catalog, assets=None):
         self.android = android
         self.catalog = catalog
+        self.packages = assets.apk if assets else None
         self.pending = []
         self.resume_stub = None
 
@@ -44,17 +45,21 @@ class AndroidLinker:
         m.set_reg(30, self.resume_stub)
         m.tail_call(entry)
 
-    def can_load(self, name):
-        return any(row["soname"] == name for row in self.catalog["libraries"])
+    def can_load(self, path, name):
+        if self.packages and name in self.packages.libraries:
+            return path in (name, self.packages.libraries[name] + "!/lib/arm64-v8a/" + name)
+        return (path in (name, "/system/lib64/" + name, "/apex/com.android.runtime/lib64/bionic/" + name)
+                and any(row["soname"] == name for row in self.catalog["libraries"]))
 
     def load(self, name):
         a = self.android
         loader = a.loader
         loaded = [(key, None, image.elf) for key, image in loader.images.items()]
-        extra, _ = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name])
-        profile = _platform(ANDROID_API33_SDK, self.catalog)
-        new = {key for key, _, _ in extra}
-        if not new:
+        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], self.packages)
+        new = {key for key, _, _ in extra if key in matched}
+        profile = (_platform(ANDROID_API33_SDK, self.catalog) if new
+                   else {"overrides": {}, "runtime_library_patches": []})
+        if not extra:
             raise ArtifactError("empty dynamic load")
         overrides = {symbol for dep, symbols in profile["overrides"].items() if dep in new
                      for symbol in symbols if symbol != "pthread_create" or a.env.get("single_thread")}
@@ -62,9 +67,11 @@ class AndroidLinker:
             raise ArtifactError("unmodeled SDK dynamic override")
         a.runtime_import_overrides = loader.runtime_first = loader.runtime_first.union(overrides)
         items = []
-        for key, _, elf in extra:
-            guest_path = "/system/lib64/" + key
-            a.vfs.add_system_file(guest_path, elf.data)
+        for key, source, elf in extra:
+            guest_path = source.as_posix()
+            if key in new:
+                guest_path = "/system/lib64/" + key
+                a.vfs.add_system_file(guest_path, elf.data)
             items.append((key, elf, guest_path))
         yield from loader.load_more(items)
         patches = [row for row in profile["runtime_library_patches"] if row["soname"] in new]

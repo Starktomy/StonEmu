@@ -1317,8 +1317,7 @@ class Android(SyscallHandler):
         for i, library in enumerate(self.model_libraries):
             if name == library or leaf == library:
                 return 0xD200 + i
-        if (self.linker and name in (leaf, "/system/lib64/" + leaf, "/apex/com.android.runtime/lib64/bionic/" + leaf)
-                and self.linker.can_load(leaf) and not m.reg(1) & 4):  # RTLD_NOLOAD
+        if self.linker and self.linker.can_load(name, leaf) and not m.reg(1) & 4:  # RTLD_NOLOAD
             return self.linker.start(self.linker.load(leaf))
         self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
         m.substitute("dlopen-missing", name=name, result="NULL")

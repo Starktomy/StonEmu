@@ -11,10 +11,11 @@ DEFAULT_RUNTIME = "api33"
 RUNTIMES = (DEFAULT_RUNTIME, "none")
 
 
-def resolve_runtime(name, loaded):
+def resolve_runtime(name, loaded, packages=None):
     """Return only missing DT_NEEDED libraries, in stable SDK manifest order."""
+    pending = [dep for _, _, elf in loaded for dep in elf.needed]
     if name == "none":
-        return [], None
+        return select_libraries(None, {"libraries": []}, loaded, pending, packages)[0], None
     if name != DEFAULT_RUNTIME:
         raise ArtifactError("unsupported Android runtime: " + str(name))
     path = ANDROID_API33_MANIFEST
@@ -23,32 +24,34 @@ def resolve_runtime(name, loaded):
     platform["_tzbytes"] = _resource(path.parent, bundle.get("tzdata"), TZDATA)
     platform["tzdata"] = bundle["tzdata"]
     platform["dynamic"] = {key: bundle[key] for key in ("libraries", "platform", "build_properties")}
-    extra, matched = select_libraries(path.parent, bundle, loaded,
-                                      [dep for _, _, elf in loaded for dep in elf.needed])
+    extra, matched = select_libraries(path.parent, bundle, loaded, pending, packages)
     platform["libraries"] = matched
-    platform["auto_dependencies"] = [key for key, _, _ in extra]
+    platform["auto_dependencies"] = [key for key, _, _ in extra if key in matched]
     platform["overrides"] = {dep: symbols for dep, symbols in platform["overrides"].items() if dep in matched}
     platform["runtime_library_patches"] = [
         row for row in platform["runtime_library_patches"] if row["soname"] in matched]
     return extra, platform
 
 
-def select_libraries(root, bundle, loaded, pending):
+def select_libraries(root, bundle, loaded, pending, packages=None):
     available = {row["soname"]: row for row in bundle["libraries"]}
+    app = packages.libraries if packages else {}
     provided = {elf.soname for _, _, elf in loaded}
     keys = {key for key, _, _ in loaded}
     selected = {}
     while pending:
         dep = pending.pop()
-        if dep in provided or dep not in available:
+        if dep in provided or dep not in available and dep not in app:
             continue
         if dep in keys:
             raise ArtifactError("explicit dependency filename conflicts with runtime SONAME: " + dep)
-        source, elf = _verified_elf(root, available[dep])
+        if len(loaded) + len(selected) >= 64:
+            raise ArtifactError("workspace exceeds 64 ELF images")
+        source, elf = packages.library(dep) if dep in app else _verified_elf(root, available[dep])
         selected[dep] = (dep, source, elf)
         provided.add(dep)
         pending.extend(elf.needed)
-    extra = [selected[dep] for dep in available if dep in selected]
+    extra = [selected[dep] for dep in dict.fromkeys([*app, *available]) if dep in selected]
     # A caller may already supply the exact bundled binary under another filename.
     # Never apply SDK patches or import overrides to a different build by name alone.
     identities = {(elf.soname, elf.sha256) for _, _, elf in loaded + extra}
@@ -132,7 +135,7 @@ def mount_runtime(profile, android, images):
     android.vfs.resolver = AndroidResolver(android)
     if "dynamic" in profile:
         from ..android.linker import AndroidLinker
-        android.linker = AndroidLinker(android, profile["dynamic"])
+        android.linker = AndroidLinker(android, profile["dynamic"], getattr(android, "assets", None))
     mount_properties(android)
     if "_tzbytes" in profile:
         for path in ("/" + TZDATA, "/system/usr/share/zoneinfo/tzdata"):

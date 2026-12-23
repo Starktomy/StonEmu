@@ -1,0 +1,100 @@
+"""Bounded, in-memory base and split APK lookup. No archive member is extracted to disk."""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import re
+import zipfile
+import zlib
+
+from ..core.elf import Elf
+from ..errors import ArtifactError
+from ..io import read_bytes
+
+LIB = "lib/arm64-v8a/"
+MAX_ARCHIVES = 32
+BUDGET = 512 * 1024 * 1024
+ZIP_ERRORS = (ValueError, OSError, EOFError, zipfile.BadZipFile, RuntimeError, zlib.error)
+
+
+def safe_name(name):
+    return (isinstance(name, str) and 0 < len(name) <= 4096 and not name.startswith("/")
+            and "\\" not in name and "\0" not in name and ":" not in name
+            and all(part not in ("", ".", "..") for part in name.split("/")))
+
+
+class ApkSet:
+    def __init__(self, archives):
+        if not 1 <= len(archives) <= MAX_ARCHIVES or sum(map(len, archives.values())) > BUDGET:
+            raise ArtifactError("APK input budget exceeded")
+        self.archives = archives
+        self.libraries = {}
+        self.assets = {}
+        self.entries = {}
+        for path, data in archives.items():
+            seen = set()
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    for info in z.infolist():
+                        name = info.orig_filename
+                        if info.is_dir():
+                            continue
+                        if not safe_name(name) or name in seen or len(seen) >= 100_000:
+                            raise ArtifactError("unsafe, duplicate or excessive APK entries")
+                        seen.add(name)
+                        if name.startswith(LIB) and name.endswith(".so") and "/" not in name[len(LIB):]:
+                            leaf = name[len(LIB):]
+                            if leaf in self.libraries:
+                                raise ArtifactError("ambiguous APK library: " + leaf)
+                            self.libraries[leaf] = path
+                        elif name.startswith("assets/"):
+                            self.assets[name[7:]] = path
+                        else:
+                            continue
+                        self.entries[path, name] = info
+            except ZIP_ERRORS as error:
+                raise ArtifactError("invalid APK: " + path) from error
+
+    @classmethod
+    def open(cls, apk, splits, package):
+        if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", package):
+            raise ArtifactError("invalid package name for APK guest path")
+        if len(splits) >= MAX_ARCHIVES:
+            raise ArtifactError("too many split APKs")
+        files = {}
+        remaining = BUDGET
+        for i, source in enumerate((apk, *splits)):
+            name = Path(source).name if i else "base.apk"
+            guest = f"/data/app/{package}/{name}"
+            if not safe_name(name) or guest in files:
+                raise ArtifactError("invalid or duplicate split APK name")
+            files[guest] = read_bytes(source, limit=remaining)
+            remaining -= len(files[guest])
+        return cls(files)
+
+    def _read(self, path, name, limit):
+        info = self.entries[path, name]
+        if info.file_size > limit or info.compress_type not in (0, 8) or info.flag_bits & 1:
+            raise ArtifactError("unsupported or oversized APK member: " + name)
+        try:
+            with zipfile.ZipFile(io.BytesIO(self.archives[path])) as z:
+                data = z.read(info)
+        except ZIP_ERRORS as error:
+            raise ArtifactError("invalid APK member: " + name) from error
+        if len(data) != info.file_size:
+            raise ArtifactError("short APK member: " + name)
+        return data
+
+    def library(self, name):
+        if name not in self.libraries:
+            raise ArtifactError("arm64-v8a APK library missing: " + str(name))
+        path = self.libraries[name]
+        elf = Elf(self._read(path, LIB + name, 128 * 1024 * 1024), name)
+        if elf.soname != name:
+            raise ArtifactError("APK library SONAME mismatch: " + name)
+        return Path(path + "!/" + LIB + name), elf
+
+    def asset(self, name):
+        if not safe_name(name) or name not in self.assets:
+            return None
+        return self._read(self.assets[name], "assets/" + name, 16 * 1024 * 1024)

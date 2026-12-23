@@ -36,7 +36,12 @@ def parser():
     inspect.add_argument("--modules", action="store_true", help="discover embedded raw/zlib VM images")
     init = sub.add_parser("init", help="create a new portable, hash-bound workspace")
     init.add_argument("directory", type=Path)
-    init.add_argument("--so", required=True, type=Path)
+    source = init.add_mutually_exclusive_group(required=True)
+    source.add_argument("--so", type=Path)
+    source.add_argument("--library", help="primary library name inside the supplied APKs")
+    init.add_argument("--apk", type=Path, help="base APK with arm64-v8a libraries and assets")
+    init.add_argument("--split-apk", action="append", default=[], type=Path)
+    init.add_argument("--package-name", default="stonemu", help="guest path under /data/app (default: stonemu)")
     init.add_argument("--dependency", action="append", default=[], type=Path)
     init.add_argument("--runtime", choices=RUNTIMES, default=DEFAULT_RUNTIME,
                       help="resolve Android platform dependencies from DT_NEEDED (default: api33)")
@@ -389,9 +394,11 @@ def main(argv=None):
                 vfs_files.append((vfs_path, Path(host_path)))
             result = create(args.directory, args.so, dependencies=args.dependency, modules=args.module,
                             handler_source=args.handler_source, adapter=args.adapter, java_model=args.java_model,
-                            vfs_files=vfs_files, runtime=args.runtime)
+                            vfs_files=vfs_files, runtime=args.runtime, apk=args.apk, splits=args.split_apk,
+                            library=args.library, package_name=args.package_name)
             emit({"ok": True, "manifest": str(args.directory / "workspace.json"), "images": len(result["images"]),
                   "runtime": result["runtime"],
+                  "apk_paths": result.get("apk_paths", []),
                   "modules": len(result["modules"]), "vfs_files": len(result.get("vfs_files", [])),
                   "has_adapter": "adapter" in result, "has_handlers": "handlers" in result})
         elif args.command == "handlers":
