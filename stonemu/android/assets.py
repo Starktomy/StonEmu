@@ -19,7 +19,8 @@ class Assets:
                             "AAsset_getRemainingLength" + suffix: self.remaining})
         for name, fn in symbols.items():
             a._sub(name, fn)
-        a.model_libraries["libandroid.so"] = a.model_libraries.get("libandroid.so", frozenset()).union(symbols)
+        if "libandroid.so" not in self.apk.libraries:
+            a.model_libraries["libandroid.so"] = a.model_libraries.get("libandroid.so", frozenset()).union(symbols)
 
     def from_java(self, m):
         jni = self.android.jni

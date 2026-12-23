@@ -256,6 +256,8 @@ class Workspace:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])
             android.add_file(row["path"], self._vfs_data[row["path"]], mtime=row.get("mtime"),
                              mode=row.get("mode", 0o100644))
+            if self.packages and row["path"] in self.packages.archives:
+                android.files[row["path"]].update(readonly=True, mode=0o100444)
         mount_runtime(self.platform, android, self.images)
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks

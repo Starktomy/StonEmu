@@ -31,6 +31,17 @@ class MemoryVFS(VFSProvider):
             self.add_file(path, data, mode=0o100444)
             self.files[path].update(uid=0, gid=0, readonly=True)
 
+    def protected(self, path):
+        if path in self.files:
+            return self.files[path].get("readonly", False)
+        if self.resolver and (path in self.resolver.devices or path in self.resolver.proc.nodes
+                              or path == "/proc" or path.startswith("/proc/")
+                              or path == "/dev/socket/logdw"):
+            return True
+        if path in self.directories:
+            return any(f.startswith(path + "/") and record.get("readonly") for f, record in self.files.items())
+        return False
+
     def add_file(self, path, content, *, mtime=None, mode=0o100644, inode=None):
         if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
             raise ArtifactError("VFS file path must be a bounded absolute string")
@@ -104,6 +115,8 @@ class MemoryVFS(VFSProvider):
         return True
 
     def unlink(self, path):
+        if self.protected(path):
+            return False
         if path in self.files:
             del self.files[path]
             return True
@@ -117,6 +130,8 @@ class MemoryVFS(VFSProvider):
         return False
 
     def rename(self, old_path, new_path):
+        if self.protected(old_path) or self.protected(new_path):
+            return False
         if old_path not in self.files and old_path not in self.directories:
             return False
         if old_path == "/" or new_path == "/":

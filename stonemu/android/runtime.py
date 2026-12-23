@@ -558,7 +558,7 @@ class Android(SyscallHandler):
         self._sub("__read_chk", read_chk)
         self._sub("write", lambda m: self._write(m.reg(0), m.reg(1), m.reg(2)))
         self._sub("close", lambda m: self._close(m.reg(0)))
-        self._sub("access", lambda m: 0 if self.vfs.exists(self._vfs_path(m, m.reg(0))) else self.error(2))
+        self._sub("access", lambda m: self._access(self._vfs_path(m, m.reg(0)), m.reg(1)))
         self._sub("readlink", lambda m: self._readlink(self._vfs_path(m, m.reg(0)), m.reg(1), m.reg(2)))
         self._sub("stat", lambda m: self._stat(m.cstr(m.reg(0)).decode(), m.reg(1)))
         self._sub("fstat", lambda m: self._stat_record(self.fds[m.reg(0)]["file"], m.reg(1)) if m.reg(0) in self.fds else self.error(9))
@@ -821,6 +821,16 @@ class Android(SyscallHandler):
             raise ExecutionError("invalid VFS path")
         return normalized
 
+    def _access(self, path, mode):
+        if mode & ~7:
+            return self.error(22)
+        file = self.vfs.lookup(path)
+        if file is None:
+            return 0 if path in self.directories else self.error(2)
+        if file.get("readonly") and mode & 2:
+            return self.error(13)
+        return 0
+
     def _readlink(self, path, pointer, size):
         if not size:
             return self.error(22)
@@ -913,6 +923,8 @@ class Android(SyscallHandler):
         if file is None:
             if not flags & 0x40:
                 return self.error(2)
+            if self.vfs.protected(path):
+                return self.error(30)
             if posixpath.dirname(path) not in self.directories:
                 return self.error(2)
             file = self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600,
@@ -1122,6 +1134,8 @@ class Android(SyscallHandler):
         return 0
 
     def _unlink(self, path):
+        if self.vfs.protected(path):
+            return self.error(30)
         if path in self.files:
             del self.files[path]
             return 0
@@ -1502,7 +1516,7 @@ class Android(SyscallHandler):
                 path = self._vfs_path(m, args[1])
             except ExecutionError:
                 return -14
-            return 0 if self.vfs.exists(path) else -2
+            return self._access(path, args[2])
         if number == 78:  # readlinkat
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
                 return -9
@@ -1529,6 +1543,8 @@ class Android(SyscallHandler):
             except ExecutionError:
                 return -14
             flags = args[2]
+            if self.vfs.protected(path):
+                return -30
             if flags & ~0x200:
                 return -22
             if flags & 0x200:
@@ -1653,6 +1669,8 @@ class Android(SyscallHandler):
                 new = self._vfs_path(m, args[3])
             except ExecutionError:
                 return -14
+            if self.vfs.protected(old) or self.vfs.protected(new):
+                return -30
             if old not in self.files and old not in self.directories:
                 return -2
             if old == "/" or new == "/" or old == new:
@@ -1712,6 +1730,8 @@ class Android(SyscallHandler):
             except ExecutionError:
                 return -14
             mode = args[2] & 0o7777
+            if self.vfs.protected(path):
+                return -30
             if path in self.directories:
                 return 0
             if path not in self.files:

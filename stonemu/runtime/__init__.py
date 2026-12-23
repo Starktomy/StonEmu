@@ -121,8 +121,7 @@ def verify_bundle(path=ANDROID_API33_MANIFEST):
     if "platform" in document or "build_properties" in document or any(
             item["file"].startswith("lib64/") for item in document["libraries"]):
         _platform(root, document)
-        if "tzdata" in document:
-            _resource(root, document["tzdata"], TZDATA)
+        _resource(root, document.get("tzdata"), TZDATA)
     for item in document["libraries"]:
         _verified_elf(root, item)
     return document

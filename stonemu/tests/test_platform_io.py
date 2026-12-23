@@ -75,6 +75,15 @@ class PlatformIOTests(unittest.TestCase):
         self.assertEqual(self.read("/dev/null"), b"")
         self.assertEqual(self.a.vfs.readlink("/proc/self/exe"), "/system/bin/app_process64")
 
+    def test_generated_resource_protection(self):
+        path = self.m.alloc(b"/system/build.prop\0")
+        self.assertEqual(self.raw(48, -100, path, 2, 0), -13)
+        self.assertEqual(self.raw(35, -100, path, 0), -30)
+        self.assertEqual(self.raw(53, -100, path, 0o666, 0), -30)
+        self.assertEqual(self.raw(38, -100, path, -100, self.m.alloc(b"/tmp\0")), -30)
+        self.assertFalse(self.a.vfs.unlink("/system/build.prop"))
+        self.assertIn(b"ro.build.version.sdk=33", self.read("/system/build.prop"))
+
     def test_reproducible_device_entropy(self):
         start = RuntimeCheckpoint(self.loader)
         data = self.read("/dev/urandom")
