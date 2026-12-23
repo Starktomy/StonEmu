@@ -388,6 +388,95 @@ class Machine:
         self._clear_pages(address, size)
         self._release_reservation(address, size)
 
+    def mapped_spans(self, address, size):
+        """Committed parts of a range, clipped and sorted without walking sparse pages."""
+        starts, ordered = self._indexed_regions()
+        index = max(0, bisect_right(starts, address) - 1)
+        end = address + size
+        while index < len(ordered) and ordered[index].address < end:
+            r = ordered[index]
+            start, stop = max(address, r.address), min(end, r.address + r.size)
+            if start < stop:
+                yield Region(start, stop - start, r.permissions, r.label)
+            index += 1
+
+    def grow_anonymous(self, item, size, permissions):
+        """Extend an anonymous reservation if its immediate successor range is free."""
+        end = item["address"] + item["size"]
+        if item["backing"] != "anonymous" or size <= 0 or not self._range_free(end, size):
+            return False
+        if permissions:
+            if sum(r.size for r in self.regions) + size > self.max_memory:
+                raise ExecutionError("machine memory budget exceeded by anonymous growth")
+            self.map(end, size, permissions, item["label"])
+        item["size"] += size
+        self.mmap_next = max(self.mmap_next, end + size)
+        return True
+
+    def _save_spans(self, spans):
+        chunk = 1 << 20
+        return [(r, [self.backend.mem_read(r.address + pos, min(chunk, r.size - pos))
+                     for pos in range(0, r.size, chunk)]) for r in spans]
+
+    def _restore_spans(self, saved, delta=0, *, limit=None, mapped=False):
+        for r, chunks in saved:
+            size = r.size if limit is None else min(r.size, limit - r.address)
+            if size <= 0:
+                break
+            address = r.address + delta
+            if not mapped:
+                self.map(address, size, r.permissions, r.label)
+            for data in chunks:
+                self.backend.mem_write(address, data[:size])
+                size -= len(data)
+                if size <= 0:
+                    break
+                address += len(data)
+
+    def move_anonymous(self, address, old_size, target, new_size, permissions, *, keep=False):
+        """Move disjoint anonymous ranges. Charge final pages, including a retained source."""
+        source = self._reservation(address, old_size)
+        dest = self._reservation(target, new_size)
+        if (not source or source["backing"] != "anonymous" or
+                (dest and dest["backing"] != "anonymous") or
+                (not dest and (target != self.mmap_next or not self._range_free(target, new_size))) or
+                (address < target + new_size and target < address + old_size)):
+            raise ExecutionError("invalid anonymous move")
+        old = list(self.mapped_spans(address, old_size))
+        replaced = list(self.mapped_spans(target, new_size))
+        used = sum(r.size for r in self.regions) - sum(r.size for r in old + replaced)
+        # PROT_NONE may mix never-committed holes and inaccessible pages with live data.
+        limit = address + min(old_size, new_size)
+        required = new_size if permissions else sum(
+            min(r.size, limit - r.address) for r in old if r.address < limit)
+        if used + required + (old_size if keep and permissions else 0) > self.max_memory:
+            raise ExecutionError("machine memory budget exceeded by anonymous move")
+
+        saved, overwritten = self._save_spans(old), self._save_spans(replaced)
+        label = source["label"]
+        with self.batch_updates():
+            self._clear_pages(address, old_size)
+            if replaced:
+                self._clear_pages(target, new_size)
+            try:
+                if permissions:
+                    self.map(target, new_size, permissions, label)
+                self._restore_spans(saved, target - address, limit=limit, mapped=bool(permissions))
+                if keep and permissions:
+                    self.map(address, old_size, permissions, label)
+            except Exception:
+                self._clear_pages(target, new_size)
+                self._restore_spans(saved)
+                self._restore_spans(overwritten)
+                raise
+        if not keep:
+            self._release_reservation(address, old_size)
+        if dest:
+            self._release_reservation(target, new_size)
+        self.reservations.append(dict(source, address=target, size=new_size))
+        self._reservation_index = None
+        self.mmap_next = max(self.mmap_next, target + new_size)
+
     def discard_pages(self, address, size):
         """Zero anonymous pages inside an mmap reservation (MADV_DONTNEED semantics)."""
         if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or

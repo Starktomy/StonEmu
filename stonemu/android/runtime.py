@@ -19,6 +19,7 @@ from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .vfs import MemoryVFS
 from .logcat import LOG_DEVICES, LOGD, Logcat
 from . import ashmem
+from .memory import mremap
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
@@ -2050,6 +2051,14 @@ class Android(SyscallHandler):
                 return 0
             except ExecutionError:
                 return -22
+        if number == 216:
+            result = mremap(m, *args[:5])
+            m.substitute("mremap", address=hex(args[0]), old_length=hex(args[1]),
+                         new_length=hex(args[2]), flags=hex(args[3]), target=hex(args[4]),
+                         result=hex(result))
+            if explicit and result < 0:
+                return self.error(-result)
+            return result
         if number == 222:  # AArch64 mmap: anonymous mappings plus explicit VFS file mappings.
             address, length, prot, flags, fd, offset = args
             if length == 0 or length > 1 << 40:
