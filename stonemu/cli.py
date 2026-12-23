@@ -174,7 +174,7 @@ def run(args):
             loader.initialize(work.target, timeout=args.timeout, max_instructions=args.instructions)
         if args.jni or args.command == "jni-call":
             from .android.jni import Jni
-            jni = Jni(machine, single_thread=android.env.get("single_thread", False))
+            jni = Jni(machine, single_thread=android.env.get("single_thread", False), mode=android.mode)
             android.jni = jni
             if java_model is not None:
                 jni.load_model(java_model["document"])

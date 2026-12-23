@@ -16,10 +16,15 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按�
 
 | 文件 | 职责 |
 |---|---|
+| `interfaces.py` | `Backend` / `VFSProvider` / `JavaBridge` / `SyscallHandler` / `Profile` / `Debugger` 抽象契约 |
+| `mode.py` | 环境 `mode: strict|compat` 解析与常量 |
+| `core/backend.py` | `UnicornBackend`：Unicorn 对 `Backend` 契约的实现 |
+| `debugger.py` | `ProbeDebugger`：地址探针与调试分派实现 |
 | `core/elf.py` | 有界 ELF、动态符号、RELA / APS2 / RELR 解析 |
 | `core/loader.py` | `PT_LOAD`、多库符号、重定位、依赖构造函数顺序 |
 | `core/machine.py` | Unicorn、内存、堆、ABI 调用、探针、报告、执行上限 |
-| `android/runtime.py` | 显式 Android/bionic 环境模型，不使用宿主文件或网络 |
+| `android/runtime.py` | 显式 Android/bionic 环境模型，不使用宿主文件或网络；实现 `SyscallHandler` |
+| `android/vfs.py` | `MemoryVFS`：`VFSProvider` 的内存虚拟文件系统实现 |
 | `android/formatting.py` | printf 子集、AAPCS64 GP/FP 变参读取 |
 | `android/jni.py` | JNI table、对象/字符串/数组、Java 方法边界、条件参数分派、`call_native` |
 | `android/javamodel.py` | 声明式 Java 对象/方法/`when` 条件 schema 与校验 |
@@ -68,6 +73,11 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 与“未知强符号返回零”明确区分。
 
 ## 环境模型而非真实 Android
+
+环境 JSON 的 `"mode": "strict"`（默认）与 `"mode": "compat"` 控制显式运行边界策略：严格模式下
+未知 syscall、未解析导入、缺失 Java 方法/条件直接停止；兼容模式分别返回 `-38`、0 或类型默认值，
+并记录 `compat-unmodeled-syscall` / `compat-unmodeled-import` / `compat-java-default` /
+`compat-java-condition-default` 替代事件。ABI、内存错误与未建模 JNIEnv slot 不受兼容模式放宽。
 
 时间、clock、PID/UID、属性、auxv、伪随机、`getrlimit/setrlimit` 的显式 `rlimits` 表、
 文件和 Java 回调均来自 manifest 或显式 provider。`random/rand/lrand48/arc4random_buf`

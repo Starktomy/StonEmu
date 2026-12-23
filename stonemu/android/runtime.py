@@ -11,8 +11,11 @@ import struct
 import zlib
 
 from ..errors import ArtifactError, ExecutionError, Unsupported
+from ..interfaces import SyscallHandler
 from ..io import integer
+from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
+from .vfs import MemoryVFS
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
@@ -20,10 +23,11 @@ ENTROPY_BUFFER_OPS = ("arc4random_buf", "getrandom")
 ENTROPY_IMPORT_OPS = frozenset(ENTROPY_SCALAR_OPS + ENTROPY_SEED_OPS + ("arc4random_buf",))
 
 
-class Android:
+class Android(SyscallHandler):
     def __init__(self, machine, environment=None):
         self.m = machine
         self.env = dict(environment or {})
+        self.mode = resolve_mode(self.env)
         self.seed = self.env.get("seed", 0)
         self.rng = random.Random(self.seed)
         self.now = self.env.get("wall_time_ns", 0)
@@ -98,9 +102,10 @@ class Android:
         if not isinstance(self.generic_models, dict) or len(self.generic_models) > 4096:
             raise ArtifactError("invalid explicit import models")
         self._entropy_rules = self._parse_entropy(self.env.get("entropy"))
-        self.files = {}
-        self.directories = {"/"}
-        self.inodes = {}
+        self.vfs = MemoryVFS(now=self.now)
+        self.files = self.vfs.files
+        self.directories = self.vfs.directories
+        self.inodes = self.vfs.inodes
         inodes = self.env.get("inodes", {})
         if not isinstance(inodes, dict) or len(inodes) > 4096:
             raise ArtifactError("VFS inodes need a bounded dictionary")
@@ -191,7 +196,7 @@ class Android:
         entropy_imports = [row["op"] for row in self._entropy_rules if row["op"] in ENTROPY_IMPORT_OPS]
         self.runtime_import_overrides = frozenset(
             list(dict.fromkeys(list(overrides) + entropy_imports + model_symbols)))
-        machine.syscall = self.syscall
+        machine.syscall = self.handle
 
     def _parse_entropy(self, raw):
         if raw is None:
@@ -317,34 +322,9 @@ class Android:
 
     def add_file(self, path, content, *, mtime=None, mode=0o100644, inode=None):
         """Register one hash-bound workspace/inline VFS file; large read-only files allowed."""
-        if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
-            raise ArtifactError("VFS file path must be a bounded absolute string")
-        if posixpath.normpath(path) != path or path == "/":
-            raise ArtifactError("VFS file path must be normalized absolute: " + path)
-        if not isinstance(content, (bytes, bytearray)):
-            raise ArtifactError("VFS file content must be bytes")
-        if len(content) > 512 * 1024 * 1024:
-            raise ArtifactError("VFS file budget exceeded")
-        if type(mode) is not int or not 0 <= mode <= 0o7777 + 0o170000:
-            raise ArtifactError("VFS file mode out of range")
         if mtime is None:
             mtime = self.now // 10**9
-        if type(mtime) is not int:
-            raise ArtifactError("VFS file mtime must be an integer")
-        if inode is None:
-            inode = self.inodes.get(path, 0)
-        else:
-            inode = integer(inode, "VFS inode", maximum=(1 << 63) - 1)
-            if inode == 0:
-                raise ArtifactError("VFS inode must be positive")
-            self.inodes[path] = inode
-        current = posixpath.dirname(path)
-        while current not in self.directories:
-            self.directories.add(current)
-            if current == "/":
-                break
-            current = posixpath.dirname(current)
-        self.files[path] = {"content": bytearray(content), "mtime": mtime, "mode": mode, "inode": inode}
+        self.vfs.add_file(path, content, mtime=mtime, mode=mode, inode=inode)
 
     def resolve(self, name):
         if name in self.generic_models and name not in self.symbols:
@@ -367,9 +347,15 @@ class Android:
     def unresolved(self, name):
         key = "unresolved:" + name
         if key not in self.symbols:
-            def fail(m):
-                raise Unsupported("unmodeled import: " + name)
-            self.symbols[key] = self.m.stub(key, fail, provenance="strict unresolved import trap")
+            if self.mode == COMPAT:
+                def fallback(m):
+                    m.substitute("compat-unmodeled-import", name=name, result="0")
+                    return 0
+                self.symbols[key] = self.m.stub(key, fallback, provenance="compat unresolved import fallback")
+            else:
+                def fail(m):
+                    raise Unsupported("unmodeled import: " + name)
+                self.symbols[key] = self.m.stub(key, fail, provenance="strict unresolved import trap")
         return self.symbols[key]
 
     def _sub(self, name, function):
@@ -653,6 +639,7 @@ class Android:
             raise ArtifactError("wall_time_ns must be an integer in 0..2^63-1")
         previous = self.now
         self.now = value
+        self.vfs.now = value
         self.m.substitute("wall-time-boundary", previous_ns=previous, wall_time_ns=value, source=source)
         return self.now
 
@@ -820,9 +807,8 @@ class Android:
         return normalized
 
     def _directory_entries(self, path):
-        children = sorted({name for name in self.files if posixpath.dirname(name) == path} |
-                          {name for name in self.directories if name != "/" and posixpath.dirname(name) == path})
-        result = [(".", 4), ("..", 4)] + [(posixpath.basename(name), 4 if name in self.directories else 8) for name in children]
+        result = [(".", 4), ("..", 4)]
+        result += [(name, 4 if is_dir else 8) for name, is_dir in self.vfs.list_children(path)]
         return result
 
     def _getdents64(self, fd, pointer, size):
@@ -1396,6 +1382,9 @@ class Android:
             return 0
         return address
 
+    def handle(self, m, explicit=False):
+        return self.syscall(m, explicit)
+
     def syscall(self, m, explicit=False):
         result = self._syscall(m, explicit)
         if not explicit and result == -1:
@@ -1875,6 +1864,9 @@ class Android:
                 return 0
             except ExecutionError:
                 return -12  # -ENOMEM for unmapped or invalid ranges.
+        if self.mode == COMPAT:
+            m.substitute("compat-unmodeled-syscall", number=number, result=-38)
+            return -38
         raise Unsupported(f"unmodeled syscall: {number}")
 
 

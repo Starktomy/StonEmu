@@ -11,6 +11,8 @@ import struct
 from unicorn import arm64_const as a
 
 from ..errors import ArtifactError, ExecutionError, Unsupported
+from ..interfaces import JavaBridge
+from ..mode import COMPAT, MODES, STRICT
 from .formatting import Arguments
 
 MASK = (1 << 64) - 1
@@ -109,9 +111,11 @@ def signature(text):
     return params, result
 
 
-class Jni:
-    def __init__(self, machine, *, single_thread=False):
-        self.m, self.single_thread = machine, single_thread
+class Jni(JavaBridge):
+    def __init__(self, machine, *, single_thread=False, mode=STRICT):
+        if not isinstance(mode, str) or mode not in MODES:
+            raise ArtifactError("mode must be 'strict' or 'compat'")
+        self.m, self.single_thread, self.mode = machine, single_thread, mode
         self.objects, self.methods, self.fields = {}, {}, {}
         self.classes, self.handlers, self.natives = {}, {}, {}
         self.buffers = {}
@@ -236,11 +240,16 @@ class Jni:
         for key in order:
             entries = grouped[key]
             ordered = [entry for entry in entries if entry[0]] + [entry for entry in entries if not entry[0]]
-            def handler(obj, args, ordered=ordered, key=key):
+            _, result_descriptor = signature(key[2])
+            def handler(obj, args, ordered=ordered, key=key, result_descriptor=result_descriptor):
                 for conditions, action in ordered:
                     if all(self._condition_matches(param, args[position], values)
                            for position, param, values in conditions):
                         return action(obj, args)
+                if self.mode == COMPAT:
+                    self.m.substitute("compat-java-condition-default", class_name=key[0], method=key[1],
+                                      signature=key[2], static=key[3])
+                    return self._compat_default(result_descriptor)
                 raise ExecutionError("Java model method has no matching condition: " + repr(key))
             self.register(key[0], key[1], key[2], handler, static=key[3])
         self.model_meta = {"source": document["source"], "objects": len(self.object_specs),
@@ -726,6 +735,13 @@ class Jni:
             return 0
         raise Unsupported("unmodeled JNI operation: " + name)
 
+    def _compat_default(self, descriptor):
+        if descriptor in ("F", "D"):
+            return 0.0
+        if descriptor in ("Z", "B", "C", "S", "I", "J"):
+            return 0
+        return 0
+
     def _builtin_invoke(self, key, obj, args):
         cls_name, name, desc, static = key
         if not static:
@@ -743,6 +759,10 @@ class Jni:
                 return self.class_handle(record["class"])
             if cls_name in ("java/lang/Object", "java/lang/Class") and name == "getName" and desc == "()Ljava/lang/String;":
                 return self.string(record["class"] if cls_name == "java/lang/Object" else self.get(obj, "java/lang/Class")["value"])
+        if self.mode == COMPAT:
+            self.m.substitute("compat-java-default", class_name=cls_name, method=name,
+                              signature=desc, static=static)
+            return self._compat_default(signature(desc)[1])
         raise Unsupported("Java method not supplied: " + repr(key))
 
     def encode_argument(self, descriptor, spec):

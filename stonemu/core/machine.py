@@ -5,12 +5,13 @@ from collections import deque
 from dataclasses import dataclass
 from bisect import bisect_right
 import struct
-import time
 
 import unicorn as u
 from unicorn import arm64_const as a
 
 from ..errors import ArtifactError, ExecutionError
+from ..debugger import ProbeDebugger
+from .backend import UnicornBackend
 
 PAGE = 4096
 MASK64 = (1 << 64) - 1
@@ -27,22 +28,25 @@ class Region:
 
 class Machine:
     def __init__(self, *, max_memory=512 * 1024 * 1024, max_events=200000, trace=False):
-        self.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+        self.backend = UnicornBackend()
         self.regions = []
         self.max_memory, self.max_events, self.trace = max_memory, max_events, trace
         self.events, self.substitutions = [], []
         self.recent = deque(maxlen=64)
         self._region_index = None
         self._reservation_index = None
-        self.callbacks, self.probes = {}, {}
-        self.address_hooks = {}
+        self.callbacks = {}
+        self.debugger = ProbeDebugger()
+        self.debugger.attach(self)
+        self.probes = self.debugger.probes
+        self.address_hooks = self.debugger.address_hooks
         self.failure = None
         self.instructions = 0
         self.last_report = None
         if self.trace:
-            self.uc.hook_add(u.UC_HOOK_CODE, self._code)
-        self.uc.hook_add(u.UC_HOOK_MEM_INVALID, self._invalid)
-        self.uc.hook_add(u.UC_HOOK_INTR, self._interrupt)
+            self.backend.hook_add(u.UC_HOOK_CODE, self._code)
+        self.backend.hook_add(u.UC_HOOK_MEM_INVALID, self._invalid)
+        self.backend.hook_add(u.UC_HOOK_INTR, self._interrupt)
         self.syscall = None
         # Harness addresses, not game offsets. Individual mappings may be moved.
         self.stack = 0x700000000000
@@ -74,7 +78,7 @@ class Machine:
         self.map(self.heap, self.heap_size, 3, "harness.heap")
         self.map(self.tls_region, self.tls_region_size, 3, "harness.tls")
         self.write(self.sentinel, bytes.fromhex("210020d4"), force=True)  # brk #1: return sentinel.
-        self.uc.reg_write(a.UC_ARM64_REG_TPIDR_EL0, self.tls)
+        self.backend.reg_write(a.UC_ARM64_REG_TPIDR_EL0, self.tls)
         # Arm64 bionic TCB/slots: TP-16 slot -2, TP-8 bionic_tls, TP+0 DTV,
         # TP+8 pthread_internal_t, TP+0x28 stack guard. Offset 768 in the
         # pthread_internal_t is errno_value (confirmed by this API 33 libc).
@@ -84,6 +88,10 @@ class Machine:
         self.write(self.tls + 0x28, struct.pack("<Q", 0xF123456789ABCDEF))
         self.write(self.thread + 0x2F8, struct.pack("<Q", self.bionic_tls))
         self.configure_thread(1000)
+
+    @property
+    def uc(self):
+        return self.backend.raw
 
     def configure_thread(self, pid):
         if type(pid) is not int or not 0 <= pid < 1 << 31:
@@ -99,7 +107,7 @@ class Machine:
             raise ArtifactError("machine memory budget exceeded")
         if any(address < r.address + r.size and r.address < address + size for r in self.regions):
             raise ArtifactError(f"overlapping mapping: {label} @{address:#x}")
-        self.uc.mem_map(address, size, permissions)
+        self.backend.mem_map(address, size, permissions)
         self.regions.append(Region(address, size, permissions, label))
         self._region_index = None
 
@@ -205,7 +213,7 @@ class Machine:
         if permissions and sum(region.size for region in updated) + size > self.max_memory:
             raise ExecutionError("machine memory budget exceeded by fixed mmap")
         for first, length in removed:
-            self.uc.mem_unmap(first, length)
+            self.backend.mem_unmap(first, length)
         self.regions = sorted(updated, key=lambda r: r.address)
         self._region_index = None
         self.flush()
@@ -228,7 +236,7 @@ class Machine:
                     bits = permissions if first >= address and last <= end else region.permissions
                     updated.append(Region(first, last - first, bits, region.label))
         updated.sort(key=lambda r: r.address)
-        self.uc.mem_protect(address, size, permissions)
+        self.backend.mem_protect(address, size, permissions)
         self.regions = updated
         self._region_index = None
         self.flush()
@@ -280,7 +288,7 @@ class Machine:
                 updated.append(Region(last, stop - last, region.permissions, region.label))
             unmapped.append((first, last - first))
         for first, length in unmapped:
-            self.uc.mem_unmap(first, length)
+            self.backend.mem_unmap(first, length)
         self.regions = sorted(updated, key=lambda r: r.address)
         self._region_index = None
         self.flush()
@@ -303,7 +311,7 @@ class Machine:
             raise ExecutionError(f"read outside readable mapping: {address:#x}+{size:#x}")
         if not size:
             return b""
-        return bytes(self.uc.mem_read(address, size))
+        return bytes(self.backend.mem_read(address, size))
 
     def write(self, address, data, *, force=False):
         data = bytes(data)
@@ -311,7 +319,7 @@ class Machine:
             raise ExecutionError(f"write outside writable mapping: {address:#x}+{len(data):#x}")
         if not data:
             return
-        self.uc.mem_write(address, data)
+        self.backend.mem_write(address, data)
         if data and self._exec_overlaps(address, address + len(data)):
             self.flush()
 
@@ -324,10 +332,10 @@ class Machine:
     def reg(self, index):
         if not 0 <= index <= 30:
             raise ArtifactError("AArch64 register index outside x0..x30")
-        return self.uc.reg_read(REGISTERS[index])
+        return self.backend.reg_read(REGISTERS[index])
 
     def set_reg(self, index, value):
-        self.uc.reg_write(REGISTERS[index], int(value) & MASK64)
+        self.backend.reg_write(REGISTERS[index], int(value) & MASK64)
 
     def cstr(self, address, limit=1024 * 1024):
         if not address:
@@ -412,7 +420,7 @@ class Machine:
         self.substitutions.append(item)
 
     def flush(self):
-        self.uc.ctl_flush_tb()
+        self.backend.flush_tb()
 
     def stub(self, name, function, *, provenance="ABI model"):
         if self.stub_next >= self.sentinel:
@@ -433,11 +441,11 @@ class Machine:
             if target is not None:
                 if not isinstance(target, int) or not 0 <= target < 1 << 64:
                     raise ArtifactError("tail call target must be an unsigned 64-bit address")
-                machine.uc.reg_write(a.UC_ARM64_REG_PC, target)
+                machine.backend.reg_write(a.UC_ARM64_REG_PC, target)
                 return
             if result is not None:
                 machine.set_reg(0, result)
-            machine.uc.reg_write(a.UC_ARM64_REG_PC, machine.reg(30))
+            machine.backend.reg_write(a.UC_ARM64_REG_PC, machine.reg(30))
 
         self.callbacks[address] = invoke
         self.flush()
@@ -460,7 +468,7 @@ class Machine:
             raise ArtifactError("nested callback argument count limit")
         if stack_pointer is None or not self.contains(stack_pointer, 64, 2) or stack_pointer % 16:
             raise ArtifactError("nested callback stack pointer is not aligned writable memory")
-        saved = self.uc.context_save()
+        saved = self.backend.context_save()
         old_failure, old_instructions = self.failure, self.instructions
         old_report = self.last_report
         event_start = len(self.events)
@@ -468,19 +476,18 @@ class Machine:
         try:
             for index, value in enumerate(args):
                 self.set_reg(index, value)
-            self.uc.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
+            self.backend.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
             self.set_reg(29, stack_pointer)
             self.set_reg(30, self.sentinel)
             self.failure, self.instructions = None, 0
-            start = time.monotonic()
             try:
-                self.uc.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000),
+                self.backend.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000),
                                   count=max_instructions)
             except Exception as error:
                 if self.failure is None:
                     self.failure = (f"{type(error).__name__}: {error} at pc="
-                                    f"{self.uc.reg_read(a.UC_ARM64_REG_PC):#x}")
-            pc = self.uc.reg_read(a.UC_ARM64_REG_PC)
+                                    f"{self.backend.reg_read(a.UC_ARM64_REG_PC):#x}")
+            pc = self.backend.reg_read(a.UC_ARM64_REG_PC)
             returned = pc == self.sentinel and self.failure is None
             if not returned and self.failure is None:
                 self.failure = "instruction budget or timeout reached before return"
@@ -488,12 +495,12 @@ class Machine:
             report = {"ok": returned, "returned": returned, "return_value": hex(result),
                       "entry": hex(address), "pc": hex(pc),
                       "instructions": self.instructions if self.trace else None,
-                      "trace_enabled": self.trace, "seconds": round(time.monotonic() - start, 6),
+                      "trace_enabled": self.trace,
                       "error": self.failure, "events": self.events[event_start:],
                       "substitutions": self.substitutions[substitution_start:],
                       "environment_complete": False, "recent": list(self.recent)}
         finally:
-            self.uc.context_restore(saved)
+            self.backend.context_restore(saved)
             self.failure, self.instructions = old_failure, old_instructions
             self.last_report = old_report
         if not returned:
@@ -505,37 +512,25 @@ class Machine:
             return
         def hook(_uc, pc, _size, _user):
             self._dispatch_address(pc)
-        self.address_hooks[address] = self.uc.hook_add(u.UC_HOOK_CODE, hook, begin=address, end=address)
+        self.address_hooks[address] = self.backend.hook_add(u.UC_HOOK_CODE, hook, begin=address, end=address)
 
     def add_probe(self, address, callback):
-        if not self.contains(address, 4, 4):
-            raise ArtifactError("probe target is not executable")
-        self.probes.setdefault(address, []).append(callback)
-        self._watch(address)
-        self.flush()
+        self.debugger.add_probe(address, callback)
 
     def remove_probe(self, address, callback):
-        self.probes[address].remove(callback)
-        if not self.probes[address]:
-            del self.probes[address]
-            handle = self.address_hooks.pop(address, None)
-            if handle is not None:
-                self.uc.hook_del(handle)
-        self.flush()
+        self.debugger.remove_probe(address, callback)
 
     def stop(self, message):
         self.failure = message
-        self.uc.emu_stop()
+        self.backend.emu_stop()
 
     def _dispatch_address(self, address):
         try:
             if address == self.sentinel:
-                self.uc.emu_stop()
+                self.backend.emu_stop()
                 return
-            for callback in tuple(self.probes.get(address, ())):
-                callback(self, address)
-                if self.failure or self.uc.reg_read(a.UC_ARM64_REG_PC) != address:
-                    return
+            if not self.debugger.dispatch(address):
+                return
             if address in self.callbacks:
                 self.callbacks[address](self)
         except Exception as error:
@@ -587,15 +582,15 @@ class Machine:
             raise ArtifactError("native argument count limit")
         for index in range(31):
             self.set_reg(index, 0)
-        self.uc.reg_write(a.UC_ARM64_REG_NZCV, 0)
-        self.uc.reg_write(a.UC_ARM64_REG_FPCR, 0)
-        self.uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
+        self.backend.reg_write(a.UC_ARM64_REG_NZCV, 0)
+        self.backend.reg_write(a.UC_ARM64_REG_FPCR, 0)
+        self.backend.reg_write(a.UC_ARM64_REG_FPSR, 0)
         for index in range(32):
-            self.uc.reg_write(getattr(a, "UC_ARM64_REG_Q" + str(index)), 0)
+            self.backend.reg_write(getattr(a, "UC_ARM64_REG_Q" + str(index)), 0)
         sp = self.stack + self.stack_size - 0x10000 if stack_pointer is None else stack_pointer
         if not self.contains(sp, 16, 2) or sp % 16:
             raise ArtifactError("call stack pointer is not aligned writable memory")
-        self.uc.reg_write(a.UC_ARM64_REG_SP, sp)
+        self.backend.reg_write(a.UC_ARM64_REG_SP, sp)
         self.set_reg(29, sp)
         self.set_reg(30, self.sentinel)
         for index, value in enumerate(args):
@@ -604,23 +599,22 @@ class Machine:
             else:
                 self.wq(sp + (index - 8) * 8, value)
         for register, value in (registers or {}).items():
-            self.uc.reg_write(register, value & MASK64)
+            self.backend.reg_write(register, value & MASK64)
         self.failure, self.instructions = None, 0
         self.recent.clear()
-        start = time.monotonic()
         event_start = len(self.events)
         old_max_events = self.max_events
         if event_budget is not None:
             self.max_events = event_start + event_budget
         try:
             try:
-                self.uc.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000), count=max_instructions)
+                self.backend.emu_start(address, self.sentinel, timeout=int(timeout * 1_000_000), count=max_instructions)
             except u.UcError as error:
                 if self.failure is None:
                     self.failure = str(error)
         finally:
             self.max_events = old_max_events
-        pc = self.uc.reg_read(a.UC_ARM64_REG_PC)
+        pc = self.backend.reg_read(a.UC_ARM64_REG_PC)
         returned = pc == self.sentinel and self.failure is None
         if not returned and self.failure is None:
             self.failure = "instruction budget or timeout reached before return"
@@ -628,7 +622,7 @@ class Machine:
                   "entry": hex(address), "pc": hex(pc),
                   "instructions": self.instructions if self.trace else None,
                   "trace_enabled": self.trace,
-                  "seconds": round(time.monotonic() - start, 6), "error": self.failure,
+                  "error": self.failure,
                   "events": self.events[event_start:], "substitutions": list(self.substitutions),
                   "environment_complete": False,
                   "recent": [{"pc": hex(p), "lr": hex(lr)} for p, lr in self.recent]}

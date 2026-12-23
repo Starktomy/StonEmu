@@ -56,6 +56,25 @@ Android 初始化并生成有效签名”的成品**。当前只对一套真实�
 - 一个绑定 ELF 哈希的独立适配文件，包括分发表指针解码和整数探针回归；适配常量与
   回归数据不进入通用核心。
 
+## 稳定接口与严格/兼容模式
+
+核心在 `stonemu/interfaces.py` 暴露可替换的抽象接口：
+
+- `Backend`：CPU、内存、寄存器、执行与 hook；当前默认实现是 `stonemu.core.backend.UnicornBackend`，
+  `Machine` 通过 `machine.backend` 调用，`machine.uc` 仅作为兼容旧调用点的原始 Unicorn 访问属性保留。
+- `VFSProvider`：虚拟文件系统契约；当前由 `stonemu.android.vfs.MemoryVFS` 实现，`Android.vfs` 为实例。
+- `JavaBridge`：声明式 Java/JNI 边界；`stonemu.android.jni.Jni` 实现该接口。
+- `SyscallHandler`：syscall 分派契约；`Android.handle(machine, explicit)` 实现并由 `machine.syscall` 调用。
+- `Profile`：哈希绑定 profile 契约；`stonemu.profile.AdapterProfile` 实现 `load_profile` / `load_adapter`。
+- `Debugger`：探针注册与分派契约；`stonemu.debugger.ProbeDebugger` 实现 `Machine.add_probe/remove_probe`。
+
+环境 JSON 可选 `"mode": "strict"`（默认）或 `"mode": "compat"`。严格模式下未知 syscall、未解析导入、
+未注册 Java 方法或未匹配 Java 条件直接停止；兼容模式只对这些显式运行边界提供可审计回退：
+未知 syscall 返回 `-ENOSYS`（`-38`），未解析导入返回 0，缺失 Java 方法/条件返回类型默认值，
+并分别在 `substitutions` 中记录 `compat-unmodeled-syscall`、`compat-unmodeled-import`、
+`compat-java-default`、`compat-java-condition-default`。结构/ABI 错误、非法内存访问和未建模
+JNIEnv slot 在两种模式下仍然停止，不会静默成功。
+
 ## 安装与检查
 
 运行环境：Python **3.10+**；本机运行验证使用 Python 3.10.5、Unicorn 2.1.4、
@@ -279,7 +298,10 @@ py -3.10 -m stonemu native 'workspace/build-a' --symbol exported_function `
 
 通用测试覆盖 ELF 布局/基址、多库、APS2/RELR、TLS/IFUNC、非法访问、TB 刷新、
 printf FP、VFS 目录/目录类 syscall、JNI 字段/异常/声明式模型/`call_native`、延迟线程、
-快照、CLI 和工件篡改。合成 ELF 由测试直接构造，不需要交叉编译器或私有工件。
+快照、CLI、工件篡改、接口契约、严格/兼容模式，以及“同一合成 ELF 连续两次独立运行后
+输出字节、全部映射内存字节和规范化机器报告字节完全一致”的确定性回归。报告不再包含
+宿主 wall-clock 计时字段，因此可直接比较序列化后的报告字节。合成 ELF 由测试直接构造，
+不需要交叉编译器或私有工件。
 
 在完整的真实依赖链验证中，可以在合成环境 + 声明式 Java 边界下执行构造函数、
 `JNI_OnLoad` 和公开 native 命令；返回结果仍是该声明式边界和合成环境下的 native 输出，
