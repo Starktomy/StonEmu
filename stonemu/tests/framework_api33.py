@@ -36,11 +36,14 @@ PROFILES = {
     "runtime": (*BASE, "libui.so", "libgui.so", "libandroid_runtime.so", *GRAPHICS,
                 *MEDIA, "libbinder_ndk.so", "libbase.so", "libcutils.so"),
 }
+PROFILES["direct"] = (*PROFILES["runtime"], "libandroidfw.so", "libsensor.so", "libminikin.so",
+                      "libnetd_client.so", "libnativedisplay.so")
 ASSET = "_ZN7android20gAssetManagerOffsetsE"
 LAYER = "_ZTVN7android13LayerMetadataE"
 SYMBOLS = (ASSET, LAYER, "xmlFree", "_ZN7android6Region14INVALID_REGIONE",
            "_ZN7android2os22IThermalStatusListener10descriptorE")
-EXPECTED_MODELS = {"sdk": set(SYMBOLS), "basic": {ASSET, LAYER}, "graphics": {ASSET}, "runtime": set()}
+EXPECTED_MODELS = {"sdk": set(SYMBOLS), "basic": {ASSET, LAYER}, "graphics": {ASSET},
+                   "runtime": set(), "direct": set()}
 
 
 class CountingBackend(UnicornBackend):
@@ -51,12 +54,12 @@ class CountingBackend(UnicornBackend):
         super().flush_tb()
 
 
-def measure(workspace, profile):
+def measure(workspace, profile, environment, max_instructions):
     backend = CountingBackend()
-    machine, _, loader = workspace.build(backend=backend)
+    machine, _, loader = workspace.build(backend=backend, environment=environment)
     backend.flushes = 0
     start = time.perf_counter()
-    loader.initialize("primary")
+    loader.initialize("primary", max_instructions=max_instructions)
     elapsed = time.perf_counter() - start
     providers = {b["name"]: b["provider"] for b in loader.bindings
                  if b["image"] == "primary" and b["name"] in SYMBOLS}
@@ -70,9 +73,10 @@ def measure(workspace, profile):
     asset_field = None
     if providers.get(ASSET) in loader.images:
         asset_field = hex(machine.rq(loader.images[providers[ASSET]].address(ASSET)))
-    expected_moves = [("0x1000", "0x2000"), ("0x2000", "0x4000")] if profile in ("graphics", "runtime") else []
+    expected_moves = [] if profile in ("sdk", "basic") else [("0x1000", "0x2000"), ("0x2000", "0x4000")]
     ok = (all(i.initialized for i in loader.images.values()) and set(providers) == set(SYMBOLS)
           and models == EXPECTED_MODELS[profile] and not machine.event_overflow
+          and (profile != "direct" or not primary)
           and [(row["old_length"], row["new_length"]) for row in moves] == expected_moves
           and all(row["result"] == row["address"] for row in moves))
     return dict(ok=ok, seconds=elapsed, constructors=len(loader.initialization_reports),
@@ -85,6 +89,10 @@ def measure(workspace, profile):
 
 def run(profile, lib_dir, repeat):
     deps = [lib_dir / name for name in PROFILES[profile]]
+    # A local test fixture for libnetd_client and the larger libandroidfw constructor.
+    # Leave the SDK, strict property policy and normal per-call budget untouched.
+    environment = {"properties": {"ro.vendor.redirect_socket_calls": "0"}} if profile == "direct" else None
+    max_instructions = 2_000_000 if profile == "direct" else 1_000_000
     with tempfile.TemporaryDirectory() as folder, timer_period(sys.platform == "win32"):
         root = Path(folder) / "work"
         create(root, library_path("libandroid.so"), dependencies=deps)
@@ -93,14 +101,16 @@ def run(profile, lib_dir, repeat):
         results = []
         for _ in range(repeat):
             gc.collect()
-            results.append(measure(workspace, profile))
+            results.append(measure(workspace, profile, environment, max_instructions))
         return dict(ok=all(r["ok"] for r in results), profile=profile, sha256=hashes,
+                    environment=environment, max_instructions=max_instructions,
                     median_seconds=statistics.median(r["seconds"] for r in results), results=results)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=PROFILES, default="sdk")
+    parser.add_argument("--profile", choices=PROFILES, default="sdk",
+                        help="direct uses a synthetic redirect_socket_calls=0 and 2M instructions per constructor")
     parser.add_argument("--lib-dir", type=Path, help="Local directory for the selected optional libraries")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--report", type=Path)
