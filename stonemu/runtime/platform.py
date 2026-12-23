@@ -38,6 +38,21 @@ def resolve_runtime(name, loaded, packages=None):
     extra, matched = select_libraries(path.parent, bundle, loaded, pending, packages)
     platform["libraries"] = matched
     platform["auto_dependencies"] = [key for key, _, _ in extra if key in matched]
+    supplied = {elf.soname for _, _, elf in loaded + extra}
+    if packages:
+        supplied.update(packages.libraries)
+    env = platform["environment"]
+    for row in bundle["libraries"]:
+        dep = row["soname"]
+        if not row.get("auto_load", True) and dep not in supplied and dep in platform["overrides"]:
+            env.setdefault("model_libraries", {})[dep] = platform["overrides"][dep]
+    # Platform data models use SONAMEs. Bind them only to a verified SDK image,
+    # including an explicitly supplied copy under a different workspace key.
+    keys = {elf.soname: key for key, _, elf in loaded + extra if matched.get(elf.soname) == elf.sha256}
+    if "data_symbol_models" in env:
+        env["data_symbol_models"] = {
+            name: dict(spec, image=keys[spec["image"]])
+            for name, spec in env["data_symbol_models"].items() if spec["image"] in keys}
     platform["overrides"] = {dep: symbols for dep, symbols in platform["overrides"].items() if dep in matched}
     platform["runtime_library_patches"] = [
         row for row in platform["runtime_library_patches"] if row["soname"] in matched]
@@ -52,7 +67,9 @@ def select_libraries(root, bundle, loaded, pending, packages=None, *, strict_elf
     selected = {}
     while pending:
         dep = pending.pop()
-        if dep in provided or dep not in available and dep not in app:
+        if dep in provided:
+            continue
+        if dep not in app and (dep not in available or not available[dep].get("auto_load", True)):
             continue
         if dep in keys:
             raise ArtifactError("explicit dependency filename conflicts with runtime SONAME: " + dep)

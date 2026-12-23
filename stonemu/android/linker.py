@@ -54,7 +54,7 @@ class AndroidLinker:
         if self.packages and name in self.packages.libraries:
             return path in (name, self.packages.libraries[name] + "!/lib/arm64-v8a/" + name)
         return (path in (name, "/system/lib64/" + name, "/apex/com.android.runtime/lib64/bionic/" + name)
-                and any(row["soname"] == name for row in self.catalog["libraries"]))
+                and any(row["soname"] == name and row.get("auto_load", True) for row in self.catalog["libraries"]))
 
     def load(self, name):
         a = self.android
@@ -63,7 +63,7 @@ class AndroidLinker:
         extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], self.packages,
                                          strict_elf=self.strict_elf)
         new = {key for key, _, _ in extra if key in matched}
-        profile = (_platform(ANDROID_API33_SDK, self.catalog) if new
+        profile = (_platform(ANDROID_API33_SDK, self.catalog, replay=True) if new
                    else {"overrides": {}, "runtime_library_patches": []})
         if not extra:
             raise ArtifactError("empty dynamic load")

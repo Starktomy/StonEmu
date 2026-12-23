@@ -36,6 +36,7 @@ def validate_manifest(document):
         if (not isinstance(item, dict) or not isinstance(item.get("soname"), str) or not item["soname"] or
                 not isinstance(item.get("file"), str) or not item["file"] or
                 not isinstance(item.get("sha256"), str) or len(item["sha256"]) != 64 or
+                type(item.get("auto_load", True)) is not bool or
                 type(item.get("size")) is not int or item["size"] < 0):
             raise ArtifactError("invalid runtime library entry")
         name = item["soname"]
@@ -43,6 +44,14 @@ def validate_manifest(document):
                 or item["file"] not in (name, "lib64/" + name)):
             raise ArtifactError("duplicate or unsafe runtime library entry")
         seen.add(item["soname"])
+    archives = document.get("archived_platforms", [])
+    if not isinstance(archives, list):
+        raise ArtifactError("invalid archived platform list")
+    for item in archives:
+        if (not isinstance(item, dict) or not isinstance(item.get("sha256"), str)
+                or len(item["sha256"]) != 64 or any(ch not in "0123456789abcdef" for ch in item["sha256"])
+                or item.get("file") != "platform-" + item["sha256"][:12] + ".json"):
+            raise ArtifactError("invalid archived platform identity")
     return document
 
 
@@ -79,6 +88,10 @@ def _validate_platform(profile, hashes):
             or not isinstance(env.get("single_thread"), bool) or not isinstance(env.get("directories"), list)
             or not all(isinstance(path, str) for path in env["directories"])):
         raise ArtifactError("invalid Android platform environment")
+    data_models = env.get("data_symbol_models", {})
+    if not isinstance(data_models, dict) or any(
+            not isinstance(spec, dict) or not isinstance(spec.get("image"), str) for spec in data_models.values()):
+        raise ArtifactError("invalid SDK data symbol models")
     props = profile.get("build_properties")
     if (not isinstance(props, dict) or props.get("ro.build.version.sdk") != str(profile["api_level"])
             or props.get("ro.product.cpu.abi") != profile["abi"]
@@ -94,8 +107,18 @@ def _validate_platform(profile, hashes):
             raise ArtifactError("platform patch does not match runtime manifest: " + patch["soname"])
 
 
-def _platform(root, document):
-    data = _resource(root, document.get("platform"), "platform.json")
+def _platform(root, document, *, replay=False):
+    record = document.get("platform")
+    filename = "platform.json"
+    # Dynamic loads from existing workspaces still require their exact pinned profile.
+    if replay and isinstance(record, dict) and record.get("file") == filename:
+        sha = record.get("sha256")
+        if isinstance(sha, str) and len(sha) == 64 and all(ch in "0123456789abcdef" for ch in sha):
+            archive = "platform-" + sha[:12] + ".json"
+            if (root / archive).is_file():
+                filename = archive
+                record = dict(record, file=archive)
+    data = _resource(root, record, filename)
     profile = parse_json(data, "platform.json")
     if not isinstance(profile, dict):
         raise ArtifactError("invalid Android platform profile")
@@ -121,6 +144,8 @@ def verify_bundle(path=ANDROID_API33_MANIFEST):
     if "platform" in document or "build_properties" in document or any(
             item["file"].startswith("lib64/") for item in document["libraries"]):
         _platform(root, document)
+        for record in document.get("archived_platforms", []):
+            _resource(root, record, record["file"])
         _resource(root, document.get("tzdata"), TZDATA)
     for item in document["libraries"]:
         _verified_elf(root, item)

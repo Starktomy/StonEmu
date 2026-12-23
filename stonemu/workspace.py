@@ -237,6 +237,9 @@ class Workspace:
             from .android.assets import Assets
             android.assets = Assets(android, self.packages)
             android.assets.install()
+            if self.platform and "libandroid.so" in self.platform["libraries"]:
+                android.runtime_import_overrides = android.runtime_import_overrides.union(
+                    android.model_libraries.get("libandroid.so", ()))
         loader = Loader(machine, android)
         android.loader = loader
         with machine.batch_updates():

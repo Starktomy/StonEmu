@@ -3,6 +3,7 @@
 StonEMU uses the following arm64-v8a Android API 33 libraries in `lib64/`
 as platform dependencies for new workspaces.
 
+The original StonEMU API 33 bundle contains these libraries.
 - `libc.so`
 - `libm.so`
 - `libdl.so`
@@ -11,10 +12,25 @@ as platform dependencies for new workspaces.
 - `libc++.so`
 - `liblog.so`
 
+The following files were supplied from `/system/lib64` on an Android 13
+(API 33, arm64-v8a) cloud device. Their SHA256 digests are in `manifest.json`.
+- `libEGL.so`
+- `libGLESv2.so`
+- `libGLESv3.so`
+- `libnativewindow.so`
+- `libvulkan.so`
+- `libsqlite.so`
+- `libandroid.so`
+
+The graphics and SQLite libraries load on demand. The bundled `libandroid.so`
+requires explicit selection. Its six zero-filled data placeholders allow
+relocation, but initialization needs additional framework libraries. See
+[Android platform limitations](../../../docs/android-platform.md).
+
 The versioned resource layout follows the
 [unidbg Android resource tree](https://github.com/zhkl0228/unidbg/tree/master/unidbg-android/src/main/resources/android).
-The libraries are the original StonEMU API 33 artifacts. StonEMU supplies
-`platform.json` and a synthetic `system/build.prop` for its own Android model.
+StonEMU supplies `platform.json` and a synthetic `system/build.prop`.
+The previous platform profile is retained for workspaces that pin its digest.
 `manifest.json` records paths, byte sizes, SHA256 digests and ELF SONAMEs.
 Workspace creation verifies selected resources. Run `stonemu doctor` to check the entire bundle.
 

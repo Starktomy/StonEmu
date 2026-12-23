@@ -8,7 +8,9 @@ from stonemu.errors import ArtifactError
 from stonemu.io import digest, load_json
 from stonemu.runtime import ANDROID_API33_SDK, library_path, library_paths, load_manifest, verify_bundle
 
-EXPECTED = {"libc.so", "libm.so", "libdl.so", "ld-android.so", "libz.so", "libc++.so", "liblog.so"}
+EXPECTED = {"libc.so", "libm.so", "libdl.so", "ld-android.so", "libz.so", "libc++.so", "liblog.so",
+            "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libnativewindow.so", "libvulkan.so",
+            "libsqlite.so", "libandroid.so"}
 
 
 class RuntimeBundleTests(unittest.TestCase):
@@ -17,6 +19,8 @@ class RuntimeBundleTests(unittest.TestCase):
         self.assertEqual(document["api_level"], 33)
         self.assertEqual(document["abi"], "arm64-v8a")
         self.assertEqual({item["soname"] for item in document["libraries"]}, EXPECTED)
+        self.assertEqual([row["soname"] for row in document["libraries"] if not row.get("auto_load", True)],
+                         ["libandroid.so"])
         paths = library_paths()
         self.assertEqual(set(paths), EXPECTED)
         for soname, path in paths.items():

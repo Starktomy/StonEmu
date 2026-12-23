@@ -22,7 +22,64 @@
       "persist.sys.timezone": "UTC",
       "libc.debug.malloc.options": "",
       "libc.debug.hooks.enable": "",
-      "heapprofd.enable": ""
+      "heapprofd.enable": "",
+      "ro.arch": "arm64-v8a",
+      "ro.build.version.sdk": "33",
+      "ro.build.version.release": "13",
+      "ro.build.version.codename": "REL",
+      "ro.product.cpu.abi": "arm64-v8a",
+      "ro.product.cpu.abilist": "arm64-v8a",
+      "ro.product.cpu.abilist32": "",
+      "ro.product.cpu.abilist64": "arm64-v8a",
+      "ro.product.model": "Android SDK built for arm64",
+      "ro.product.manufacturer": "Google",
+      "ro.product.brand": "Android",
+      "ro.product.device": "generic_arm64",
+      "ro.product.board": "generic_arm64",
+      "ro.product.first_api_level": "33",
+      "ro.hardware": "ranchu",
+      "ro.secure": "1",
+      "ro.debuggable": "0",
+      "ro.build.type": "user",
+      "ro.build.tags": "release-keys"
+    },
+    "data_symbol_models": {
+      "_ZN7android12IUidObserver10descriptorE": {
+        "size": 8,
+        "image": "libandroid.so",
+        "provider": "libactivitymanager_aidl.so",
+        "source": "libandroid.so strong data symbol from missing framework dependency; explicit zero-filled placeholder"
+      },
+      "_ZN7android20gAssetManagerOffsetsE": {
+        "size": 8,
+        "image": "libandroid.so",
+        "provider": "libandroid_runtime.so",
+        "source": "libandroid.so strong data symbol from missing framework dependency; explicit zero-filled placeholder"
+      },
+      "_ZN7android2os22IThermalStatusListener10descriptorE": {
+        "size": 8,
+        "image": "libandroid.so",
+        "provider": "libpowermanager.so",
+        "source": "libandroid.so strong data symbol from missing framework dependency; explicit zero-filled placeholder"
+      },
+      "_ZN7android6Region14INVALID_REGIONE": {
+        "size": 104,
+        "image": "libandroid.so",
+        "provider": "libui.so",
+        "source": "libandroid.so strong data symbol from missing framework dependency; explicit zero-filled placeholder"
+      },
+      "_ZTVN7android13LayerMetadataE": {
+        "size": 56,
+        "image": "libandroid.so",
+        "provider": "libgui.so",
+        "source": "libandroid.so strong data symbol from missing framework dependency; explicit zero-filled placeholder"
+      },
+      "xmlFree": {
+        "size": 8,
+        "image": "libandroid.so",
+        "provider": "libxml2.so",
+        "source": "libandroid.so strong data symbol from missing framework dependency; explicit zero-filled placeholder"
+      }
     },
     "ifunc_hwcap": 0,
     "ifunc_hwcap2": 0,
@@ -32,9 +89,25 @@
     "libc.so": [
       "free",
       "pthread_create",
+      "pthread_join",
+      "pthread_detach",
       "__system_property_get",
       "__system_property_find",
       "__system_property_read"
+    ],
+    "libandroid.so": [
+      "ALooper_prepare",
+      "ALooper_acquire",
+      "ALooper_release",
+      "ALooper_pollOnce",
+      "ASensorManager_getInstance",
+      "ASensorManager_getDefaultSensor",
+      "ASensorManager_createEventQueue",
+      "ASensorManager_destroyEventQueue",
+      "ASensorEventQueue_enableSensor",
+      "ASensorEventQueue_disableSensor",
+      "ASensorEventQueue_setEventRate",
+      "ASensorEventQueue_getEvents"
     ],
     "ld-android.so": [
       "__loader_shared_globals",

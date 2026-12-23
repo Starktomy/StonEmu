@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from stonemu.batch import timer_period
-from stonemu.errors import ArtifactError
+from stonemu.errors import ArtifactError, ExecutionError, Unsupported
 from stonemu.io import digest, load_json
 from stonemu.runtime import ANDROID_API33_SDK, library_path, library_paths
 from stonemu.workspace import Workspace, create
@@ -29,7 +29,8 @@ class AndroidPlatformTests(unittest.TestCase):
                                      "android_get_device_api_level"])
         self.source.write_bytes(raw)
         doc = create(self.work, self.source)
-        self.assertEqual(doc["runtime"]["auto_dependencies"], list(library_paths()))
+        self.assertEqual(doc["runtime"]["auto_dependencies"],
+                         ["libc.so", "libm.so", "libdl.so", "ld-android.so", "libz.so", "libc++.so", "liblog.so"])
         with timer_period(sys.platform == "win32"):
             machine, android, loader = Workspace(self.work).build()
             self.assertEqual([dep["needed"] for dep in loader.missing_dependencies], ["libapp.so"])
@@ -49,7 +50,8 @@ class AndroidPlatformTests(unittest.TestCase):
             self.assertTrue(machine.call(machine.rq(got + 24), [machine.alloc(b"libz.so\0"), 2]))
             self.assertEqual(loader.resolve("android_get_device_api_level")[1], "libc.so")
             self.assertEqual(machine.call(machine.rq(got + 32)), 33)
-        for name, path in library_paths().items():
+        for name in doc["runtime"]["auto_dependencies"]:
+            path = library_paths()[name]
             self.assertEqual(android.files["/system/lib64/" + name]["content"], path.read_bytes())
 
     def test_bionic_property_area_and_iana_timezone(self):
@@ -72,6 +74,77 @@ class AndroidPlatformTests(unittest.TestCase):
         (self.work / "apex/com.android.tzdata/etc/tz/tzdata").write_bytes(b"bad")
         with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
             Workspace(self.work)
+
+    def test_libandroid_defaults_to_models_for_startup_and_dlopen(self):
+        raw, at = elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])
+        self.source.write_bytes(raw)
+        doc = create(self.work, self.source)
+        self.assertEqual(doc["runtime"]["auto_dependencies"], [])
+        m, android, loader = Workspace(self.work).build()
+        loader.initialize("primary")
+        self.assertFalse(android.data_symbol_models)
+        got = loader.images["primary"].base + at["got"]
+        self.assertEqual(m.rq(got), android.resolve("ALooper_prepare"))
+        self.assertTrue(m.call(m.rq(got), [1]))
+        handle = m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
+        self.assertTrue(handle)
+        addr = m.call(android.resolve("dlsym"), [handle, m.alloc(b"ALooper_prepare\0")])
+        self.assertEqual(addr, m.rq(got))
+        self.assertNotIn("libandroid.so", loader.images)
+
+    def test_libandroid_platform_models_do_not_apply_to_another_build(self):
+        self.source.write_bytes(elf_image(needed=["libandroid.so"])[0])
+        other = self.root / "libandroid.so"
+        raw, _ = elf_image(soname="libandroid.so", imports=["xmlFree"], export="ALooper_prepare")
+        changed = bytearray(raw)
+        struct.pack_into("<B", changed, 0x1A00 + 24 + 4, 0x11)  # STB_GLOBAL | STT_OBJECT
+        other.write_bytes(changed)
+        create(self.work, self.source, dependencies=[other])
+        work = Workspace(self.work)
+        self.assertNotIn("libandroid.so", work.platform["overrides"])
+        self.assertFalse(work.platform["environment"]["data_symbol_models"])
+        with self.assertRaisesRegex(Unsupported, "data symbol: xmlFree"):
+            work.build()
+
+    def test_bundled_libandroid_loads_with_explicit_data_symbol_models(self):
+        source = self.root / "main-libandroid.so"
+        source.write_bytes(elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])[0])
+        work = self.root / "work-libandroid"
+        renamed = self.root / "explicit.so"
+        shutil.copyfile(library_path("libandroid.so"), renamed)
+        doc = create(work, source, dependencies=[renamed])
+        self.assertIn("explicit.so", [row["key"] for row in doc["images"]])
+        with timer_period(sys.platform == "win32"):
+            machine, android, loader = Workspace(work).build()
+            self.assertIn("explicit.so", loader.images)
+            with self.assertRaisesRegex(ExecutionError, "unmodeled import: .*ActivityManager"):
+                loader.initialize("primary")
+        modeled = [item for item in machine.substitutions if item["kind"] == "data-symbol-model"]
+        self.assertEqual(len(modeled), 6)
+        self.assertTrue(all(item["image"] == "explicit.so" for item in modeled))
+        self.assertEqual(sum(item["size"] for item in modeled), 8 + 8 + 8 + 104 + 56 + 8)
+        self.assertTrue(any(item["needed"] == "libhwui.so" for item in loader.missing_dependencies))
+        self.assertIn("ALooper_prepare", android.runtime_import_overrides)
+
+    def test_bundled_ndk_graphics_and_sqlite_libraries_load(self):
+        for target in ("libEGL.so", "libGLESv2.so", "libGLESv3.so", "libnativewindow.so",
+                       "libvulkan.so", "libsqlite.so"):
+            with self.subTest(target=target), timer_period(sys.platform == "win32"):
+                source = self.root / ("main-" + target + ".so")
+                source.write_bytes(elf_image(needed=[target])[0])
+                work = self.root / ("work-" + target)
+                doc = create(work, source)
+                self.assertIn(target, [row["key"] for row in doc["images"]])
+                machine, android, loader = Workspace(work).build()
+                loader.initialize("primary")
+                self.assertTrue(loader.images[target].initialized)
+                if target == "libsqlite.so":
+                    version = machine.call(loader.images[target].address("sqlite3_libversion"))
+                    self.assertEqual(machine.cstr(version), b"3.32.2")
+                self.assertIn(target, loader.images)
+                self.assertEqual(android.files["/system/lib64/" + target]["content"],
+                                 library_path(target).read_bytes())
+                self.assertNotIn(target, [row["needed"] for row in loader.missing_dependencies])
 
     def test_explicit_soname_precedes_sdk_and_its_dependencies_are_resolved(self):
         self.source.write_bytes(elf_image(needed=["libc.so"], imports=["custom"])[0])
@@ -125,6 +198,8 @@ class AndroidPlatformTests(unittest.TestCase):
         self.assertEqual((android.auxv[6], android.auxv[17]), (8192, 100))
         self.assertTrue({"/dev", "/proc", "/system/lib64", "/data/app"} <= android.directories)
         self.assertEqual(android.props["ro.build.version.sdk"], "33")
+        self.assertEqual(android.props["ro.arch"], "arm64-v8a")
+        self.assertEqual(android.props["ro.product.cpu.abi"], "arm64-v8a")
         self.assertEqual(android.missing_property, "error")
         self.assertIn(b"ro.build.version.release=test\n", android.files["/system/build.prop"]["content"])
         self.assertEqual(android.files["/system/lib64/libdl.so"]["content"], b"explicit")

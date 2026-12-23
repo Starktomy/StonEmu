@@ -103,6 +103,15 @@ class DynamicLinkerTests(unittest.TestCase):
         self.assertTrue(loader.images["libc++.so"].initialized)
         self.assertFalse(self.a.linker.pending)
 
+    def test_old_sdk_catalog_still_replays_its_pinned_platform(self):
+        from stonemu.runtime import load_manifest
+        self.build()
+        archive = load_manifest()["archived_platforms"][0]
+        self.a.linker.catalog["platform"] = dict(archive, file="platform.json")
+        self.a.linker.catalog["libraries"] = self.a.linker.catalog["libraries"][:7]
+        self.assertTrue(self.m.call(self.open, [self.name, 2]))
+        self.assertEqual(self.loader.resolve("pthread_join")[1], "android-model")
+
     def test_no_unverified_dynamic_libraries(self):
         self.build()
         root = self.root / "sdk"

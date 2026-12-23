@@ -4,8 +4,8 @@
   "abi": "arm64-v8a",
   "platform": {
     "file": "platform.json",
-    "sha256": "0b1ae74cc301a64e93d9d7477e96210064eae1b08c62c05ffc7f2394f03bcffc",
-    "size": 4920
+    "sha256": "12f5bc0c183151d90f47567bc23c4860f9d9ef98b941c10bbb79a6bc5a2ce667",
+    "size": 7789
   },
   "source": "API 33 arm64-v8a workspace artifacts; exact hashes are part of the runtime bundle contract",
   "libraries": [
@@ -50,6 +50,49 @@
       "file": "lib64/liblog.so",
       "sha256": "0b74a7a60ff75e3117613127af699c260b76d1a49d8df69af25d711d44964ed6",
       "size": 66496
+    },
+    {
+      "soname": "libEGL.so",
+      "file": "lib64/libEGL.so",
+      "sha256": "eecc040678aff6eef7aae6e2337d89b988208107b9b520235aecfa4022ef0f61",
+      "size": 207600
+    },
+    {
+      "soname": "libGLESv2.so",
+      "file": "lib64/libGLESv2.so",
+      "sha256": "45ae91b4cca7fbe246a98f8ea2d29ceb59922dc40b1048bfb8142d36436c68e4",
+      "size": 109520
+    },
+    {
+      "soname": "libGLESv3.so",
+      "file": "lib64/libGLESv3.so",
+      "sha256": "002334c1fa0e614d8eae538726ca7b797b8a1acc26fb7b123f1907c319699e23",
+      "size": 109520
+    },
+    {
+      "soname": "libnativewindow.so",
+      "file": "lib64/libnativewindow.so",
+      "sha256": "8d05b022796ffe077978fee89a244c15f0f3062ef488b4cb5cb615febc6356b3",
+      "size": 31880
+    },
+    {
+      "soname": "libvulkan.so",
+      "file": "lib64/libvulkan.so",
+      "sha256": "141bda2fef966430e776ce857dca46c94f0e920da9bfb1be42da0da8102db146",
+      "size": 189456
+    },
+    {
+      "soname": "libsqlite.so",
+      "file": "lib64/libsqlite.so",
+      "sha256": "67f20a077ad71634e07b71019ab439dd12b2bd64d541e32b4c6ae0497cc9c8aa",
+      "size": 1166360
+    },
+    {
+      "soname": "libandroid.so",
+      "file": "lib64/libandroid.so",
+      "sha256": "9739faf8d8d8bf1890e416c12568df81b97ed4d5f68147e9dac9e6539a433ba7",
+      "size": 186368,
+      "auto_load": false
     }
   ],
   "build_properties": {
@@ -61,5 +104,12 @@
     "file": "apex/com.android.tzdata/etc/tz/tzdata",
     "sha256": "e59a68844f61767bf36d8ddadf9286f1f73306ed8db0eff1253968ebbd45854c",
     "size": 481827
-  }
+  },
+  "archived_platforms": [
+    {
+      "file": "platform-0b1ae74cc301.json",
+      "sha256": "0b1ae74cc301a64e93d9d7477e96210064eae1b08c62c05ffc7f2394f03bcffc",
+      "size": 4920
+    }
+  ]
 }

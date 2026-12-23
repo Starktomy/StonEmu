@@ -61,7 +61,13 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 
 ### 系统依赖与工作区
 
-`init` 递归解析 ELF 的 `DT_NEEDED`，按 SONAME 优先使用已提供的镜像，再查找 APK，最后从 SDK 补齐系统库。内置库包括 `libc.so`、`libm.so`、`libdl.so`、`ld-android.so`、`libz.so`、`libc++.so` 和 `liblog.so`。
+`init` 递归解析 ELF 的 `DT_NEEDED`，按 SONAME 优先使用已提供的镜像，再查找 APK，最后从 SDK 按需加载系统库。
+
+| API 33 资源 | 加载方式 |
+|---|---|
+| `libc.so`、`libm.so`、`libdl.so`、`ld-android.so`、`libz.so`、`libc++.so`、`liblog.so` | 按需加载 |
+| `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、`libnativewindow.so`、`libvulkan.so`、`libsqlite.so` | 按需加载。部分框架依赖缺失，未提供 GPU 驱动 |
+| `libandroid.so` | 默认使用 StonEMU 的 Looper、传感器和 APK 资源模型。真实 ELF 可用 `--dependency` 显式加载，完整初始化仍需框架库 |
 
 工作区保存选中的 ELF、APK、时区数据及平台配置，并在重新打开时核对大小和 SHA256。运行中的 `dlopen` 还可按需加载未预载的 APK 或 SDK 库。后者需要安装包中与工作区记录的哈希一致的 SDK 文件。
 

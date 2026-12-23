@@ -1,4 +1,4 @@
 stonemu/resources/android/**/lib64/*.so binary
-stonemu/resources/android/**/platform.json text eol=lf
+stonemu/resources/android/**/platform*.json text eol=lf
 stonemu/resources/android/**/system/build.prop text eol=lf
 stonemu/resources/android/**/tzdata binary

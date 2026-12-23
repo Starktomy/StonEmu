@@ -68,6 +68,20 @@ class ApkTests(unittest.TestCase):
         self.assertTrue(m.call(a.resolve("dlopen"), [m.alloc(b"libshort.so\0"), 2]))
         self.assertTrue(loader.images["libshort.so"].elf.dynamic_overrun)
 
+    def test_apk_libandroid_dependency_preserves_asset_imports(self):
+        raw, at = elf_image(soname="libasset.so", needed=["libandroid.so"], imports=["AAssetManager_open"])
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("lib/arm64-v8a/libasset.so", raw)
+        create(self.work, apk=self.base, library="libasset.so")
+        m, android, loader = Workspace(self.work).build()
+        loader.initialize("primary")
+        got = loader.images["primary"].base + at["got"]
+        self.assertEqual(m.rq(got), android.resolve("AAssetManager_open"))
+        handle = m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
+        for symbol in ("AAssetManager_open", "ALooper_prepare"):
+            self.assertEqual(m.call(android.resolve("dlsym"), [handle, m.alloc(symbol.encode() + b"\0")]),
+                             android.resolve(symbol))
+
     def test_jni_assets(self):
         create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
         m, a, loader = Workspace(self.work).build()

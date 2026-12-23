@@ -16,6 +16,21 @@
 6. `RuntimeCheckpoint` 支持在一次装载完成后保存状态。恢复更早的检查点会同时恢复
    镜像集合、符号索引、句柄、内存、日志与资源读取位置。磁盘快照仍要求相同镜像身份和基址。
 
+SDK `lib64/` 还提供 `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、
+`libnativewindow.so`、`libvulkan.so` 和 `libsqlite.so`。离线测试覆盖六个库各自的初始化，
+以及 `sqlite3_libversion()` 返回 `3.32.2`。缺失的框架库会列在 `loader.missing_dependencies`
+中。调用未解析函数时执行停止。当前没有 GPU 驱动，也未验证完整的数据库读写。
+
+SDK 清单将 `libandroid.so` 标为 `auto_load: false`。未提供同名镜像时，静态导入和
+`dlopen` 默认使用 StonEMU 的 `ALooper_*`、`ASensor*` 模型，绑定 APK 后还提供 `AAsset*`。
+可通过 `--dependency stonemu/resources/android/sdk33/lib64/libandroid.so` 研究真实 ELF 的重定位。
+仅当 SONAME 和 SHA256 匹配时，平台才为该 ELF 的 6 个缺失强数据符号分配零填充存储，
+并记录 `data-symbol-model`。读取这些占位值可能改变程序分支。当前 SDK 缺少框架实现，
+执行该库的构造函数会在 `android::ActivityManager` 构造调用处停止。
+
+旧工作区仍使用创建时的库清单和哈希。包内保留上一版平台配置以支持重放。
+要使用新增库和属性，请从原始输入创建新工作区。
+
 ## 文件与设备
 
 | 路径 | 来源或行为 |
@@ -32,6 +47,10 @@
 | `/dev/ashmem` | 支持设置和查询名称、大小、保护掩码、页范围 pin/unpin 与状态。单个区域最多 64 MiB。Unicorn 的共享映射即时互通，私有映射复制初值。没有跨进程传递或内存压力回收 |
 
 工作区或环境提供的普通文件优先于平台资源。系统属性区由 `properties` 生成。
+SDK 的合成属性包含 `ro.arch=arm64-v8a`、`ro.build.version.sdk=33`、
+`ro.build.version.release=13`、`ro.product.cpu.abi=arm64-v8a`、`ro.product.model`、
+`ro.product.manufacturer`、`ro.build.type=user`、`ro.build.tags=release-keys` 等。
+可用环境文件的 `properties` 覆盖单个属性。
 单独替换 `/system/build.prop` 只会改变文件读取结果。时区示例可保存为 `env.json`，
 执行时指定 `--environment env.json`。
 
