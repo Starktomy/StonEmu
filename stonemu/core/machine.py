@@ -211,27 +211,59 @@ class Machine:
             return item
         return None
 
-    def reserve(self, size, label):
+    def _range_free(self, address, size):
+        end = address + size
+        return (end <= self.mmap_limit and
+                not any(r.address < end and address < r.address + r.size for r in self.regions) and
+                not any(item["address"] < end and address < item["address"] + item["size"]
+                        for item in self.reservations))
+
+    def reserve(self, size, label, *, backing="anonymous"):
         if type(size) is not int or size <= 0 or size % PAGE:
             raise ExecutionError("reservation size must be page aligned")
         address = self.mmap_next
         if address + size > self.mmap_limit:
             raise ExecutionError("mmap virtual address budget exhausted")
-        if (any(address < r.address + r.size and r.address < address + size for r in self.regions) or
-                any(address < item["address"] + item["size"] and item["address"] < address + size for item in self.reservations)):
+        if not self._range_free(address, size):
             raise ExecutionError("mmap reservation collision")
         self.mmap_next = address + size
-        item = {"address": address, "size": size, "label": label}
+        item = {"address": address, "size": size, "label": label, "backing": backing}
         self.reservations.append(item)
         self._reservation_index = None
         return address
 
+    def _release_reservation(self, address, size):
+        """Drop only the specified subrange. A released hole is distinct from PROT_NONE."""
+        item = self._reservation(address, size)
+        if item is None:
+            raise ExecutionError("unmap outside an mmap reservation")
+        start, stop = item["address"], item["address"] + item["size"]
+        end = address + size
+        self.reservations.remove(item)
+        if start < address:
+            self.reservations.append(dict(item, size=address - start))
+        if end < stop:
+            self.reservations.append(dict(item, address=end, size=stop - end))
+        self._reservation_index = None
+
     def mmap_anonymous(self, size, permissions, *, label="mmap"):
+        return self.mmap_new(size, permissions, label, backing="anonymous")
+
+    def mmap_new(self, size, permissions, label, *, backing, shared=None, offset=0):
+        """Allocate a guest mapping. Only untouched anonymous PROT_NONE pages may stay sparse."""
         if permissions & ~7:
             raise ExecutionError("invalid mmap permissions")
-        address = self.reserve(size, label)
-        if permissions:
-            self.protect(address, size, permissions)
+        address = self.reserve(size, label, backing=backing)
+        if backing == "anonymous" and not permissions:
+            return address
+        try:
+            if sum(r.size for r in self.regions) + size > self.max_memory:
+                raise ExecutionError("machine memory budget exceeded by mmap commit")
+            self.map(address, size, permissions, label, shared=shared, offset=offset)
+        except Exception:
+            self._release_reservation(address, size)
+            self.mmap_next = address
+            raise
         return address
 
     def mmap_fixed(self, address, size, permissions, *, label="mmap-fixed"):
@@ -241,8 +273,19 @@ class Machine:
         if (type(address) is not int or type(size) is not int or address <= 0 or size <= 0 or
                 address % PAGE or size % PAGE or address + size >= 1 << 64):
             raise ExecutionError("invalid fixed mmap range")
-        if self._reservation(address, size) is None:
+        item = self._reservation(address, size)
+        if item is None:
             raise ExecutionError("MAP_FIXED outside an mmap reservation")
+        self._clear_pages(address, size, replacement=size if permissions else 0)
+        if item["backing"] != "anonymous":
+            self._release_reservation(address, size)
+            self.reservations.append(dict(address=address, size=size, label=label, backing="anonymous"))
+        if permissions:
+            self.map(address, size, permissions, label)
+        return address
+
+    def _clear_pages(self, address, size, *, replacement=0):
+        """Remove committed spans and shared views, independently of virtual reservations."""
         end = address + size
         updated, removed = [], []
         for region in self.regions:
@@ -256,7 +299,7 @@ class Machine:
                 updated.append(Region(start, first - start, region.permissions, region.label))
             if last < stop:
                 updated.append(Region(last, stop - last, region.permissions, region.label))
-        if permissions and sum(region.size for region in updated) + size > self.max_memory:
+        if replacement and sum(region.size for region in updated) + replacement > self.max_memory:
             raise ExecutionError("machine memory budget exceeded by fixed mmap")
         for first, length in removed:
             self.backend.mem_unmap(first, length)
@@ -264,9 +307,6 @@ class Machine:
         self.regions = sorted(updated, key=lambda r: r.address)
         self._region_index = None
         self.flush()
-        if permissions:
-            self.map(address, size, permissions, label)
-        return address
 
     def _protect_mapped(self, address, size, permissions):
         end = address + size
@@ -345,25 +385,8 @@ class Machine:
             raise ExecutionError("invalid unmap range")
         if self._reservation(address, size) is None:
             raise ExecutionError("unmap outside an mmap reservation")
-        end = address + size
-        updated, unmapped = [], []
-        for region in self.regions:
-            start, stop = region.address, region.address + region.size
-            if stop <= address or start >= end:
-                updated.append(region)
-                continue
-            first, last = max(start, address), min(stop, end)
-            if start < first:
-                updated.append(Region(start, first - start, region.permissions, region.label))
-            if last < stop:
-                updated.append(Region(last, stop - last, region.permissions, region.label))
-            unmapped.append((first, last - first))
-        for first, length in unmapped:
-            self.backend.mem_unmap(first, length)
-        self._remove_shared_views(address, end)
-        self.regions = sorted(updated, key=lambda r: r.address)
-        self._region_index = None
-        self.flush()
+        self._clear_pages(address, size)
+        self._release_reservation(address, size)
 
     def discard_pages(self, address, size):
         """Zero anonymous pages inside an mmap reservation (MADV_DONTNEED semantics)."""

@@ -2073,7 +2073,10 @@ class Android(SyscallHandler):
                 size = (length + 0xFFF) & -0x1000
                 if size > 512 * 1024 * 1024:
                     return -12
-                base = m.mmap_anonymous(size, prot, label="vfs-mmap:" + (path or "?"))
+                try:
+                    base = m.mmap_new(size, prot, "vfs-mmap:" + (path or "?"), backing="vfs")
+                except ExecutionError:
+                    return -12
                 m.write(base, bytes(content[offset:offset + length]).ljust(size, b"\0"), force=True)
                 self.file_mmaps.append({"address": base, "length": length, "size": size,
                                          "path": path, "offset": offset, "fd": fd,

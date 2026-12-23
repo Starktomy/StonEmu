@@ -78,13 +78,11 @@ def mmap(android, area, length, prot, flags, offset):
     name = area["name"].decode(errors="replace")
     label = f"ashmem:{name}@{m.mmap_next:x}"
     try:
-        address = m.reserve(size, label)
+        address = m.mmap_new(size, prot, label, backing="ashmem",
+                             shared=area["data"] if flags == 1 else None, offset=offset)
     except ExecutionError:
         return -12
-    if flags == 1:
-        m.map(address, size, prot, label, shared=area["data"], offset=offset)
-    else:
-        m.map(address, size, prot, label)
+    if flags == 2:
         m.write(address, area["data"][offset:offset + size], force=True)
     m.substitute("ashmem-map", address=hex(address), length=length, shared=flags == 1)
     return address
