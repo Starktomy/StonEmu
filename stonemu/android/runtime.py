@@ -162,6 +162,7 @@ class Android(SyscallHandler):
         self._dl_return_stub = None
         self.jni = None
         self.loader = None
+        self.linker = None
         self._real_free_address = 0
         self._alooper_handles = {}
         self._sensor_manager_handle = None
@@ -1208,7 +1209,8 @@ class Android(SyscallHandler):
                 name = image.elf.name
                 if re.fullmatch(r"[0-9a-f]{64}\.so", name or "") or not name:
                     name = image.elf.soname or image.key
-                name_addr = m.alloc_boundary(("/" + name).encode() + b"\0", "dl_phdr_info:name")
+                path = getattr(image, "guest_path", "/" + name)
+                name_addr = m.alloc_boundary(path.encode() + b"\0", "dl_phdr_info:name")
                 phdr_addr = m.alloc_boundary(phdr_blob, "dl_phdr_info:phdr")
                 info_addr = m.alloc_boundary(bytes(info_size), "dl_phdr_info:struct")
                 info = bytearray(info_size)
@@ -1309,10 +1311,15 @@ class Android(SyscallHandler):
             return 0xD1FF  # RTLD_DEFAULT-like handle for the manifest's global scope.
         for i, image in enumerate(self.loader.images.values()):
             if name in (image.key, image.elf.name, image.elf.soname) or leaf in (image.elf.name, image.elf.soname):
+                if self.linker:
+                    return self.linker.start(self.linker.open_image(image.key))
                 return 0xD100 + i
         for i, library in enumerate(self.model_libraries):
             if name == library or leaf == library:
                 return 0xD200 + i
+        if (self.linker and name in (leaf, "/system/lib64/" + leaf, "/apex/com.android.runtime/lib64/bionic/" + leaf)
+                and self.linker.can_load(leaf) and not m.reg(1) & 4):  # RTLD_NOLOAD
+            return self.linker.start(self.linker.load(leaf))
         self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
         m.substitute("dlopen-missing", name=name, result="NULL")
         return 0
@@ -1335,6 +1342,12 @@ class Android(SyscallHandler):
             self._set_dlerror_text("invalid dlopen handle")
             m.substitute("dlclose", handle=hex(handle), result=-1)
             return self.error(22)
+        if self.linker and 0xD100 <= handle < 0xD100 + len(images):
+            image = images[handle - 0xD100]
+            if not image.references:
+                self._set_dlerror_text("closed dlopen handle")
+                return self.error(22)
+            image.references -= 1
         m.substitute("dlclose", handle=hex(handle), result=0, unloaded=False)
         return 0
 
@@ -1372,7 +1385,7 @@ class Android(SyscallHandler):
                 nearest = item
         symbol = covering or nearest
         if found.key not in self.dladdr_names:
-            self.dladdr_names[found.key] = m.alloc(found.elf.name.encode() + b"\0")
+            self.dladdr_names[found.key] = m.alloc(getattr(found, "guest_path", found.elf.name).encode() + b"\0")
         name_pointer = self.dladdr_names[found.key]
         symbol_name, symbol_address = 0, 0
         if symbol is not None:
@@ -1392,6 +1405,10 @@ class Android(SyscallHandler):
         name = m.cstr(m.reg(1)).decode()
         handle = m.reg(0)
         if handle in (0, 0xD1FF):
+            if self.linker and name not in self.loader.runtime_first:
+                provider = self.loader._find_provider(name)
+                if provider and provider[1].info & 15 == 10:
+                    return self.linker.start(self.loader.ifunc_steps(*provider))
             address, _ = self.loader.resolve(name)
         elif handle == (1 << 64) - 1:
             raise Unsupported("dlsym RTLD_NEXT scope")
@@ -1404,6 +1421,9 @@ class Android(SyscallHandler):
             if not 0 <= index < len(images):
                 raise ExecutionError("invalid dlopen handle")
             image = images[index]
+            if self.linker and not image.references:
+                self._set_dlerror_text("closed dlopen handle")
+                return 0
             if name in self.loader.runtime_first:
                 address = self.resolve(name)
             else:
@@ -1413,6 +1433,8 @@ class Android(SyscallHandler):
                 if symbol is None:
                     address = None
                 elif symbol.info & 15 == 10:
+                    if self.linker:
+                        return self.linker.start(self.loader.ifunc_steps(image, symbol))
                     address = self.loader.resolve_ifunc(image, symbol)
                 elif symbol.info & 15 == 6:
                     raise Unsupported("dlsym TLS symbol needs explicit TLS resolution: " + name)

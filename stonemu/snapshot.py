@@ -28,6 +28,10 @@ class RuntimeCheckpoint:
         owners = [m, loader, *loader.images.values()]
         if runtime is not None:
             owners.extend([runtime, runtime.vfs, runtime.jni, getattr(runtime, "runtime_hooks", None)])
+            if getattr(runtime, "linker", None):
+                if runtime.linker.pending:
+                    raise ArtifactError("cannot checkpoint an incomplete dynamic load")
+                owners.append(runtime.linker)
         self._owners = [owner for owner in owners if owner is not None]
         # Bound methods/closures always refer to these same instances. Copy the
         # data as one graph so descriptors, shared mappings and VFS files stay aliased.

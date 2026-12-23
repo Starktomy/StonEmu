@@ -1,0 +1,85 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from stonemu.batch import timer_period
+from stonemu.errors import ExecutionError
+from stonemu.snapshot import RuntimeCheckpoint
+from stonemu.workspace import create, Workspace
+from .fixtures import elf_image
+
+
+class DynamicLinkerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.so = self.root / "main.so"
+        self.work = self.root / "workspace"
+        timer = timer_period(sys.platform == "win32")
+        timer.__enter__()
+        self.addCleanup(timer.__exit__, None, None, None)
+
+    def build(self, needed=(), runtime="api33"):
+        raw, at = elf_image(needed=needed, imports=["dlopen", "dlsym", "dlclose"])
+        self.so.write_bytes(raw)
+        create(self.work, self.so, runtime=runtime)
+        self.m, self.a, self.loader = Workspace(self.work).build()
+        self.loader.initialize("primary")
+        got = self.loader.images["primary"].base + at["got"]
+        self.open, self.sym, self.close = [self.m.rq(got + i * 8) for i in range(3)]
+        self.name = self.m.alloc(b"libz.so\0")
+
+    def test_cold_load_and_restore(self):
+        self.build()
+        m, loader = self.m, self.loader
+        checkpoint = RuntimeCheckpoint(loader)
+        self.assertEqual(m.call(self.open, [self.name, 6]), 0)
+        for _ in range(2):
+            handle = m.call(self.open, [self.name, 2])
+            self.assertTrue(handle)
+            self.assertEqual(len(loader.images), 6)
+            self.assertTrue(all(i.initialized for i in loader.images.values()))
+            self.assertIsNotNone(loader.images["libc.so"].tls_offset)
+            self.assertTrue(loader.ifunc_cache)
+            self.assertIn("/system/lib64/libz.so", self.a.files)
+            sym = m.call(self.sym, [handle, m.alloc(b"zlibVersion\0")])
+            self.assertEqual(m.cstr(m.call(sym)), b"1.2.11")
+            checkpoint.restore()
+            self.assertEqual(list(loader.images), ["primary"])
+            self.assertNotIn("libz.so", loader._symbol_index)
+            self.assertNotIn("/system/lib64/libz.so", self.a.files)
+
+    def test_real_libdl_no_double_relocation_or_initialization(self):
+        self.build(["libc.so"])
+        m, loader = self.m, self.loader
+        libc = loader.images["libc.so"]
+        handle = m.call(self.open, [self.name, 2])
+        counts = len(loader.bindings), len(loader.initialization_reports)
+        self.assertEqual(m.call(self.open, [self.name, 2]), handle)
+        self.assertEqual(counts, (len(loader.bindings), len(loader.initialization_reports)))
+        self.assertIs(loader.images["libc.so"], libc)
+        self.assertEqual(m.call(self.close, [handle]), 0)
+        self.assertEqual(loader.images["libz.so"].references, 1)
+        self.assertEqual(m.call(self.close, [handle]), 0)
+        self.assertEqual(m.call(self.sym, [handle, m.alloc(b"zlibVersion\0")]), 0)
+        self.assertEqual(m.call(self.open, [m.alloc(b"libunknown.so\0"), 2]), 0)
+        self.assertTrue(m.call(self.open, [m.alloc(b"/system/lib64/liblog.so\0"), 2]))
+        self.assertTrue(loader.images["libc++.so"].initialized)
+        self.assertFalse(self.a.linker.pending)
+
+    def test_no_unverified_dynamic_libraries(self):
+        self.build()
+        root = self.root / "sdk"
+        (root / "lib64").mkdir(parents=True)
+        (root / "lib64/libz.so").write_bytes(b"bad")
+        with patch("stonemu.android.linker.ANDROID_API33_SDK", root):
+            with self.assertRaisesRegex(ExecutionError, "identity mismatch"):
+                self.m.call(self.open, [self.name, 2])
+        self.assertEqual(list(self.loader.images), ["primary"])
+
+    def test_opt_out(self):
+        self.build(runtime="none")
+        self.assertEqual(self.m.call(self.open, [self.name, 2]), 0)

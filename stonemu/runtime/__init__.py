@@ -20,6 +20,10 @@ def load_manifest(path=ANDROID_API33_MANIFEST):
         document = load_json(path)
     except (OSError, ValueError) as error:
         raise ArtifactError("cannot read runtime manifest: " + str(path)) from error
+    return validate_manifest(document)
+
+
+def validate_manifest(document):
     if not isinstance(document, dict) or document.get("schema") != 1:
         raise ArtifactError("unsupported runtime manifest")
     if document.get("api_level") != 33 or document.get("abi") != "arm64-v8a":

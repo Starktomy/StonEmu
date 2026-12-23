@@ -1,0 +1,84 @@
+"""Incremental guest linking with constructor and IFUNC calls on the active guest stack."""
+from __future__ import annotations
+
+from ..errors import ArtifactError, ExecutionError
+from ..runtime import ANDROID_API33_SDK, _platform
+from ..runtime.platform import select_libraries
+from ..runtime_patches import apply_library_patches
+
+
+class AndroidLinker:
+    def __init__(self, android, catalog):
+        self.android = android
+        self.catalog = catalog
+        self.pending = []
+        self.resume_stub = None
+
+    def start(self, steps):
+        m = self.android.m
+        self.pending.append((steps, m.reg(30)))
+        return self._advance(m, None)
+
+    def _resume(self, m):
+        return self._advance(m, m.reg(0))
+
+    def _advance(self, m, result):
+        # Never re-enter emu_start from Unicorn callbacks. The caller's timeout,
+        # instruction budget and event budget also cover the entire load sequence.
+        steps, lr = self.pending[-1]
+        try:
+            entry, args = steps.send(result)
+        except StopIteration as done:
+            self.pending.pop()
+            m.set_reg(30, lr)
+            return done.value
+        except Exception:
+            self.pending.pop()
+            raise
+        if not m.contains(entry, 4, 4) or entry % 4:
+            raise ExecutionError("dynamic linker callback is not executable")
+        if self.resume_stub is None:
+            self.resume_stub = m.stub("linker.resume", self._resume)
+        for i, value in enumerate(args):
+            m.set_reg(i, value)
+        m.set_reg(30, self.resume_stub)
+        m.tail_call(entry)
+
+    def can_load(self, name):
+        return any(row["soname"] == name for row in self.catalog["libraries"])
+
+    def load(self, name):
+        a = self.android
+        loader = a.loader
+        loaded = [(key, None, image.elf) for key, image in loader.images.items()]
+        extra, _ = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name])
+        profile = _platform(ANDROID_API33_SDK, self.catalog)
+        new = {key for key, _, _ in extra}
+        if not new:
+            raise ArtifactError("empty dynamic load")
+        overrides = {symbol for dep, symbols in profile["overrides"].items() if dep in new
+                     for symbol in symbols if symbol != "pthread_create" or a.env.get("single_thread")}
+        if not overrides.issubset(a.functions):
+            raise ArtifactError("unmodeled SDK dynamic override")
+        a.runtime_import_overrides = loader.runtime_first = loader.runtime_first.union(overrides)
+        items = []
+        for key, _, elf in extra:
+            guest_path = "/system/lib64/" + key
+            a.vfs.add_system_file(guest_path, elf.data)
+            items.append((key, elf, guest_path))
+        yield from loader.load_more(items)
+        patches = [row for row in profile["runtime_library_patches"] if row["soname"] in new]
+        apply_library_patches(a.m, loader, patches)
+        for key, elf, path in items:
+            a.m.substitute("dynamic-library", soname=key, sha256=elf.sha256, path=path,
+                           base=hex(loader.images[key].base))
+        return (yield from self.open_image(name))
+
+    def open_image(self, key):
+        loader = self.android.loader
+        for entry, owner in loader.initializers(key):
+            yield entry, ()
+            loader.initialization_reports.append({"ok": True, "image": owner, "entry": hex(entry),
+                                                  "dynamic": True})
+        loader.images[key].references += 1
+        return 0xD100 + list(loader.images).index(key)

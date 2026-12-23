@@ -15,6 +15,8 @@ class Image:
     base: int
     initialized: bool = False
     tls_offset: int | None = None
+    initializing: bool = False
+    references: int = 0
 
     def symbol(self, name):
         return next((s for s in self.elf.symbols if s.name == name and s.defined and not
@@ -52,7 +54,12 @@ class Loader:
         self._provider_cache = {}
 
     def add(self, key, elf, base):
-        if self.relocated or key in self.images or base < 0 or base % PAGE:
+        if self.relocated:
+            raise ArtifactError("initial load is complete")
+        return self._map_image(key, elf, base)
+
+    def _map_image(self, key, elf, base):
+        if key in self.images or base < 0 or base % PAGE:
             raise ArtifactError("duplicate image or unaligned ELF load bias")
         pages = {}
         for segment in elf.loads:
@@ -145,25 +152,37 @@ class Loader:
             self.machine.substitute("ifunc-hwcaps", hwcap=hex(hwcap), hwcap2=hex(hwcap2), source=source)
         return self._ifunc_arg
 
-    def _run_ifunc(self, resolver, label):
+    def _ifunc_steps(self, resolver, label):
         if resolver % 4 or not self.machine.contains(resolver, 4, 4):
             raise ArtifactError("IFUNC resolver outside executable mapping: " + label)
         hwcap = getattr(self.runtime, "ifunc_hwcap", 0)
         arg = self._ifunc_arguments()
         # bionic arm64 ABI: x0 = hwcap | _IFUNC_ARG_HWCAP(1 << 62),
         # x1 = __ifunc_arg_t{size=24, hwcap, hwcap2}.
-        address = self.machine.call(resolver, [hwcap | (1 << 62), arg], timeout=10, max_instructions=100_000)
+        address = yield resolver, [hwcap | (1 << 62), arg]
         if address % 4 or not self.machine.contains(address, 4, 4):
             raise ExecutionError("IFUNC resolver returned non-executable address: " + label)
         return address
 
     def resolve_ifunc(self, image, symbol):
+        return self._drive(self.ifunc_steps(image, symbol))
+
+    def _drive(self, steps):
+        result = None
+        while True:
+            try:
+                entry, args = steps.send(result)
+            except StopIteration as done:
+                return done.value
+            result = self.machine.call(entry, args, timeout=10, max_instructions=100_000)
+
+    def ifunc_steps(self, image, symbol):
         if symbol.info & 15 != 10 or not symbol.defined:
             raise ArtifactError("not a defined GNU IFUNC symbol")
         key = (image.key, symbol.index)
         if key not in self.ifunc_cache:
             resolver = image.base + symbol.value
-            resolved = self._run_ifunc(resolver, symbol.name)
+            resolved = yield from self._ifunc_steps(resolver, symbol.name)
             self.ifunc_cache[key] = resolved
             self.machine.event("ifunc", image=image.key, symbol=symbol.name,
                                resolver=hex(resolver), resolved=hex(resolved))
@@ -194,9 +213,26 @@ class Loader:
     def relocate(self):
         if self.relocated:
             raise ArtifactError("ELF relocation already applied")
+        self._drive(self._relocation_steps(list(self.images.values())))
+        self.relocated = True
+
+    def load_more(self, items):
+        if not self.relocated or len(self.images) + len(items) > 64:
+            raise ArtifactError("invalid dynamic load or image budget exceeded")
+        # Checkpoints retain the old immutable symbol index.
+        self._symbol_index = dict(self._symbol_index)
+        added = []
+        for key, elf, guest_path in items:
+            base = max(image.base for image in self.images.values()) + 0x40000000
+            image = self._map_image(key, elf, base)
+            image.guest_path = guest_path
+            added.append(image)
+        yield from self._relocation_steps(added)
+
+    def _relocation_steps(self, images):
         provided = {i.elf.soname for i in self.images.values()}
         planned, pending_ifunc = [], []
-        for image in self.images.values():
+        for image in images:
             for needed in image.elf.needed:
                 if needed not in provided:
                     self.missing_dependencies.append({"image": image.key, "needed": needed,
@@ -316,28 +352,39 @@ class Loader:
         for target, width, resolver, binding in pending_ifunc:
             if "_ifunc" in binding:
                 provider_image, provider_symbol = binding.pop("_ifunc")
-                resolved = self.resolve_ifunc(provider_image, provider_symbol)
+                resolved = yield from self.ifunc_steps(provider_image, provider_symbol)
             else:
-                resolved = self._run_ifunc(resolver, binding["name"])
+                resolved = yield from self._ifunc_steps(resolver, binding["name"])
             if width == 4 and resolved >= 1 << 32:
                 raise ArtifactError("IFUNC resolved address does not fit 32-bit relocation")
             self.machine.write(target, (resolved & ((1 << (width * 8)) - 1)).to_bytes(width, "little"), force=True)
             self.bindings.append({**binding, "ifunc_resolved": hex(resolved)})
         self.machine.flush()
-        self.relocated = True
 
-    def initialize(self, key, *, timeout=10, max_instructions=1_000_000, _active=None):
+    def initialize(self, key, *, timeout=10, max_instructions=1_000_000):
+        for entry, owner in self.initializers(key):
+            try:
+                self.machine.call(entry, timeout=timeout, max_instructions=max_instructions)
+            finally:
+                if self.machine.last_report is not None:
+                    self.initialization_reports.append(dict(self.machine.last_report, image=owner))
+
+    def initializers(self, key):
         image = self.images[key]
-        if image.initialized:
+        if image.initialized or image.initializing:
             return
-        active = set() if _active is None else _active
-        if key in active:
-            return
-        active.add(key)
+        image.initializing = True
+        try:
+            yield from self._initialize(image)
+            image.initialized = True
+        finally:
+            image.initializing = False
+
+    def _initialize(self, image):
         for needed in image.elf.needed:
-            for dep in self.images.values():
+            for dep in tuple(self.images.values()):
                 if dep.elf.soname == needed:
-                    self.initialize(dep.key, timeout=timeout, max_instructions=max_instructions, _active=active)
+                    yield from self.initializers(dep.key)
         d = image.elf.dynamic
         entries = []
         if d.get(DT_INIT):
@@ -350,14 +397,8 @@ class Loader:
             if address not in (0, MASK64):
                 entries.append(address)
         for entry in entries:
-            self.machine.event("constructor", image=key, address=hex(entry))
-            try:
-                self.machine.call(entry, timeout=timeout, max_instructions=max_instructions)
-            finally:
-                if self.machine.last_report is not None:
-                    self.initialization_reports.append(dict(self.machine.last_report, image=key))
-        image.initialized = True
-        active.remove(key)
+            self.machine.event("constructor", image=image.key, address=hex(entry))
+            yield entry, image.key
 
     def summary(self):
         return {"images": [{"key": i.key, "base": hex(i.base), "sha256": i.elf.sha256,

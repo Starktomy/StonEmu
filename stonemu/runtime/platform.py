@@ -22,10 +22,21 @@ def resolve_runtime(name, loaded):
     platform = _platform(path.parent, bundle)
     platform["_tzbytes"] = _resource(path.parent, bundle.get("tzdata"), TZDATA)
     platform["tzdata"] = bundle["tzdata"]
+    platform["dynamic"] = {key: bundle[key] for key in ("libraries", "platform", "build_properties")}
+    extra, matched = select_libraries(path.parent, bundle, loaded,
+                                      [dep for _, _, elf in loaded for dep in elf.needed])
+    platform["libraries"] = matched
+    platform["auto_dependencies"] = [key for key, _, _ in extra]
+    platform["overrides"] = {dep: symbols for dep, symbols in platform["overrides"].items() if dep in matched}
+    platform["runtime_library_patches"] = [
+        row for row in platform["runtime_library_patches"] if row["soname"] in matched]
+    return extra, platform
+
+
+def select_libraries(root, bundle, loaded, pending):
     available = {row["soname"]: row for row in bundle["libraries"]}
     provided = {elf.soname for _, _, elf in loaded}
     keys = {key for key, _, _ in loaded}
-    pending = [dep for _, _, elf in loaded for dep in elf.needed]
     selected = {}
     while pending:
         dep = pending.pop()
@@ -33,7 +44,7 @@ def resolve_runtime(name, loaded):
             continue
         if dep in keys:
             raise ArtifactError("explicit dependency filename conflicts with runtime SONAME: " + dep)
-        source, elf = _verified_elf(path.parent, available[dep])
+        source, elf = _verified_elf(root, available[dep])
         selected[dep] = (dep, source, elf)
         provided.add(dep)
         pending.extend(elf.needed)
@@ -42,12 +53,7 @@ def resolve_runtime(name, loaded):
     # Never apply SDK patches or import overrides to a different build by name alone.
     identities = {(elf.soname, elf.sha256) for _, _, elf in loaded + extra}
     matched = {dep: row["sha256"] for dep, row in available.items() if (dep, row["sha256"]) in identities}
-    platform["libraries"] = matched
-    platform["auto_dependencies"] = [key for key, _, _ in extra]
-    platform["overrides"] = {dep: symbols for dep, symbols in platform["overrides"].items() if dep in matched}
-    platform["runtime_library_patches"] = [
-        row for row in platform["runtime_library_patches"] if row["soname"] in matched]
-    return extra, platform
+    return extra, matched
 
 
 def save_runtime(root, profile):
@@ -79,6 +85,11 @@ def load_runtime(root, record, images):
             or record.get("auto_dependencies") != profile["auto_dependencies"]):
         raise ArtifactError("invalid workspace Android platform profile")
     _validate_platform(profile, profile["libraries"])
+    if "dynamic" in profile:
+        from . import validate_manifest
+        if not isinstance(profile["dynamic"], dict):
+            raise ArtifactError("invalid SDK catalog")
+        validate_manifest({**profile["dynamic"], "schema": 1, "api_level": 33, "abi": "arm64-v8a"})
     if "tzdata" in profile:
         profile["_tzbytes"] = _resource(root, profile["tzdata"], TZDATA)
     actual = {(elf.soname, elf.sha256) for _, elf, _ in images}
@@ -119,6 +130,9 @@ def mount_runtime(profile, android, images):
     from ..android.resolver import AndroidResolver
     from ..android.properties import mount_properties
     android.vfs.resolver = AndroidResolver(android)
+    if "dynamic" in profile:
+        from ..android.linker import AndroidLinker
+        android.linker = AndroidLinker(android, profile["dynamic"])
     mount_properties(android)
     if "_tzbytes" in profile:
         for path in ("/" + TZDATA, "/system/usr/share/zoneinfo/tzdata"):
