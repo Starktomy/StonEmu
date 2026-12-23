@@ -162,6 +162,29 @@ class ElfTests(unittest.TestCase):
         self.assertEqual(loader.resolve("provider")[0], 0x10002300)
         self.assertEqual(len(loader.ifunc_cache), 1)
 
+    def test_ifunc_resolver_relocation_with_addend(self):
+        dep, _ = elf_image(export="provider", soname="dep.so", ifunc=True, relative=False)
+        fixed = bytearray(dep)
+        # IFUNC resolver for provider returns absolute target 0x20002300.
+        fixed[0x400:0x410] = struct.pack("<IIQ", 0x58000040, 0xD65F03C0, 0x20002300)
+        # Target function at base 0x20000000 + code_va 0x2000 + file offset 0x300:
+        # add x0, x0, #7 ; ret
+        fixed[0x300:0x308] = bytes.fromhex("001c0091c0035fd6")
+        main, ma = elf_image(imports=["provider"], needed=["dep.so"], relative=False)
+        changed_main = bytearray(main)
+        # GLOB_DAT/JUMP_SLOT relocation with a non-zero addend.
+        struct.pack_into("<QQq", changed_main, 0x1C00, ma["got"], (1 << 32) | 1026, 0x10)
+        m = Machine()
+        loader = Loader(m)
+        loader.add("main", Elf(bytes(changed_main)), 0x10000000)
+        loader.add("dep", Elf(bytes(fixed)), 0x20000000)
+        loader.relocate()
+        self.assertEqual(m.rq(0x10000000 + ma["got"]), 0x20002310)
+        self.assertEqual(m.call(0x20002300, [10]), 17)
+        bindings = [b for b in loader.bindings if b.get("ifunc_addend")]
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0]["ifunc_value"], hex(0x20002310))
+
     def test_static_tls_relocation_and_initial_image(self):
         raw, at = elf_image(relative=False, imports=["unused"])
         changed = bytearray(raw)

@@ -257,7 +257,7 @@ class Loader:
                     planned.append((target, bytes(8)))
                     pending_ifunc.append((target, 8, resolver, {
                         "image": image.key, "name": "R_AARCH64_IRELATIVE", "provider": image.key,
-                        "target_rva": hex(r.offset), "resolution": "ifunc-resolver"}))
+                        "target_rva": hex(r.offset), "resolution": "ifunc-resolver"}, 0))
                     continue
                 if r.kind == 1030:
                     if image.tls_offset is None:
@@ -336,7 +336,7 @@ class Loader:
                         raise ArtifactError("IFUNC resolver outside executable mapping: " + symbol.name)
                     binding["resolution"] = "ifunc-resolver"
                     planned.append((target, bytes(width)))
-                    pending_ifunc.append((target, width, resolver, binding))
+                    pending_ifunc.append((target, width, resolver, binding, addend))
                     continue
                 value += addend
                 if r.kind in (260, 261):
@@ -349,16 +349,21 @@ class Loader:
             raise ArtifactError("multiple relocations target the same address")
         for address, data in planned:
             self.machine.write(address, data, force=True)
-        for target, width, resolver, binding in pending_ifunc:
+        for target, width, resolver, binding, ifunc_addend in pending_ifunc:
             if "_ifunc" in binding:
                 provider_image, provider_symbol = binding.pop("_ifunc")
                 resolved = yield from self.ifunc_steps(provider_image, provider_symbol)
             else:
                 resolved = yield from self._ifunc_steps(resolver, binding["name"])
-            if width == 4 and resolved >= 1 << 32:
+            value = (resolved + ifunc_addend) & MASK64
+            if width == 4 and value >= 1 << 32:
                 raise ArtifactError("IFUNC resolved address does not fit 32-bit relocation")
-            self.machine.write(target, (resolved & ((1 << (width * 8)) - 1)).to_bytes(width, "little"), force=True)
-            self.bindings.append({**binding, "ifunc_resolved": hex(resolved)})
+            self.machine.write(target, (value & ((1 << (width * 8)) - 1)).to_bytes(width, "little"), force=True)
+            summary = {**binding, "ifunc_resolved": hex(resolved)}
+            if ifunc_addend:
+                summary["ifunc_addend"] = hex(ifunc_addend & MASK64)
+                summary["ifunc_value"] = hex(value)
+            self.bindings.append(summary)
         self.machine.flush()
 
     def initialize(self, key, *, timeout=10, max_instructions=1_000_000):
