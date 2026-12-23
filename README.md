@@ -161,7 +161,7 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
 
 默认采用严格模式。遇到未建模的系统调用、实际执行到的未解析函数或缺失的 Java 行为时会停止。环境文件可设置 `"mode": "compat"` 启用有限回退，报告会记录替代行为。默认情况下，超过 `max_events` 的事件只按类型计入 `events_overflow`。显式指定 `call(event_budget=...)` 时，超过调用预算或全局上限都会停止。详见[架构与执行限制](stonemu/docs/architecture.md)。
 
-StonEMU 使用单线程模型，工作线程只登记到 `deferred_threads`。Java 行为由声明式模型提供，当前不执行 ART/DEX。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
+StonEMU 默认使用单线程模型。`pthread_create` 将工作线程登记到 `deferred_threads`，`pthread_join` 或 `pthread_detach` 在当前线程上同步执行一次入口函数。Java 行为由声明式模型提供，当前不执行 ART/DEX。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
 
 ## 分析工具与扩展
 

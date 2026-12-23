@@ -41,9 +41,18 @@
   "process_name": "com.example.app",
   "cpus": 2,
   "pid": 1234,
-  "uid": 10123
+  "uid": 10123,
+  "clock_step_ns": 1000000,
+  "allowed_socket_domains": [2, 10],
+  "offline_network": true
 }
 ```
+
+- `clock_step_ns` 默认为 0，最大为 10⁹。每次 `clock_gettime` 读取时钟 1、4、6、7 后，
+  对应的 `clocks_ns` 值递增指定纳秒数，首次推进记录 `clock-advance`。墙钟不随之推进。
+- `offline_network` 默认关闭。开启后，在 `allowed_socket_domains` 已允许的套接字上，
+  带目标地址的 `sendto` 系统调用返回 `-ENETUNREACH`（−101），并记录 `sendto-offline`。
+  此设置不会开放套接字域，也不会连接宿主网络。
 
 ## APK 和资源
 

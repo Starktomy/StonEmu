@@ -18,7 +18,7 @@
   "files": {},
   "imports": {},
   "runtime_import_overrides": [
-    "free", "pthread_create",
+    "free", "pthread_create", "pthread_join", "pthread_detach",
     "__loader_shared_globals",
     "__loader_dlopen", "__loader_dlsym", "__loader_dlvsym", "__loader_dlerror",
     "__loader_dlclose", "__loader_dladdr", "__loader_dl_iterate_phdr",

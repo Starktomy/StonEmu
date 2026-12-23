@@ -15,6 +15,7 @@ from ..interfaces import SyscallHandler
 from ..io import integer
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
+from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .vfs import MemoryVFS
 from .logcat import LOG_DEVICES, LOGD, Logcat
 from . import ashmem
@@ -29,6 +30,8 @@ class Android(SyscallHandler):
     def __init__(self, machine, environment=None):
         self.m = machine
         self.env = dict(environment or {})
+        if type(self.env.get("single_thread", False)) is not bool:
+            raise ArtifactError("single_thread must be boolean")
         self.mode = resolve_mode(self.env)
         self.seed = self.env.get("seed", 0)
         self.rng = random.Random(self.seed)
@@ -67,6 +70,35 @@ class Android(SyscallHandler):
         self.missing_property = self.env.get("missing_property", "error")
         if self.missing_property not in ("error", "empty"):
             raise ArtifactError("missing_property must be 'error' or 'empty'")
+        self.clock_step_ns = integer(self.env.get("clock_step_ns", 0), "clock_step_ns", maximum=1_000_000_000)
+        self._clock_stepped = set()
+        self.offline_network = self.env.get("offline_network", False)
+        if type(self.offline_network) is not bool:
+            raise ArtifactError("offline_network must be boolean")
+        data_symbols = self.env.get("data_symbol_models", {})
+        if not isinstance(data_symbols, dict) or len(data_symbols) > 4096:
+            raise ArtifactError("data_symbol_models must be a bounded dictionary")
+        self.data_symbol_models = {}
+        total_size = 0
+        for name, spec in data_symbols.items():
+            if not isinstance(name, str) or not name or "\0" in name or len(name) > 1024:
+                raise ArtifactError("data_symbol_models keys must be bounded NUL-free names")
+            if (not isinstance(spec, dict) or "size" not in spec or
+                    not set(spec) <= {"size", "image", "provider", "source"}):
+                raise ArtifactError("data symbol model needs size and optional image/provider/source: " + name)
+            size = integer(spec["size"], "data symbol model size", maximum=1 << 20)
+            if not 1 <= size <= 1 << 20:
+                raise ArtifactError("data symbol model size must be 1..1048576: " + name)
+            total_size += size
+            if total_size > 16 * 1024 * 1024:
+                raise ArtifactError("data symbol models exceed 16 MiB")
+            for key in ("image", "provider", "source"):
+                if key in spec and (not isinstance(spec[key], str) or not spec[key].strip() or len(spec[key]) > 1024):
+                    raise ArtifactError("data symbol model " + key + " must be a bounded nonempty string: " + name)
+            self.data_symbol_models[name] = {
+                "size": size, "image": spec.get("image"),
+                "provider": spec.get("provider"), "source": spec.get("source")}
+        self._data_symbol_addresses = {}
         self.auxv = {integer(k, "auxv key"): integer(v, "auxv value") for k, v in self.env.get("auxv", {}).items()}
         self.clocks = {integer(k, "clock id"): integer(v, "clock nanoseconds", maximum=(1 << 63) - 1)
                        for k, v in self.env.get("clocks_ns", {}).items()}
@@ -158,6 +190,9 @@ class Android(SyscallHandler):
         self.altstack = bytes(24)
         self.thread_name = b""
         self.deferred_threads = []
+        self._threads = {}
+        self._thread_calls = []
+        self._thread_return = None
         self.file_mmaps = []
         self._dl_phdr_cache = {}
         self._dl_iterate_states = []
@@ -347,6 +382,19 @@ class Android(SyscallHandler):
         if name not in self.symbols:
             self.symbols[name] = self.m.stub(name, self.functions[name], provenance="explicit Android ABI model")
         return self.symbols[name]
+
+    def data_symbol(self, name, image_key=None):
+        spec = self.data_symbol_models[name]
+        if spec.get("image") and spec["image"] != image_key:
+            return None
+        if name not in self._data_symbol_addresses:
+            address = self.m.alloc(spec["size"])
+            self._data_symbol_addresses[name] = address
+            self.m.substitute("data-symbol-model", symbol=name, size=spec["size"],
+                              address=hex(address), image=spec.get("image"),
+                              provider=spec.get("provider") or "missing dependency",
+                              source=spec.get("source") or "explicit data symbol model")
+        return self._data_symbol_addresses[name]
 
     def unresolved(self, name):
         key = "unresolved:" + name
@@ -609,6 +657,8 @@ class Android(SyscallHandler):
             self._sub("pthread_setspecific", lambda m: self.tls_keys.__setitem__(m.reg(0), m.reg(1)) or 0)
             self._sub("pthread_getspecific", lambda m: self.tls_keys.get(m.reg(0), 0))
             self._sub("pthread_create", self._pthread_create)
+            self._sub("pthread_join", self._pthread_join)
+            self._sub("pthread_detach", self._pthread_detach)
         # Waiting, worker creation and signals are never declared successful no-ops.
         f["crc32"] = lambda m: zlib.crc32(m.read(m.reg(1), m.reg(2)), m.reg(0)) & 0xFFFFFFFF if m.reg(1) else 0
         for name in ("inflateInit_", "inflateInit2_", "inflate", "inflateEnd", "deflateInit_", "deflate", "deflateEnd", "deflateBound"):
@@ -664,6 +714,12 @@ class Android(SyscallHandler):
         else:
             raise Unsupported("clock value not supplied for id " + str(clock))
         self.m.write(pointer, struct.pack("<qq", value // 10**9, value % 10**9))
+        if clock in (1, 4, 6, 7) and self.clock_step_ns:
+            self.clocks[clock] = min(value + self.clock_step_ns, (1 << 63) - 1)
+            if clock not in self._clock_stepped:
+                self._clock_stepped.add(clock)
+                self.m.substitute("clock-advance", clock=clock, step_ns=self.clock_step_ns,
+                                  source="deterministic monotonic step per clock_gettime call")
         return 0
 
     def _auxval(self, m):
@@ -1226,14 +1282,61 @@ class Android(SyscallHandler):
         thread_out, attr, start, arg = [m.reg(i) for i in range(4)]
         if start % 4 or not m.contains(start, 4, 4):
             raise ExecutionError("pthread_create start routine is not executable")
+        if len(self.deferred_threads) >= 65536:
+            return 11  # EAGAIN
         handle = m.alloc(16)
         if thread_out:
             m.wq(thread_out, handle)
-        self.deferred_threads.append({"handle": handle, "start_routine": start, "arg": arg,
-                                      "attr": attr, "executed": False})
+        entry = {"handle": handle, "start_routine": start, "arg": arg, "attr": attr, "executed": False}
+        self.deferred_threads.append(entry)
+        self._threads[handle] = entry
         m.event("deferred-thread", handle=hex(handle), start=hex(start), arg=hex(arg),
                 attr=hex(attr), scheduling="serially deferred; no concurrent execution")
         return 0
+
+    def _start_deferred_thread(self, m, trigger, retval):
+        """Run once on the current stack. pthread APIs return positive error numbers."""
+        handle = m.reg(0)
+        entry = self._threads.get(handle)
+        if entry is None:
+            m.substitute("deferred-thread-missing", trigger=trigger, thread=hex(handle), result="ESRCH")
+            return 3
+        if entry.get("running"):
+            return 35 if trigger == "pthread_join" else 22  # EDEADLK / EINVAL
+        if retval and not m.contains(retval, 8, 2):
+            raise ExecutionError("pthread_join return slot is not writable")
+        start = entry["start_routine"]
+        if start % 4 or not m.contains(start, 4, 4):
+            raise ExecutionError("deferred thread start routine is not executable")
+        if self._thread_return is None:
+            self._thread_return = m.stub("pthread.thread-return", self._finish_deferred_thread,
+                                         provenance="deferred thread return trampoline")
+        self._thread_calls.append((handle, trigger, retval, m.reg(30)))
+        entry["running"] = True
+        m.set_reg(0, entry["arg"])
+        m.set_reg(30, self._thread_return)
+        m.tail_call(start)
+
+    def _finish_deferred_thread(self, m):
+        if not self._thread_calls:
+            raise ExecutionError("unexpected deferred thread return")
+        handle, trigger, retval, lr = self._thread_calls.pop()
+        entry = self._threads.pop(handle)
+        result = m.reg(0)
+        del entry["running"]
+        entry.update(executed=True, trigger=trigger, return_value=hex(result))
+        if retval:
+            m.wq(retval, result)
+        m.event("deferred-thread-run", handle=hex(handle), start=hex(entry["start_routine"]),
+                return_value=hex(result), trigger=trigger, scheduling="synchronous single-thread execution")
+        m.set_reg(30, lr)
+        return 0
+
+    def _pthread_join(self, m):
+        return self._start_deferred_thread(m, "pthread_join", m.reg(1))
+
+    def _pthread_detach(self, m):
+        return self._start_deferred_thread(m, "pthread_detach", 0)
 
     def _dl_iterate_prepare(self, m):
         info_size = 64
@@ -1353,7 +1456,7 @@ class Android(SyscallHandler):
             if name in (image.key, image.elf.name, image.elf.soname) or leaf in (image.elf.name, image.elf.soname):
                 if self.linker:
                     return self.linker.start(self.linker.open_image(image.key))
-                return 0xD100 + i
+                return IMAGE_HANDLES[i]
         for i, library in enumerate(self.model_libraries):
             if name == library or leaf == library:
                 return 0xD200 + i
@@ -1375,14 +1478,15 @@ class Android(SyscallHandler):
     def _dlclose(self, m):
         handle = m.reg(0)
         images = list(self.loader.images.values()) if self.loader is not None else []
-        valid = (handle in (0, 0xD1FF) or 0xD100 <= handle < 0xD100 + len(images)
+        index = IMAGE_INDEX.get(handle, -1)
+        valid = (handle in (0, 0xD1FF) or 0 <= index < len(images)
                  or 0xD200 <= handle < 0xD200 + len(self.model_libraries))
         if not valid:
             self._set_dlerror_text("invalid dlopen handle")
             m.substitute("dlclose", handle=hex(handle), result=-1)
             return self.error(22)
-        if self.linker and 0xD100 <= handle < 0xD100 + len(images):
-            image = images[handle - 0xD100]
+        if self.linker and 0 <= index < len(images):
+            image = images[index]
             if not image.references:
                 self._set_dlerror_text("closed dlopen handle")
                 return self.error(22)
@@ -1456,7 +1560,7 @@ class Android(SyscallHandler):
             address = self.resolve(name) if name in self.model_libraries[library] else None
         else:
             images = list(self.loader.images.values())
-            index = handle - 0xD100
+            index = IMAGE_INDEX.get(handle, -1)
             if not 0 <= index < len(images):
                 raise ExecutionError("invalid dlopen handle")
             image = images[index]
@@ -1916,6 +2020,11 @@ class Android(SyscallHandler):
                 raise ExecutionError("sendto payload budget")
             m.read(buffer, length)
             if address != 0:
+                if self.offline_network:
+                    m.substitute("sendto-offline", fd=fd, domain=record["domain"], length=length,
+                                 address=hex(address), address_length=address_length,
+                                 result="-ENETUNREACH")
+                    return -101
                 raise Unsupported("sendto with destination address is not modeled")
             if record.get("local_log"):
                 return self._write(fd, buffer, length)

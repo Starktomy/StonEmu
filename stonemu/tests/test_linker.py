@@ -43,6 +43,8 @@ class DynamicLinkerTests(unittest.TestCase):
             self.assertEqual(len(loader.images), 6)
             self.assertTrue(all(i.initialized for i in loader.images.values()))
             self.assertIsNotNone(loader.images["libc.so"].tls_offset)
+            for symbol in ("pthread_create", "pthread_join", "pthread_detach"):
+                self.assertEqual(loader.resolve(symbol)[1], "android-model")
             self.assertTrue(loader.ifunc_cache)
             self.assertIn("/system/lib64/libz.so", self.a.files)
             sym = m.call(self.sym, [handle, m.alloc(b"zlibVersion\0")])
@@ -51,6 +53,37 @@ class DynamicLinkerTests(unittest.TestCase):
             self.assertEqual(list(loader.images), ["primary"])
             self.assertNotIn("libz.so", loader._symbol_index)
             self.assertNotIn("/system/lib64/libz.so", self.a.files)
+
+    def test_pthread_models_cover_libc_imports_and_can_be_disabled(self):
+        names = ["pthread_create", "pthread_join", "pthread_detach"]
+        raw, at = elf_image(needed=["libc.so"], imports=names)
+        self.so.write_bytes(raw)
+        create(self.work, self.so)
+        work = Workspace(self.work)
+        m, android, loader = work.build()
+        loader.initialize("primary")
+        base = loader.images["primary"].base
+        calls = [m.rq(base + at["got"] + 8 * i) for i in range(3)]
+        self.assertEqual(calls, [android.resolve(name) for name in names])
+        out, value = m.alloc(8), m.alloc(8)
+        self.assertEqual(m.call(calls[0], [out, 0, base + at["entry"], 41]), 0)
+        checkpoint = RuntimeCheckpoint(loader)
+        self.assertEqual(m.call(calls[1], [m.rq(out), value]), 0)
+        self.assertEqual(m.rq(value), 42)
+        checkpoint.restore()
+        self.assertEqual(m.call(calls[2], [m.rq(out)]), 0)
+        self.assertEqual(android.deferred_threads[0]["trigger"], "pthread_detach")
+        _, _, native = work.build(environment={"single_thread": False})
+        for name in names:
+            self.assertEqual(native.resolve(name)[1], "libc.so")
+
+    def test_image_handle_limit_does_not_overlap_global_or_model_handles(self):
+        from stonemu.android.linker import IMAGE_HANDLES, IMAGE_INDEX
+        from stonemu.core.elf import MAX_IMAGES
+        self.assertEqual(len(IMAGE_INDEX), MAX_IMAGES)
+        self.assertNotIn(0xD1FF, IMAGE_INDEX)
+        self.assertLess(max(IMAGE_HANDLES), 0xD200)
+        self.assertEqual(IMAGE_INDEX[IMAGE_HANDLES[-1]], MAX_IMAGES - 1)
 
     def test_real_libdl_no_double_relocation_or_initialization(self):
         self.build(["libc.so"])

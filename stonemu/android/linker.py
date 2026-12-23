@@ -3,8 +3,12 @@ from __future__ import annotations
 
 from ..errors import ArtifactError, ExecutionError
 from ..runtime import ANDROID_API33_SDK, _platform
-from ..runtime.platform import select_libraries
+from ..runtime.platform import platform_overrides, select_libraries
 from ..runtime_patches import apply_library_patches
+
+# Keep 0xD1FF for global lookup and 0xD200 onward for modeled libraries.
+IMAGE_HANDLES = (*range(0xD100, 0xD1FF), 0xD0FF)
+IMAGE_INDEX = {handle: index for index, handle in enumerate(IMAGE_HANDLES)}
 
 
 class AndroidLinker:
@@ -63,8 +67,7 @@ class AndroidLinker:
                    else {"overrides": {}, "runtime_library_patches": []})
         if not extra:
             raise ArtifactError("empty dynamic load")
-        overrides = {symbol for dep, symbols in profile["overrides"].items() if dep in new
-                     for symbol in symbols if symbol != "pthread_create" or a.env.get("single_thread")}
+        overrides = set(platform_overrides(profile, new, a.env.get("single_thread")))
         if not overrides.issubset(a.functions):
             raise ArtifactError("unmodeled SDK dynamic override")
         a.runtime_import_overrides = loader.runtime_first = loader.runtime_first.union(overrides)
@@ -90,4 +93,4 @@ class AndroidLinker:
             loader.initialization_reports.append({"ok": True, "image": owner, "entry": hex(entry),
                                                   "dynamic": True})
         loader.images[key].references += 1
-        return 0xD100 + list(loader.images).index(key)
+        return IMAGE_HANDLES[list(loader.images).index(key)]

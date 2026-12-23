@@ -340,6 +340,15 @@ class Loader:
                             value = resolved
                         elif symbol.weak:
                             value, provider = 0, "undefined-weak"
+                        elif (self.runtime is not None and symbol.info & 15 == 1 and
+                              hasattr(self.runtime, "data_symbol_models") and
+                              symbol.name in self.runtime.data_symbol_models):
+                            placeholder = self.runtime.data_symbol(symbol.name, image.key)
+                            if placeholder is None:
+                                raise Unsupported("unresolved strong/data symbol: " + symbol.name)
+                            value = placeholder
+                            provider = "data-symbol-model"
+                            binding["resolution"] = "zero-filled-data-model"
                         elif symbol.info & 15 in (0, 2) and self.runtime is not None:
                             value, provider = self.runtime.unresolved(symbol.name), "unresolved-trap"
                         else:

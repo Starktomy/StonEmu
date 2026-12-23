@@ -27,6 +27,8 @@ class RuntimeCheckpoint:
         runtime = loader.runtime
         owners = [m, loader, *loader.images.values()]
         if runtime is not None:
+            if getattr(runtime, "_thread_calls", None):
+                raise ArtifactError("cannot checkpoint an incomplete deferred thread")
             owners.extend([runtime, runtime.vfs, runtime.jni, getattr(runtime, "runtime_hooks", None)])
             if getattr(runtime, "assets", None):
                 owners.append(runtime.assets)

@@ -77,7 +77,7 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
   包括使用 Python ABI 模型而非实际配套库的内存/字符串函数。
 - `recent` 和 `instructions` 只在 `--trace` 时采集（逐指令钩子开销高）；报告用
   `trace_enabled` 明确区分。非 trace 模式用 BRK stub 与按地址探针。
-- `deferred_threads` 列出单线程模型下只排队、未执行的 `pthread_create` worker。
+- `deferred_threads` 列出单线程模型登记的工作线程，`executed` 指示是否已运行结束。
 - 同一机器连续调用会保留所有历史替代，CLI 默认通过 `substitutions_end` 引用顶层历史的前缀。
 
 未知导入绑定到 **执行时 trap**，允许研究不经过该导入的纯函数；并不代表依赖完整。
@@ -99,7 +99,7 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 
 运行时以 SDK 的属性、auxv 和时钟为基础，逐键合并工作区环境或 `--environment` 中的值。
 虚拟目录和导入覆盖列表合并去重。API 33 默认启用单线程模型，显式关闭时不自动覆盖
-`pthread_create`。平台根据[客体运行状态](android-platform.md)生成 `/dev` 与 `/proc` 内容，将选中的 SDK 原始 ELF 映射到
+`pthread_create`、`pthread_join` 和 `pthread_detach`。平台根据[客体运行状态](android-platform.md)生成 `/dev` 与 `/proc` 内容，将选中的 SDK 原始 ELF 映射到
 `/system/lib64/`，用生效的版本和 ABI 属性生成 `/system/build.prop`。显式 VFS 文件优先。
 三个 bionic 调试属性默认为空字符串，其他未声明的属性仍按 `missing_property` 策略处理。
 
@@ -146,9 +146,13 @@ VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进�
 `prctl` 仅建模显式选项：`PR_SET_NAME`/`PR_GET_NAME`、`PR_GET_DUMPABLE`、
 `PR_SET_DUMPABLE`、`PR_SET_NO_NEW_PRIVS`、`PR_GET_NO_NEW_PRIVS` 和 Android 匿名 VMA
 命名 `PR_SET_VMA(0x53564d41)`（记录 `prctl-vma-name`）；其他选项停止。
-网络访问、DNS 和未建模信号默认失败。平台支持到内存日志服务的本地数据报。
-`clone` 无调度器时失败。`pthread_create` 在单线程模型下只登记 `deferred-threads` 并返回成功
-句柄，**不执行 worker**。`alloc_boundary` 用于显式运行时边界对象；在无真实 `free`
+网络访问、DNS 和未建模信号默认失败。对已允许的套接字，`offline_network: true` 让带目标
+地址的 `sendto` 返回 `-ENETUNREACH` 并记录替代。平台支持到内存日志服务的本地数据报。
+`clone` 无调度器时失败。单线程模型下 `pthread_create` 登记工作线程并返回句柄。
+`pthread_join` 或 `pthread_detach` 在调用方栈和 TLS 上同步运行一次入口函数，结束后
+记录 `deferred-thread-run` 并回收句柄。重复使用或找不到句柄返回 `ESRCH`（3），
+等待正在执行的上层线程或自身返回 `EDEADLK`（35）。没有并发调度。
+`alloc_boundary` 用于显式运行时边界对象；在无真实 `free`
 提供者或模型堆场景下，guest `free` 会记录 `boundary-free-ignored` 而不释放；普通未知/
 重复 free 仍立即停止。真实 `libc` 分配器模式下，边界对象仍由上述 guard 审计忽略，
 真实 mmap 分配指针交给真实 `free`。

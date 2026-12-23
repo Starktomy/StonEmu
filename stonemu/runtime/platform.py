@@ -10,6 +10,16 @@ from . import ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _validate_pl
 
 DEFAULT_RUNTIME = "api33"
 RUNTIMES = (DEFAULT_RUNTIME, "none")
+THREAD_OVERRIDES = ("pthread_create", "pthread_join", "pthread_detach")
+
+
+def platform_overrides(profile, libraries, single_thread):
+    names = [name for dep, symbols in profile["overrides"].items() if dep in libraries
+             for name in symbols if name not in THREAD_OVERRIDES or single_thread]
+    # Older pinned profiles list only create. All consumers must use the same handle ABI.
+    if "pthread_create" in names:
+        names.extend(name for name in THREAD_OVERRIDES if name not in names)
+    return names
 
 
 def resolve_runtime(name, loaded, packages=None):
@@ -121,8 +131,7 @@ def environment_for(profile, environment):
             raise ArtifactError(key + " must be an object")
         env[key] = {**defaults[key], **environment.get(key, {})}
     env["properties"] = {**profile["build_properties"], **env["properties"]}
-    overrides = [name for symbols in profile["overrides"].values() for name in symbols
-                 if name != "pthread_create" or env["single_thread"]]
+    overrides = platform_overrides(profile, profile["libraries"], env["single_thread"])
     for key, base in (("directories", defaults["directories"]), ("runtime_import_overrides", overrides)):
         values = environment.get(key, [])
         if not isinstance(values, list) or any(not isinstance(value, str) for value in values):

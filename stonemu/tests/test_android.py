@@ -689,6 +689,104 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(self.m.call(other.resolve("custom")), 37)
         self.assertEqual(self.m.substitutions[-1]["kind"], "import-constant")
 
+    def test_clock_step_advances_monotonic_clock_deterministically(self):
+        m = Machine()
+        android = Android(m, {"clocks_ns": {"1": 1000, "5": 1000}, "clock_step_ns": 500})
+        out = m.alloc(16)
+        self.assertEqual(m.call(android.resolve("clock_gettime"), [1, out]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(out, 16)), (0, 1000))
+        self.assertEqual(m.call(android.resolve("clock_gettime"), [1, out]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(out, 16)), (0, 1500))
+        self.assertEqual(m.call(android.resolve("clock_gettime"), [1, out]), 0)
+        self.assertEqual(struct.unpack("<qq", m.read(out, 16)), (0, 2000))
+        self.assertEqual(m.call(android.resolve("clock_gettime"), [5, out]), 0)
+        self.assertEqual(android.clocks[5], 1000)  # CLOCK_REALTIME_COARSE
+        self.assertEqual([item["kind"] for item in m.substitutions].count("clock-advance"), 1)
+        for bad in (-1, 1_000_000_001, True, 1.5, "x"):
+            with self.assertRaises(ArtifactError):
+                Android(Machine(), {"clock_step_ns": bad})
+
+    def test_offline_network_sendto_fails_deterministically(self):
+        m = Machine()
+        android = Android(m, {"allowed_socket_domains": [2], "offline_network": True})
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        fd = raw(198, 2, 1, 0)
+        self.assertGreaterEqual(fd, 10)
+        buffer = m.alloc(b"payload")
+        address = m.alloc(bytes(16))
+        self.assertEqual(raw(206, fd, buffer, 7, 0, address, 16), -101)
+        self.assertTrue(any(item["kind"] == "sendto-offline" for item in m.substitutions))
+        strict = Machine()
+        strict_android = Android(strict, {"allowed_socket_domains": [2]})
+        strict.set_reg(8, 198)
+        strict.set_reg(0, 2); strict.set_reg(1, 1); strict.set_reg(2, 0)
+        fd = strict_android.syscall(strict)
+        strict.set_reg(8, 206)
+        strict.set_reg(0, fd); strict.set_reg(1, buffer); strict.set_reg(2, 7)
+        strict.set_reg(4, address); strict.set_reg(5, 16)
+        with self.assertRaisesRegex(Unsupported, "sendto with destination"):
+            strict_android.syscall(strict)
+        with self.assertRaises(ArtifactError):
+            Android(Machine(), {"offline_network": "yes"})
+
+    def test_deferred_thread_join_and_detach_execute_start_routine(self):
+        m = self.m
+        m.map(0x100000, PAGE, 5, "thread.fixture")
+        m.write(0x100000, bytes.fromhex("40058052c0035fd6"), force=True)  # mov w0,#42; ret
+        out, retval = m.alloc(8), m.alloc(8)
+        self.assertEqual(self.call("pthread_create", out, 0, 0x100000, 0x1234), 0)
+        handle = m.rq(out)
+        self.assertEqual(self.call("pthread_join", handle, retval), 0)
+        self.assertEqual(m.rq(retval), 42)
+        self.assertTrue(self.android.deferred_threads[0]["executed"])
+        runs = [event for event in m.events if event["kind"] == "deferred-thread-run"]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["trigger"], "pthread_join")
+        self.assertEqual(self.call("pthread_join", handle, retval), 3)
+        self.assertEqual(self.call("pthread_join", 0xDEAD, retval), 3)
+        self.assertEqual(self.call("pthread_detach", 0xBEEF), 3)
+        second = m.alloc(8)
+        before = m.stub_next
+        self.assertEqual(self.call("pthread_create", second, 0, 0x100000, 0), 0)
+        self.assertEqual(self.call("pthread_detach", m.rq(second)), 0)
+        self.assertTrue(self.android.deferred_threads[1]["executed"])
+        self.assertEqual(self.call("pthread_join", m.rq(second), retval), 3)
+        self.assertEqual(m.stub_next, before)
+
+    def test_deferred_thread_self_join_is_a_deadlock_error(self):
+        m = self.m
+        out, retval = m.alloc(8), m.alloc(8)
+        join = self.android.resolve("pthread_join")
+        def worker(machine):
+            machine.set_reg(0, machine.rq(machine.reg(0)))
+            machine.set_reg(1, 0)
+            machine.tail_call(join)
+        self.assertEqual(self.call("pthread_create", out, 0, m.stub("self-join", worker), out), 0)
+        self.assertEqual(self.call("pthread_join", m.rq(out), retval), 0)
+        self.assertEqual(m.rq(retval), 35)
+        self.assertFalse(self.android._thread_calls)
+
+    def test_data_symbol_models_allocate_zero_placeholders(self):
+        m = Machine()
+        android = Android(m, {"data_symbol_models": {
+            "sym_a": {"size": 8, "image": "libx.so", "provider": "liby.so", "source": "synthetic data model"}}})
+        address = android.data_symbol("sym_a", "libx.so")
+        self.assertEqual(m.read(address, 8), bytes(8))
+        self.assertEqual(android.data_symbol("sym_a", "libx.so"), address)
+        self.assertIsNone(android.data_symbol("sym_a", "other.so"))
+        self.assertIsNone(android.data_symbol("sym_a"))
+        self.assertEqual([item["kind"] for item in m.substitutions].count("data-symbol-model"), 1)
+        for bad in ({"sym": {}}, {"sym": {"size": 0}}, {"sym": {"size": 1 << 21}},
+                    {"": {"size": 1}}, {"sym": {"size": 1, "image": 2}}, {"sym": {"size": 1, "extra": "x"}}):
+            with self.subTest(bad=str(bad)), self.assertRaises(ArtifactError):
+                Android(Machine(), {"data_symbol_models": bad})
+
     def test_guarded_free_delegates_mmap_pointers_and_ignores_boundary(self):
         m = Machine()
         android = Android(m, {"runtime_import_overrides": ["free"]})
