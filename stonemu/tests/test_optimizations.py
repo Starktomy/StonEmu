@@ -1,12 +1,15 @@
 """Regression tests for dispatch, resource accounting, and private machine state."""
+import ctypes
+import sys
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from unicorn import arm64_const as arm
 
 from stonemu.android.jni import Jni
 from stonemu.android.runtime import Android
+from stonemu.batch import timer_period
 from stonemu.core.backend import UnicornBackend
 from stonemu.core.elf import Elf
 from stonemu.core.loader import Loader
@@ -77,6 +80,22 @@ class ExecutionTests(unittest.TestCase):
                     raise ValueError("setup")
             self.assertEqual(flush.call_count, 3)
             self.assertEqual(m.call(0x100000, [4]), 6)
+
+    def test_timer_released_after_exception(self):
+        dll = Mock()
+        dll.timeBeginPeriod.return_value = dll.timeEndPeriod.return_value = 0
+        with patch.object(sys, "platform", "win32"), patch.object(sys, "getwindowsversion", create=True) as version, \
+                patch.object(ctypes, "WinDLL", return_value=dll, create=True):
+            version.return_value.build = 26100
+            with self.assertRaises(ValueError):
+                with timer_period():
+                    raise ValueError()
+            dll.timeBeginPeriod.assert_called_once_with(1)
+            dll.timeEndPeriod.assert_called_once_with(1)
+            dll.timeBeginPeriod.return_value = 1
+            with self.assertWarns(RuntimeWarning), timer_period():
+                pass
+            self.assertEqual(dll.timeEndPeriod.call_count, 1)
 
     def test_sparse_protection_uses_intervals_and_preserves_contents(self):
         m = Machine()

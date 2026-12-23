@@ -218,6 +218,31 @@ x2..x7；超出寄存器槽位的调用明确停止。报告保留 `registered_n
 不是文件偏移。参数支持整数、`text`、`hex`、`size` 和命名 buffer 的 `ref`。
 计划中多次调用共享同一机器内存，但每次重置原生通用/浮点寄存器；整数结果取 `x0`。
 
+### 批量执行和性能选项
+
+`native`、`jni-call` 都可以重复指定 `--plan`。同一计划内的调用仍按顺序共享状态。
+不同计划从各自进程完成初始化时的状态开始。默认使用一个进程，`--jobs N` 可分配多个进程。
+每个进程只初始化一次，执行下一份计划前恢复[进程内快照](stonemu/docs/snapshots.md)。
+多计划报告的 `runs` 按输入顺序排列。任一计划失败时命令返回 1，仍保留其他计划的结果。
+每个进程各自占用内存，短任务可能受进程启动开销影响。客体的线程模型保持不变。
+
+```powershell
+py -3.10 -m stonemu jni-call 'workspace/build-a' `
+  --plan 'a.json' --plan 'b.json' --plan 'c.json' --jobs 2 `
+  --timer-1ms --report 'batch-001.json' --quiet
+py -3.10 -m stonemu trace-summary 'batch-001.json'
+```
+
+- Windows 10 build 19041 及以上可加 `--timer-1ms`，执行期间临时请求 1 ms 计时周期。
+  适合大量短调用，可能增加功耗。默认关闭，超时和指令预算保持生效。Python 可从
+  `stonemu.batch` 导入 `timer_period`，用 `with timer_period():` 包裹整批调用。
+- 执行命令默认使用 `report_schema=2`。每份报告只保留一份顶层 `substitutions`，每次调用和
+  构造函数使用 `substitutions_end` 指向当时的历史末尾。可用
+  `stonemu.reversing.call_substitutions(report, call)` 获取历史，多计划时传对应的单份 `run`。
+  需要旧字段时用 `--report-format legacy`。Python `Machine` 默认保留原格式。
+- `--report` 配合 `--quiet` 可以省去终端重复输出。`trace-summary` 支持两种格式和多计划报告，
+  读取上限为 128 MiB。计划和配置的 JSON 读取限制仍为 8 MiB。
+
 ## 3. 字节码 VM 研究与原始 handler 执行
 
 ```powershell

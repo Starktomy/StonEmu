@@ -262,6 +262,12 @@ def call_substitutions(report, call):
 def summarize_report(document, *, maximum_imports=128):
     if not isinstance(document, dict):
         raise ArtifactError("execution report must be a JSON object")
+    if document.get("mode") == "batch":
+        runs = document.get("runs")
+        if not isinstance(runs, list) or any(not isinstance(run, dict) or run.get("mode") == "batch" for run in runs):
+            raise ArtifactError("invalid batch report")
+        return {"mode": "batch", "ok": document.get("ok"),
+                "runs": [summarize_report(run, maximum_imports=maximum_imports) for run in runs]}
     calls = document.get("calls", [])
     if not isinstance(calls, list):
         raise ArtifactError("report calls must be a list")

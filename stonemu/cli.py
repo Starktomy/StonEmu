@@ -5,10 +5,25 @@ from importlib import metadata
 import json
 from pathlib import Path
 import sys
+from typing import NamedTuple, TYPE_CHECKING
 
 from . import __version__
 from .errors import ArtifactError, ExecutionError, ResearchError
 from .io import digest, integer, load_json, read_bytes, write_json
+
+if TYPE_CHECKING:
+    from .android.runtime import Android
+    from .core.loader import Loader
+    from .core.machine import Machine
+    from .workspace import Workspace
+
+
+class _Session(NamedTuple):
+    work: Workspace
+    machine: Machine
+    android: Android
+    loader: Loader
+    initial: dict
 
 
 def parser():
@@ -64,6 +79,7 @@ def parser():
         run.add_argument("--report-format", choices=("compact", "legacy"), default="compact",
                          help="store substitution history once, or repeat it for legacy consumers")
         run.add_argument("--quiet", action="store_true", help="skip duplicate stdout JSON when writing a report")
+        run.add_argument("--timer-1ms", action="store_true", help="request a temporary 1 ms Windows timer period")
         run.add_argument("--snapshot", type=Path)
         run.add_argument("--accept-unverified-snapshot", action="store_true")
         run.add_argument("--constructors", action="store_true")
@@ -71,13 +87,14 @@ def parser():
         run.add_argument("--java-model", type=Path, help="explicit declarative Java boundary spec for --jni")
         run.add_argument("--jni", action="store_true")
         run.add_argument("--trace", action="store_true", help="enable per-instruction Python hooks and recent-PC tracing (slower)")
+        if name in ("native", "jni-call"):
+            run.add_argument("--jobs", type=int, default=1, help="workers for independent --plan files")
+            run.add_argument("--plan", type=Path, action="append", required=name == "jni-call",
+                             help="repeat for independent plans, calls within one plan share state")
         if name == "native":
             run.add_argument("--symbol")
             run.add_argument("--rva")
             run.add_argument("--args", default="[]", help="JSON integers or explicit text/hex/size argument buffers")
-            run.add_argument("--plan", type=Path, help="same-machine call sequence, named buffers, PC probes")
-        elif name == "jni-call":
-            run.add_argument("--plan", type=Path, required=True, help="declarative registered-native call plan")
         elif name == "vm":
             run.add_argument("--probe-mode", choices=("auto", "point", "range"), default="auto")
             run.add_argument("--vm-full-trace", action="store_true", help="include all VM steps in the report")
@@ -150,10 +167,19 @@ def doctor():
 
 
 def run(args):
-    from .workspace import Workspace
-    from .probes import arguments, add_native_probes
+    from .batch import run_plans
     if args.report and args.report.exists():
         raise ArtifactError("report destination already exists; choose a new path")
+    report = run_plans(args)
+    if args.report and args.quiet:
+        write_json(args.report, report)
+    else:
+        emit(report, args.report)
+    return 0 if report["ok"] else 1
+
+
+def _prepare(args):
+    from .workspace import Workspace
     work = Workspace(args.workspace)
     machine, android, loader = work.build(environment=load_json(args.environment) if args.environment else None,
                                           trace=args.trace, compact_reports=args.report_format == "compact")
@@ -164,7 +190,6 @@ def run(args):
                                        "size": row.get("size"), "source_name": row.get("source_name")}
                                       for row in work.vfs_files],
               "environment_sha256": digest(json.dumps(android.env, sort_keys=True, allow_nan=False).encode())}
-    buffers = {}
     if machine.compact_reports:
         report["report_schema"] = 2
     java_model = None
@@ -196,13 +221,34 @@ def run(args):
             if jni.pending_exception:
                 report["jni_onload_pending_exception"] = jni.describe_handle(jni.pending_exception)
                 raise ExecutionError("JNI_OnLoad left a pending Java exception")
+    except ResearchError as error:
+        _record_error(report, error)
+    return _Session(work, machine, android, loader, report)
+
+
+def _record_error(report, error):
+    if isinstance(error, ExecutionError) and error.report is not None:
+        report["calls"].append(error.report)
+    report["error"] = str(error)
+
+
+def _run_plan(args, session, plan_path):
+    from .probes import arguments, add_native_probes
+    work, machine, android, loader, initial = session
+    image = loader.images[work.target]
+    jni = android.jni
+    report = dict(initial, calls=list(initial["calls"]))
+    buffers = {}
+    try:
+        if "error" in initial:
+            return _finish_report(report, machine, android, loader)
         if args.command == "native":
-            plan = load_json(args.plan) if args.plan else {"schema": 1, "calls": [{"symbol": args.symbol, "rva": args.rva, "args": json.loads(args.args)}]}
+            plan = load_json(plan_path) if plan_path else {"schema": 1, "calls": [{"symbol": args.symbol, "rva": args.rva, "args": json.loads(args.args)}]}
             if not isinstance(plan, dict) or plan.get("schema") != 1 or not isinstance(plan.get("calls"), list) or not 1 <= len(plan["calls"]) <= 1000:
                 raise ArtifactError("native plan must contain 1..1000 calls")
             add_native_probes(machine, image, plan.get("probes", []))
             for call in plan["calls"]:
-                if bool(call.get("symbol")) == bool(call.get("rva") is not None):
+                if not isinstance(call, dict) or bool(call.get("symbol")) == bool(call.get("rva") is not None):
                     raise ArtifactError("supply exactly one symbol or RVA")
                 entry = image.address(call["symbol"]) if call.get("symbol") else image.base + integer(call["rva"])
                 value = machine.call(entry, arguments(machine, call.get("args", []), buffers), timeout=args.timeout, max_instructions=args.instructions)
@@ -212,19 +258,19 @@ def run(args):
             report["buffers"] = {name: hex(address) for name, address in buffers.items()}
             report["memory_outputs"] = []
             for output in plan.get("outputs", []):
-                if output.get("buffer") not in buffers:
+                if not isinstance(output, dict) or output.get("buffer") not in buffers:
                     raise ArtifactError("output buffer not found")
                 size = integer(output.get("size"), "output size", maximum=1024 * 1024)
                 address = buffers[output["buffer"]] + integer(output.get("offset", 0))
                 report["memory_outputs"].append({"buffer": output["buffer"], "hex": machine.read(address, size).hex()})
         elif args.command == "jni-call":
-            plan = load_json(args.plan)
+            plan = load_json(plan_path)
             if (not isinstance(plan, dict) or plan.get("schema") != 1 or not isinstance(plan.get("calls"), list)
                     or not 1 <= len(plan["calls"]) <= 1000):
                 raise ArtifactError("JNI call plan must contain 1..1000 calls")
             if "source" in plan and (not isinstance(plan["source"], str) or not plan["source"].strip()):
                 raise ArtifactError("JNI call plan source must be a nonempty string")
-            report["jni_plan"] = {"sha256": digest(read_bytes(args.plan)), "calls": len(plan["calls"]),
+            report["jni_plan"] = {"sha256": digest(read_bytes(plan_path)), "calls": len(plan["calls"]),
                                   "source": plan.get("source")}
             for call in plan["calls"]:
                 if (not isinstance(call, dict) or
@@ -280,12 +326,12 @@ def run(args):
             report["calls"].append(machine.last_report)
             report["vm_return_value"] = hex(value)
         report["ok"] = True
-    except ExecutionError as error:
-        if error.report is not None:
-            report["calls"].append(error.report)
-        report["error"] = str(error)
-    except ResearchError as error:
-        report["error"] = str(error)
+    except (ResearchError, OSError, ValueError, KeyError, TypeError) as error:
+        _record_error(report, error)
+    return _finish_report(report, machine, android, loader)
+
+
+def _finish_report(report, machine, android, loader):
     report["loader"] = loader.summary()
     report["constructors"] = loader.initialization_reports
     report["events"] = machine.events
@@ -293,11 +339,7 @@ def run(args):
     report["deferred_threads"] = [
         {**item, "handle": hex(item["handle"]), "start_routine": hex(item["start_routine"]),
          "arg": hex(item["arg"]), "attr": hex(item["attr"])} for item in android.deferred_threads]
-    if args.report and args.quiet:
-        write_json(args.report, report)
-    else:
-        emit(report, args.report)
-    return 0 if report["ok"] else 1
+    return report
 
 
 def main(argv=None):

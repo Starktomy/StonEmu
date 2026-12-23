@@ -19,6 +19,7 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按�
 | `interfaces.py` | `Backend` / `VFSProvider` / `JavaBridge` / `SyscallHandler` / `Profile` / `Debugger` 抽象契约 |
 | `mode.py` | 环境 `mode: strict|compat` 解析与常量 |
 | `core/backend.py` | `UnicornBackend`：Unicorn 对 `Backend` 契约的实现 |
+| `batch.py` | 独立计划的多进程分配、初始化状态复用和可选的 Windows 计时周期请求 |
 | `debugger.py` | `ProbeDebugger`：地址探针与调试分派实现 |
 | `core/elf.py` | 有界 ELF、动态符号、RELA / APS2 / RELR 解析 |
 | `core/loader.py` | `PT_LOAD`、多库符号、重定位、依赖构造函数顺序 |

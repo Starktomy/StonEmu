@@ -122,3 +122,31 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactError, "exceeds"):
             load_json(report)
         self.assertTrue(self.execute("trace-summary", report)["ok"])
+
+    def test_batch_order_failure_isolation_and_summary(self):
+        paths = [self.plan(5), self.plan(3, method="missing"), self.plan(8), self.plan(1)]
+        args = ["jni-call", self.workspace]
+        refs = [self.execute(*args, "--plan", p, expected=int(i == 1)) for i, p in enumerate(paths)]
+        for path in paths:
+            args.extend(["--plan", path])
+        batch = self.execute(*args, expected=1)
+        self.assertEqual(batch["runs"], refs)
+        output = self.root / "all.json"
+        self.assertIsNone(self.execute(*args, "--jobs", 2, "--report", output, "--quiet", expected=1))
+        self.assertEqual(load_json(output), batch)
+        summary = self.execute("trace-summary", output)
+        self.assertEqual([item["ok"] for item in summary["runs"]], [True, False, True, True])
+
+    def test_native_batch_does_not_retain_probes_or_buffers(self):
+        paths = []
+        for probes in ([{"rva": 0x2500}], []):
+            path = self.root / f"native-{len(paths)}.json"
+            path.write_text(json.dumps({"schema": 1, "probes": probes,
+                "calls": [{"rva": 0x2500, "args": [{"name": "x", "size": 8}, 0, 41]}]}))
+            paths.append(path)
+        result = self.execute("native", self.workspace, "--plan", paths[0], "--plan", paths[1])
+        left, right = result["runs"]
+        self.assertEqual(left["buffers"], right["buffers"])
+        self.assertEqual([event["kind"] for event in left["events"]], ["probe"])
+        self.assertFalse(right["events"])
+        self.assertEqual(right["calls"][0]["return_value"], "0x2a")
