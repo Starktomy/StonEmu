@@ -28,6 +28,7 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `core/elf.py` | 有界 ELF、动态符号、RELA / APS2 / RELR 解析 |
 | `core/loader.py` | `PT_LOAD`、多库符号、重定位、依赖构造函数顺序 |
 | `core/machine.py` | Unicorn、内存、堆、ABI 调用、探针、报告、执行上限 |
+| `android/memory.py` | ARM64 映射系统调用、页范围校验、文件视图和写回 |
 | `android/runtime.py` | 显式 Android/bionic 环境模型，不使用宿主文件或网络；实现 `SyscallHandler` |
 | `android/vfs.py` | `MemoryVFS`：`VFSProvider` 的内存虚拟文件系统实现 |
 | `android/resolver.py`、`procfs.py` | 动态虚拟文件、设备节点、进程和线程状态 |
@@ -119,8 +120,9 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 `malloc/calloc/realloc` 在加载内置 `libc.so` 时绑定真实 Scudo。为补偿 Unicorn 的
 AArch64 TBI 数据访问限制，平台通过 `runtime_library_patches` 对库 SHA256 和 24 条
 精确字节校验后，把内部 chunk header tag 的 ORR 指令在内存中替换为 `ADD #0`，并记录
-`runtime-code-patch`。`mmap` 支持预留区内的 `MAP_FIXED` 匿名提交和 `madvise` 匿名页
-丢弃/惰性释放模型，仍不等价真实 Linux 内存管理。`free` 是显式 guard：`alloc_boundary`/
+`runtime-code-patch`。匿名映射可用 `mremap` 扩缩和迁移，`MAP_FIXED` 可在预留区内替换页面。
+`madvise` 支持匿名页丢弃和惰性释放，`msync` 支持共享文件区间写回。
+具体限制见[内存映射与框架回归](api33-memory.md)。`free` 是显式 guard：`alloc_boundary`/
 harness 分配记审计事件并忽略，位于 mmap 预留区的真实分配指针尾调用解析到的真实 `free`；
 越过该边界或未知/已释放模型堆指针仍立即停止。
 

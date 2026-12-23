@@ -176,6 +176,7 @@ StonEMU 默认使用单线程模型。`pthread_create` 将工作线程登记到 
 | 比较 ELF、查看字符串和 ARM64 指令 | `inspect`、`diff`、`strings`、`native-disasm`、`xrefs`、`scan-pattern` |
 | 研究字节码 VM | `extract`、`scan-dispatch`、`handlers-from-dispatch`、`disasm`、`vm` |
 | 接入新的 ELF 构建 | [构建适配与验证流程](stonemu/docs/new-build.md) |
+| 分析 API 33 内存映射、框架依赖和初始化耗时 | [内核对照与五组 libandroid 回归](stonemu/docs/api33-memory.md) |
 | 保存、恢复或导入快照 | [快照格式与 Python API](stonemu/docs/snapshots.md) |
 | 扩展 CPU 后端、VFS、JNI 或调试器 | [接口定义](stonemu/interfaces.py) · [模块分工](stonemu/docs/architecture.md) |
 
