@@ -6,7 +6,7 @@ from pathlib import Path
 from unicorn import arm64_const as a
 
 from stonemu.android.formatting import Arguments, render
-from stonemu.android.jni import Jni, modified_utf8, decode_modified, signature
+from stonemu.android.jni import JNI, Jni, modified_utf8, decode_modified, signature
 from stonemu.android.runtime import Android
 from stonemu.core.loader import Loader
 from stonemu.core.machine import Machine, PAGE
@@ -758,6 +758,61 @@ class JniTests(unittest.TestCase):
         with self.assertRaisesRegex(ExecutionError, "out of bounds"):
             self.call("GetByteArrayRegion", array, 1, 5, pointer)
 
+    def test_critical_arrays_strings_direct_buffers_and_weak_refs(self):
+        array = self.call("NewIntArray", 3)
+        source = self.m.alloc(struct.pack("<3i", 7, -8, 9))
+        self.call("SetIntArrayRegion", array, 0, 3, source)
+        is_copy = self.m.alloc(1)
+        critical = self.call("GetPrimitiveArrayCritical", array, is_copy)
+        self.assertEqual(self.m.read(is_copy, 1), b"\1")
+        self.assertEqual(struct.unpack("<3i", self.m.read(critical, 12)), (7, -8, 9))
+        self.m.write(critical, struct.pack("<i", 55))
+        self.call("ReleasePrimitiveArrayCritical", array, critical, 0)
+        out = self.m.alloc(12)
+        self.call("GetIntArrayRegion", array, 0, 3, out)
+        self.assertEqual(struct.unpack("<3i", self.m.read(out, 12)), (55, -8, 9))
+        text = self.jni.string("xy")
+        copy_flag = self.m.alloc(1)
+        chars = self.call("GetStringCritical", text, copy_flag)
+        self.assertEqual(self.m.read(copy_flag, 1), b"\1")
+        self.assertEqual(self.m.read(chars, 6), "xy\0".encode("utf-16-le"))
+        self.call("ReleaseStringCritical", text, chars)
+        memory = self.m.alloc(b"A" * 16)
+        buffer = self.call("NewDirectByteBuffer", memory, 16)
+        self.assertEqual(self.call("GetDirectBufferAddress", buffer), memory)
+        self.assertEqual(self.call("GetDirectBufferCapacity", buffer), 16)
+        plain = self.jni.string("not direct")
+        self.assertEqual(self.call("GetDirectBufferAddress", plain), 0)
+        self.assertEqual(self.call("GetDirectBufferCapacity", plain), MASK)
+        self.assertEqual(self.call("GetObjectRefType", plain), 1)
+        self.assertEqual(self.call("GetObjectRefType", 0), 0)
+        for kind, expected in (("LocalRef", 1), ("GlobalRef", 2), ("WeakGlobalRef", 3)):
+            alias = self.call("New" + kind, plain)
+            self.assertEqual(self.call("GetObjectRefType", alias), expected)
+            self.assertEqual(self.call("IsSameObject", plain, alias), 1)
+            self.assertEqual(self.call("Delete" + kind, alias), 0)
+            self.assertEqual(self.call("GetObjectRefType", alias), 0)
+            self.assertEqual(self.jni.text(plain), "not direct")
+        with self.assertRaisesRegex(ExecutionError, "not mapped"):
+            self.call("NewDirectByteBuffer", 0, 16)
+
+    def test_critical_copy_pairing_commit_and_abort(self):
+        text = self.jni.string("test")
+        data = self.call("GetStringCritical", text, 0)
+        with self.assertRaisesRegex(ExecutionError, "mismatched"):
+            self.call("ReleaseStringChars", text, data)
+        self.call("ReleaseStringCritical", text, data)
+        array = self.call("NewByteArray", 1)
+        data = self.call("GetPrimitiveArrayCritical", array, 0)
+        with self.assertRaisesRegex(ExecutionError, "mismatched"):
+            self.call("ReleaseByteArrayElements", array, data, 0)
+        self.m.write(data, b"A")
+        self.call("ReleasePrimitiveArrayCritical", array, data, 1)
+        self.m.write(data, b"B")
+        self.call("ReleasePrimitiveArrayCritical", array, data, 2)
+        self.assertEqual(self.jni.get(array)["value"], b"A")
+        self.assertNotIn(data, self.jni.buffers)
+
     def test_vm_getenv_and_native_registration(self):
         output = self.m.alloc(8)
         entry = self.m.rq(self.jni.vm_table + 6 * 8)
@@ -782,12 +837,59 @@ class JniTests(unittest.TestCase):
         with self.assertRaisesRegex(ExecutionError, "class hierarchy"):
             self.call("IsAssignableFrom", first, second)
 
+    def test_class_hierarchy_and_array_assignability(self):
+        doc = {"schema": 1, "source": "synthetic class hierarchy",
+               "class_hierarchy": {
+                   "test/Sub": ["test/Base", "test/Iface"],
+                   "test/Base": ["java/lang/Object"],
+                   "test/Iface": ["java/lang/Object"],
+               }, "methods": []}
+        self.jni.load_model(doc)
+        base = self.jni.class_handle("test/Base")
+        sub = self.jni.class_handle("test/Sub")
+        iface = self.jni.class_handle("test/Iface")
+        other = self.jni.class_handle("test/Other")
+        self.assertEqual(self.call("IsAssignableFrom", sub, base), 1)
+        self.assertEqual(self.call("IsAssignableFrom", sub, iface), 1)
+        self.assertEqual(self.call("IsAssignableFrom", base, sub), 0)
+        self.assertEqual(self.call("IsAssignableFrom", sub, other), 0)
+        obj = self.jni.object("test/Sub")
+        self.assertEqual(self.call("IsInstanceOf", obj, base), 1)
+        self.assertEqual(self.call("IsInstanceOf", obj, iface), 1)
+        self.assertEqual(self.call("IsInstanceOf", obj, other), 0)
+        self.assertEqual(self.call("IsInstanceOf", 0, other), 1)
+        sub_array = self.jni.object("[Ltest/Sub;", [])
+        self.assertEqual(self.call("IsInstanceOf", sub_array, self.jni.class_handle("[Ltest/Base;")), 1)
+        self.assertEqual(self.call("IsInstanceOf", sub_array, self.jni.class_handle("[Ljava/lang/Object;")), 1)
+        self.assertEqual(self.call("IsInstanceOf", self.jni.object_array([]),
+                                   self.jni.class_handle("[Ltest/Base;")), 0)
+        self.assertEqual(self.call("IsAssignableFrom", self.jni.class_handle("java/lang/Object"), sub), 0)
+        matrix = self.call("NewObjectArray", 1, self.jni.class_handle("[Ltest/Sub;"), sub_array)
+        self.assertEqual(self.call("GetObjectArrayElement", matrix, 0), sub_array)
+        self.assertEqual(self.call("IsInstanceOf", matrix, self.jni.class_handle("[[Ltest/Base;")), 1)
+        self.assertTrue(self.jni.is_assignable("[[I", "[Ljava/lang/Object;"))
+        self.assertFalse(self.jni.is_assignable("[[I", "[[J"))
+        with self.assertRaisesRegex(ExecutionError, "class hierarchy"):
+            self.call("IsAssignableFrom", other, base)
+        for invalid in ({"a/B": ["a/B"]}, {"a/A": ["a/B"], "a/B": ["a/A"]}, {"a/A": []},
+                        {"a/A": "a/B"}, {"a/A": [{}]}):
+            with self.subTest(hierarchy=invalid), self.assertRaises(ArtifactError):
+                self.jni.load_model({"schema": 1, "source": "bad hierarchy", "class_hierarchy": invalid})
+        deep = {f"test/C{i}": [f"test/C{i + 1}"] for i in range(4096)}
+        self.jni.load_model({"schema": 1, "source": "deep hierarchy", "class_hierarchy": deep})
+        self.assertTrue(self.jni.is_assignable("test/C0", "test/C4096"))
+
     def test_jvalue_float_and_double_return_register(self):
         cls = self.jni.class_handle("test/Class")
         self.jni.register("test/Class", "scale", "(F)D", lambda obj, args: args[0] * 2, static=True)
         method = self.jni.method("test/Class", "scale", "(F)D", static=True)
         values = self.m.alloc(struct.pack("<fI", 1.25, 0))
         self.call("CallStaticDoubleMethodA", cls, method, values)
+        bits = self.m.uc.reg_read(a.UC_ARM64_REG_D0)
+        self.assertEqual(struct.unpack("<d", struct.pack("<Q", bits))[0], 2.5)
+        entry = self.m.rq(self.jni.table + JNI["CallStaticDoubleMethod"] * 8)
+        promoted = struct.unpack("<Q", struct.pack("<d", 1.25))[0]
+        self.m.call(entry, [self.jni.env, cls, method], registers={a.UC_ARM64_REG_D0: promoted})
         bits = self.m.uc.reg_read(a.UC_ARM64_REG_D0)
         self.assertEqual(struct.unpack("<d", struct.pack("<Q", bits))[0], 2.5)
         with self.assertRaisesRegex(ExecutionError, "return type"):
@@ -1047,6 +1149,107 @@ class JniTests(unittest.TestCase):
                 {"class": "test/Api", "name": "bad", "signature": "()[B", "static": True, "action": bad}]}
             with self.subTest(action=bad), self.assertRaises(ArtifactError):
                 self.jni.load_model(invalid)
+
+    def test_java_model_float_integer_arrays_and_when_conditions(self):
+        doc = {
+            "schema": 1, "source": "synthetic extended Java model",
+            "objects": {
+                "holder": {"class": "test/Holder", "fields": {
+                    "ratio": {"type": "float", "value": 1.5},
+                    "scale": {"type": "double", "value": 2.25},
+                    "ints": {"type": "int_array", "values": [-1, 2, 3]},
+                    "longs": {"type": "long_array", "values": [1, 4294967296]}}}},
+            "static_fields": [
+                {"class": "test/Api", "name": "SF", "signature": "D",
+                 "value": {"type": "double", "value": 3.5}},
+                {"class": "test/Api", "name": "IF", "signature": "[I",
+                 "value": {"type": "int_array", "values": [9, 8]}}],
+            "methods": [
+                {"class": "test/Api", "name": "holder", "signature": "()Ltest/Holder;", "static": True,
+                 "action": {"kind": "return_object", "object": "holder"}},
+                {"class": "test/Api", "name": "ints", "signature": "()[I", "static": True,
+                 "action": {"kind": "int_array", "values": [4, -5]}},
+                {"class": "test/Api", "name": "floatCond", "signature": "(F)I", "static": True,
+                 "when": [{"index": 0, "equals": 1.5}],
+                 "action": {"kind": "constant", "value": 11}},
+                {"class": "test/Api", "name": "floatCond", "signature": "(F)I", "static": True,
+                 "action": {"kind": "constant", "value": 22}},
+                {"class": "test/Api", "name": "doubleCond", "signature": "(D)I", "static": True,
+                 "when": [{"index": 0, "in": [2.5, 3.5]}],
+                 "action": {"kind": "constant", "value": 33}},
+                {"class": "test/Api", "name": "doubleCond", "signature": "(D)I", "static": True,
+                 "action": {"kind": "constant", "value": 44}}]}
+        self.jni.load_model(doc)
+        api = self.jni.class_handle("test/Api")
+        holder_mid = self.call("GetStaticMethodID", api, self.m.alloc(b"holder\0"),
+                               self.m.alloc(b"()Ltest/Holder;\0"))
+        holder = self.call("CallStaticObjectMethod", api, holder_mid)
+        hcls = self.jni.class_handle("test/Holder")
+
+        def field_id(name, desc):
+            return self.call("GetFieldID", hcls, self.m.alloc(name.encode() + b"\0"),
+                             self.m.alloc(desc.encode() + b"\0"))
+
+        self.call("GetFloatField", holder, field_id("ratio", "F"))
+        self.assertEqual(struct.unpack("<f", struct.pack("<I", self.m.uc.reg_read(a.UC_ARM64_REG_S0) & 0xFFFFFFFF))[0], 1.5)
+        self.call("GetDoubleField", holder, field_id("scale", "D"))
+        self.assertEqual(struct.unpack("<d", struct.pack("<Q", self.m.uc.reg_read(a.UC_ARM64_REG_D0) & MASK))[0], 2.25)
+        ints = self.call("GetObjectField", holder, field_id("ints", "[I"))
+        self.assertEqual(self.call("GetArrayLength", ints), 3)
+        out = self.m.alloc(16)
+        self.call("GetIntArrayRegion", ints, 0, 3, out)
+        self.assertEqual(struct.unpack("<3i", self.m.read(out, 12)), (-1, 2, 3))
+        longs = self.call("GetObjectField", holder, field_id("longs", "[J"))
+        self.assertEqual(self.call("GetArrayLength", longs), 2)
+        self.call("GetLongArrayRegion", longs, 0, 2, out)
+        self.assertEqual(struct.unpack("<2q", self.m.read(out, 16)), (1, 4294967296))
+        sf = self.call("GetStaticFieldID", api, self.m.alloc(b"SF\0"), self.m.alloc(b"D\0"))
+        self.call("GetStaticDoubleField", api, sf)
+        self.assertEqual(struct.unpack("<d", struct.pack("<Q", self.m.uc.reg_read(a.UC_ARM64_REG_D0) & MASK))[0], 3.5)
+        entry = self.m.rq(self.jni.table + JNI["SetStaticDoubleField"] * 8)
+        self.m.call(entry, [self.jni.env, api, sf],
+                    registers={a.UC_ARM64_REG_D0: struct.unpack("<Q", struct.pack("<d", 6.25))[0]})
+        self.call("GetStaticDoubleField", api, sf)
+        self.assertEqual(struct.unpack("<d", struct.pack("<Q", self.m.uc.reg_read(a.UC_ARM64_REG_D0) & MASK))[0], 6.25)
+        static_ints = self.call("GetStaticFieldID", api, self.m.alloc(b"IF\0"), self.m.alloc(b"[I\0"))
+        static_array = self.call("GetStaticObjectField", api, static_ints)
+        self.call("GetIntArrayRegion", static_array, 0, 2, out)
+        self.assertEqual(struct.unpack("<2i", self.m.read(out, 8)), (9, 8))
+        ints_mid = self.call("GetStaticMethodID", api, self.m.alloc(b"ints\0"), self.m.alloc(b"()[I\0"))
+        action_array = self.call("CallStaticObjectMethod", api, ints_mid)
+        self.assertEqual(self.call("GetArrayLength", action_array), 2)
+        self.call("GetIntArrayRegion", action_array, 0, 2, out)
+        self.assertEqual(struct.unpack("<2i", self.m.read(out, 8)), (4, -5))
+        float_mid = self.call("GetStaticMethodID", api, self.m.alloc(b"floatCond\0"), self.m.alloc(b"(F)I\0"))
+        for value, expected in ((1.5, 11), (2.0, 22)):
+            jvalue = self.m.alloc(struct.pack("<fI", value, 0))
+            self.assertEqual(self.call("CallStaticIntMethodA", api, float_mid, jvalue), expected)
+        double_mid = self.call("GetStaticMethodID", api, self.m.alloc(b"doubleCond\0"), self.m.alloc(b"(D)I\0"))
+        for value, expected in ((2.5, 33), (3.5, 33), (1.25, 44)):
+            jvalue = self.m.alloc(struct.pack("<d", value))
+            self.assertEqual(self.call("CallStaticIntMethodA", api, double_mid, jvalue), expected)
+        for bad in (
+                {"schema": 1, "source": "bad", "objects": {"x": {"class": "x", "fields": {"f": {"type": "float", "value": float("inf")}}}}},
+                {"schema": 1, "source": "bad", "objects": {"x": {"class": "x", "fields": {"f": {"type": "double", "value": "1"}}}}},
+                {"schema": 1, "source": "bad", "objects": {"x": {"class": "x", "fields": {"a": {"type": "int_array", "values": [1 << 31]}}}}},
+                {"schema": 1, "source": "bad", "methods": [{"class": "a", "name": "b", "signature": "()[I", "static": True,
+                                                             "action": {"kind": "int_array", "values": ["1"]}}]}):
+            with self.subTest(model=str(bad)[:60]), self.assertRaises(ArtifactError):
+                self.jni.load_model(bad)
+
+    def test_model_rejects_descriptor_mismatches_and_unrepresentable_values(self):
+        spec = {"schema": 1, "source": "invalid input"}
+        for value in ({"type": "object", "object": []}, {"type": "double", "value": 10**400},
+                      {"type": "int_array", "values": [1]}):
+            with self.assertRaises(ArtifactError):
+                self.jni.load_model(dict(spec, static_fields=[{"class": "test/Class", "name": "bad",
+                                                                "signature": "D", "value": value}]))
+        with self.assertRaisesRegex(ArtifactError, "descriptor"):
+            self.jni.load_model(dict(spec, methods=[{"class": "test/Class", "name": "bad", "static": True,
+                                                      "signature": "()[I", "action": {"kind": "long_array",
+                                                                                      "values": [1]}}]))
+        with self.assertRaises(ArtifactError):
+            self.jni.encode_argument("D", 10**400)
 
     def test_jni_exception_boundaries(self):
         cls = self.jni.class_handle("java/lang/IllegalStateException")

@@ -37,7 +37,12 @@ JNI = {"GetVersion": 4, "FindClass": 6, "Throw": 13, "ThrowNew": 14,
        "GetArrayLength": 171, "NewObjectArray": 172, "GetObjectArrayElement": 173,
        "SetObjectArrayElement": 174, "RegisterNatives": 215, "UnregisterNatives": 216,
        "MonitorEnter": 217, "MonitorExit": 218, "GetJavaVM": 219,
-       "GetStringRegion": 220, "GetStringUTFRegion": 221, "ExceptionCheck": 228}
+       "GetStringRegion": 220, "GetStringUTFRegion": 221,
+       "GetPrimitiveArrayCritical": 222, "ReleasePrimitiveArrayCritical": 223,
+       "GetStringCritical": 224, "ReleaseStringCritical": 225,
+       "NewWeakGlobalRef": 226, "DeleteWeakGlobalRef": 227, "ExceptionCheck": 228,
+       "NewDirectByteBuffer": 229, "GetDirectBufferAddress": 230,
+       "GetDirectBufferCapacity": 231, "GetObjectRefType": 232}
 TYPES = ("Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double", "Void")
 for i, typ in enumerate(TYPES):
     for j, suffix in enumerate(("", "V", "A")):
@@ -50,6 +55,8 @@ for i, typ in enumerate(TYPES[:-1]):
     JNI["SetStatic" + typ + "Field"] = 154 + i
 ARRAY_TYPES = (("Boolean", "Z", 1), ("Byte", "B", 1), ("Char", "C", 2), ("Short", "S", 2),
                ("Int", "I", 4), ("Long", "J", 8), ("Float", "F", 4), ("Double", "D", 8))
+PRIMITIVE_ARRAYS = {"[" + descriptor for _, descriptor, _ in ARRAY_TYPES}
+REF_TYPES = {"LocalRef": 1, "GlobalRef": 2, "WeakGlobalRef": 3}
 for i, (typ, _, _) in enumerate(ARRAY_TYPES):
     JNI["New" + typ + "Array"] = 175 + i
     JNI["Get" + typ + "ArrayElements"] = 183 + i
@@ -95,7 +102,7 @@ def signature(text):
         else:
             raise ArtifactError("invalid JNI primitive descriptor")
         return text[start:pos], pos
-    if not text.startswith("("):
+    if not isinstance(text, str) or not text.startswith("("):
         raise ArtifactError("JNI method descriptor must start with '('")
     params, pos = [], 1
     while pos < len(text) and text[pos] != ")":
@@ -119,9 +126,13 @@ class Jni(JavaBridge):
         self.objects, self.methods, self.fields = {}, {}, {}
         self.classes, self.handlers, self.natives = {}, {}, {}
         self.buffers = {}
+        self.references = {}
+        self.static_descriptors = {}
         self.static_fields = {}
         self.named_objects = {}
         self.object_specs = {}
+        self.class_hierarchy = {}
+        self.known_classes = set()
         self.model_meta = None
         self.stack_trace_spec = dict(DEFAULT_STACK_TRACE)
         self.stack_trace = None
@@ -192,9 +203,46 @@ class Jni(JavaBridge):
                 handle = self.object("[B", bytearray(raw))
                 self.objects[handle]["width"] = 1
                 return handle
+        elif kind in ("int_array", "long_array"):
+            descriptor, width, fmt = ("[I", 4, "<i") if kind == "int_array" else ("[J", 8, "<q")
+            values = list(action["values"])
+            raw = b"".join(struct.pack(fmt, value) for value in values)
+            def handler(obj, args, descriptor=descriptor, width=width, raw=raw):
+                handle = self.object(descriptor, bytearray(raw))
+                self.objects[handle]["width"] = width
+                return handle
         else:
             raise ArtifactError("unsupported Java model action")
         return handler
+
+    def _decode_model_value(self, raw):
+        if type(raw) is bool:
+            return int(raw)
+        if type(raw) is int:
+            return raw
+        if not isinstance(raw, dict):
+            raise ArtifactError("unsupported Java model value")
+        kind = raw.get("type")
+        if kind == "string":
+            return self.string(raw["value"])
+        if kind == "object":
+            return self.named_object(raw["object"])
+        if kind == "bytes":
+            handle = self.object("[B", bytearray.fromhex(raw["value"]))
+            self.objects[handle]["width"] = 1
+            return handle
+        if kind == "object_array":
+            return self.object_array([self.named_object(name) for name in raw["objects"]])
+        if kind in ("int_array", "long_array"):
+            descriptor, width, fmt = ("[I", 4, "<i") if kind == "int_array" else ("[J", 8, "<q")
+            handle = self.object(descriptor, bytearray(b"".join(struct.pack(fmt, value) for value in raw["values"])))
+            self.objects[handle]["width"] = width
+            return handle
+        if kind == "float":
+            return struct.unpack("<f", struct.pack("<f", float(raw["value"])))[0]
+        if kind == "double":
+            return float(raw["value"])
+        raise ArtifactError("unsupported Java model value")
 
     def _condition_matches(self, param, actual, values):
         if param == "Ljava/lang/String;":
@@ -214,6 +262,19 @@ class Jni(JavaBridge):
                 return False
             normalized = actual & ((1 << 64) - 1)
             return any(normalized == (int(value) & ((1 << 64) - 1)) for value in values)
+        if param in ("F", "D"):
+            if type(actual) not in (int, float):
+                return False
+            current = float(actual)
+            if param == "F":
+                current = struct.unpack("<f", struct.pack("<f", current))[0]
+            for value in values:
+                expected = float(value)
+                if param == "F":
+                    expected = struct.unpack("<f", struct.pack("<f", expected))[0]
+                if current == expected:
+                    return True
+            return False
         return False
 
     def load_model(self, document):
@@ -228,17 +289,17 @@ class Jni(JavaBridge):
         )
         self.stack_trace = None
         self.object_specs = dict(document.get("objects", {}))
+        self.named_objects = {}
+        hierarchy = document.get("class_hierarchy", {})
+        self.class_hierarchy = {child: tuple(parents) for child, parents in hierarchy.items()}
+        self.known_classes = set(self.class_hierarchy)
+        for parents in self.class_hierarchy.values():
+            self.known_classes.update(parents)
+        self.static_fields = {}
+        self.static_descriptors = {}
         for item in document.get("static_fields", []):
-            raw = item["value"]
-            if isinstance(raw, dict) and raw["type"] == "string":
-                value = self.string(raw["value"])
-            elif isinstance(raw, dict) and raw["type"] == "object":
-                value = self.named_object(raw["object"])
-            elif type(raw) is bool:
-                value = int(raw)
-            else:
-                value = raw
-            self.static_fields[(item["class"], item["name"])] = value
+            self.static_descriptors[(item["class"], item["name"])] = item["signature"]
+            self.static_fields[(item["class"], item["name"])] = self._decode_model_value(item["value"])
         grouped, order = {}, []
         for item in document.get("methods", []):
             key = (item["class"], item["name"], item["signature"], item["static"])
@@ -268,7 +329,8 @@ class Jni(JavaBridge):
                 raise ExecutionError("Java model method has no matching condition: " + repr(key))
             self.register(key[0], key[1], key[2], handler, static=key[3])
         self.model_meta = {"source": document["source"], "objects": len(self.object_specs),
-                           "methods": len(document.get("methods", []))}
+                           "methods": len(document.get("methods", [])),
+                           "class_hierarchy": len(self.class_hierarchy)}
 
     def named_object(self, name):
         if name not in self.object_specs:
@@ -278,21 +340,37 @@ class Jni(JavaBridge):
             handle = self.object(spec["class"], model=spec.get("model"))
             self.named_objects[name] = handle
             for field_name, raw in spec.get("fields", {}).items():
-                if isinstance(raw, dict) and raw["type"] == "string":
-                    value = self.string(raw["value"])
-                elif isinstance(raw, dict) and raw["type"] == "object":
-                    value = self.named_object(raw["object"])
-                elif isinstance(raw, dict) and raw["type"] == "object_array":
-                    value = self.object_array([self.named_object(name) for name in raw["objects"]])
-                elif isinstance(raw, dict) and raw["type"] == "bytes":
-                    value = self.object("[B", bytearray.fromhex(raw["value"]))
-                    self.objects[value]["width"] = 1
-                elif type(raw) is bool:
-                    value = int(raw)
-                else:
-                    value = raw
-                self.objects[handle]["fields"][field_name] = value
+                self.objects[handle]["fields"][field_name] = self._decode_model_value(raw)
         return self.named_objects[name]
+
+    def is_assignable(self, source, target):
+        """Return whether source can be cast to target using declared hierarchy."""
+        while source.startswith("[") and target.startswith("["):
+            source, target = source[1:], target[1:]
+            if len(source) == 1 or len(target) == 1:
+                return source == target
+            if source.startswith("L") and source.endswith(";"):
+                source = source[1:-1]
+            if target.startswith("L") and target.endswith(";"):
+                target = target[1:-1]
+        if source == target or target == "java/lang/Object":
+            return True
+        if source.startswith("["):
+            return target in ("java/lang/Cloneable", "java/io/Serializable")
+        if source == "java/lang/Object" or target.startswith("["):
+            return False
+        if source not in self.known_classes:
+            raise Unsupported("JNI class hierarchy not supplied for " + source + " vs " + target)
+        stack, seen = [source], set()
+        while stack:
+            current = stack.pop()
+            if current == target:
+                return True
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(self.class_hierarchy.get(current, ()))
+        return False
 
     def get(self, handle, cls=None):
         if handle not in self.objects or cls is not None and self.objects[handle]["class"] != cls:
@@ -313,6 +391,34 @@ class Jni(JavaBridge):
     def object_array(self, values):
         return self.object("[Ljava/lang/Object;", list(values))
 
+    def _canonical(self, handle):
+        return self.references.get(handle, (handle, 1))[0]
+
+    def _copy_buffer(self, kind, data):
+        m = self.m
+        pointer = m.alloc(data)
+        self.buffers[pointer] = (self._canonical(m.reg(1)), kind)
+        if m.reg(2):
+            m.write(m.reg(2), b"\1")
+        return pointer
+
+    def _release_buffer(self, kind, array=None):
+        m = self.m
+        pointer = m.reg(2)
+        if self.buffers.get(pointer) != (self._canonical(m.reg(1)), kind):
+            raise ExecutionError("release of mismatched JNI buffer: " + kind)
+        if array is not None:
+            mode = m.reg(3)
+            if mode not in (0, 1, 2):
+                raise ExecutionError("invalid JNI array release mode")
+            if mode != 2:  # JNI_ABORT
+                array[:] = m.read(pointer, len(array))
+            if mode == 1:  # JNI_COMMIT keeps the copy alive.
+                return 0
+        del self.buffers[pointer]
+        m.free(pointer)
+        return 0
+
     def method(self, cls, name, desc, *, static=False):
         signature(desc)
         key = (cls, name, desc, static)
@@ -324,6 +430,8 @@ class Jni(JavaBridge):
         return handle
 
     def field(self, cls, name, desc, *, static=False):
+        if static and self.static_descriptors.get((cls, name), desc) != desc:
+            raise ArtifactError("JNI static field descriptor differs from Java model")
         params, result = signature("(" + desc + ")V")
         if len(params) != 1 or result != "V":
             raise ArtifactError("invalid JNI field descriptor")
@@ -409,7 +517,9 @@ class Jni(JavaBridge):
             self.register(class_name, value_method, "()" + descriptor, lambda obj, args: self.get(obj)["value"])
 
     def _map_key(self, handle):
-        return ("string", self.text(handle)) if handle and self.get(handle)["class"] == "java/lang/String" else ("handle", handle)
+        if handle and self.get(handle)["class"] == "java/lang/String":
+            return ("string", self.text(handle))
+        return ("handle", self._canonical(handle))
 
     def _map_put(self, obj, args):
         values = self.get(obj)["value"]
@@ -451,32 +561,15 @@ class Jni(JavaBridge):
                 else:
                     result.append(bits)
             return result
-        if mode == "":
-            sp = self.m.backend.reg_read(a.UC_ARM64_REG_SP)
-            result, gp, fp, stack_offset = [], 0, 0, 0
-            for param in params:
-                if param in ("F", "D"):
-                    if fp < 8:
-                        bits = self.m.backend.reg_read(getattr(a, "UC_ARM64_REG_D" + str(fp)))
-                        fp += 1
-                    else:
-                        slot = sp + stack_offset
-                        bits = self.m.rq(slot)
-                        stack_offset += 8
-                    if param == "F":
-                        result.append(struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0])
-                    else:
-                        result.append(struct.unpack("<d", struct.pack("<Q", bits & MASK))[0])
-                else:
-                    if 3 + gp < 8:
-                        result.append(self.m.reg(3 + gp))
-                        gp += 1
-                    else:
-                        result.append(self.m.rq(sp + stack_offset))
-                        stack_offset += 8
-            return result
+        # C varargs promote jfloat to double. Only the jvalue[] form uses a float slot.
         source = Arguments(self.m, first=3, va_list=self.m.reg(3) if mode == "V" else None)
-        return [source.take(param in ("F", "D")) for param in params]
+        result = []
+        for param in params:
+            value = source.take(param in ("F", "D"))
+            if param == "F":
+                value = struct.unpack("<f", struct.pack("<f", value))[0]
+            result.append(value)
+        return result
 
     def dispatch(self, name):
         m = self.m
@@ -519,16 +612,31 @@ class Jni(JavaBridge):
             return 0
         if name == "FatalError":
             raise ExecutionError("JNI FatalError called by target")
-        if name in ("NewGlobalRef", "NewLocalRef"):
-            if m.reg(1):
-                self.get(m.reg(1))
-            return m.reg(1)
-        if name in ("DeleteGlobalRef", "DeleteLocalRef", "EnsureLocalCapacity", "PushLocalFrame"):
-            return 0  # Handles live for this bounded research session, not ART GC.
+        if name in ("NewGlobalRef", "NewLocalRef", "NewWeakGlobalRef"):
+            if not m.reg(1):
+                return 0
+            record = self.get(m.reg(1))
+            handle = m.alloc(16)
+            self.objects[handle] = record
+            self.references[handle] = (self._canonical(m.reg(1)), REF_TYPES[name[3:]])
+            return handle
+        if name in ("DeleteGlobalRef", "DeleteLocalRef", "DeleteWeakGlobalRef"):
+            handle = m.reg(1)
+            if handle in self.references:
+                if self.references[handle][1] != REF_TYPES[name[6:]]:
+                    raise ExecutionError("JNI reference type mismatch")
+                del self.references[handle], self.objects[handle]
+                m.free(handle)
+            return 0  # The underlying session object stays alive.
+        if name in ("EnsureLocalCapacity", "PushLocalFrame"):
+            return 0
+        if name == "GetObjectRefType":
+            handle = m.reg(1)
+            return self.references.get(handle, (handle, 1))[1] if handle in self.objects else 0
         if name == "PopLocalFrame":
             return m.reg(1)
         if name == "IsSameObject":
-            return int(m.reg(1) == m.reg(2))
+            return int(self._canonical(m.reg(1)) == self._canonical(m.reg(2)))
         if name == "GetObjectClass":
             return self.class_handle(self.get(m.reg(1))["class"])
         if name == "IsInstanceOf":
@@ -536,15 +644,11 @@ class Jni(JavaBridge):
             if not m.reg(1):
                 return 1
             actual = self.get(m.reg(1))["class"]
-            if actual != cls and cls != "java/lang/Object":
-                raise Unsupported("JNI class hierarchy not supplied for " + actual + " vs " + cls)
-            return 1
+            return int(self.is_assignable(actual, cls))
         if name == "IsAssignableFrom":
             first = self.get(m.reg(1), "java/lang/Class")["value"]
             second = self.get(m.reg(2), "java/lang/Class")["value"]
-            if first == second or first == "java/lang/Object" or second == "java/lang/Object":
-                return 1
-            raise Unsupported("JNI class hierarchy not supplied for " + first + " vs " + second)
+            return int(self.is_assignable(first, second))
         if name in ("GetMethodID", "GetStaticMethodID"):
             cls_name = self.get(m.reg(1), "java/lang/Class")["value"]
             member = m.cstr(m.reg(2)).decode()
@@ -607,7 +711,7 @@ class Jni(JavaBridge):
             if field_static != static:
                 raise ExecutionError("JNI static/instance field mismatch")
             if kind == "Object":
-                value = m.reg(3)
+                value = self._canonical(m.reg(3))
                 if value:
                     self.get(value)
             elif kind in ("Float", "Double"):
@@ -663,20 +767,12 @@ class Jni(JavaBridge):
         if name in ("GetStringLength", "GetStringUTFLength"):
             value = self.text(m.reg(1))
             return len(modified_utf8(value)) if "UTF" in name else len(value.encode("utf-16-le", "surrogatepass")) // 2
-        if name in ("GetStringChars", "GetStringUTFChars"):
+        if name in ("GetStringChars", "GetStringUTFChars", "GetStringCritical"):
             value = self.text(m.reg(1))
             raw = modified_utf8(value) + b"\0" if "UTF" in name else value.encode("utf-16-le", "surrogatepass") + b"\0\0"
-            pointer = m.alloc(raw)
-            self.buffers[pointer] = m.reg(1)
-            if m.reg(2):
-                m.write(m.reg(2), b"\1")
-            return pointer
-        if name in ("ReleaseStringChars", "ReleaseStringUTFChars"):
-            pointer = m.reg(2)
-            if self.buffers.pop(pointer, None) != m.reg(1):
-                raise ExecutionError("release of mismatched JNI string buffer")
-            m.free(pointer)
-            return 0
+            return self._copy_buffer(name[3:], raw)
+        if name in ("ReleaseStringChars", "ReleaseStringUTFChars", "ReleaseStringCritical"):
+            return self._release_buffer(name[7:])
         if name in ("GetStringRegion", "GetStringUTFRegion"):
             raw = self.text(m.reg(1)).encode("utf-16-le", "surrogatepass")
             start, size = m.reg(2), m.reg(3)
@@ -691,7 +787,9 @@ class Jni(JavaBridge):
             n = m.reg(1)
             if n > 100000:
                 raise ExecutionError("JNI object array budget")
-            return self.object_array([m.reg(3)] * n)
+            component = self.get(m.reg(2), "java/lang/Class")["value"]
+            descriptor = "[" + component if component.startswith("[") else "[L" + component + ";"
+            return self.object(descriptor, [self._canonical(m.reg(3))] * n)
         if name == "GetArrayLength":
             record = self.get(m.reg(1))
             if not record["class"].startswith("["):
@@ -699,14 +797,14 @@ class Jni(JavaBridge):
             return len(record["value"]) // record.get("width", 1)
         if name in ("GetObjectArrayElement", "SetObjectArrayElement"):
             record = self.get(m.reg(1))
-            if not record["class"].startswith("[L"):
+            if not record["class"].startswith(("[L", "[[")):
                 raise ExecutionError("object array operation on non-object array")
             values = record["value"]
             if m.reg(2) >= len(values):
                 raise ExecutionError("JNI object index out of bounds")
             if name == "GetObjectArrayElement":
                 return values[m.reg(2)]
-            values[m.reg(2)] = m.reg(3)
+            values[m.reg(2)] = self._canonical(m.reg(3))
             return 0
         for typ, descriptor, width in ARRAY_TYPES:
             if name == "New" + typ + "Array":
@@ -727,22 +825,31 @@ class Jni(JavaBridge):
                     raw[start * width:(start + count) * width] = m.read(m.reg(4), count * width)
                 return 0
             if name == "Get" + typ + "ArrayElements":
-                pointer = m.alloc(self.get(m.reg(1), "[" + descriptor)["value"])
-                self.buffers[pointer] = m.reg(1)
-                if m.reg(2):
-                    m.write(m.reg(2), b"\1")
-                return pointer
+                return self._copy_buffer(name[3:], self.get(m.reg(1), "[" + descriptor)["value"])
             if name == "Release" + typ + "ArrayElements":
-                pointer = m.reg(2)
-                if self.buffers.get(pointer) != m.reg(1) or m.reg(3) not in (0, 1, 2):
-                    raise ExecutionError("JNI array release mismatch")
-                raw = self.get(m.reg(1), "[" + descriptor)["value"]
-                if m.reg(3) != 2:
-                    raw[:] = m.read(pointer, len(raw))
-                if m.reg(3) != 1:
-                    del self.buffers[pointer]
-                    m.free(pointer)
-                return 0
+                return self._release_buffer(name[7:], self.get(m.reg(1), "[" + descriptor)["value"])
+        if name in ("GetPrimitiveArrayCritical", "ReleasePrimitiveArrayCritical"):
+            record = self.get(m.reg(1))
+            if record["class"] not in PRIMITIVE_ARRAYS:
+                raise ExecutionError(name + " on non-primitive array")
+            if name.startswith("Get"):
+                return self._copy_buffer("PrimitiveArrayCritical", record["value"])
+            return self._release_buffer("PrimitiveArrayCritical", record["value"])
+        if name == "NewDirectByteBuffer":
+            address, capacity = m.reg(1), m.reg(2)
+            if capacity > 1 << 30:
+                raise ExecutionError("direct buffer bounds")
+            if not address or not m.contains(address, max(1, capacity), 0):
+                raise ExecutionError("direct buffer memory is not mapped")
+            handle = self.object("java/nio/DirectByteBuffer")
+            self.objects[handle]["direct_buffer"] = {"address": address, "capacity": capacity}
+            return handle
+        if name in ("GetDirectBufferAddress", "GetDirectBufferCapacity"):
+            record = self.get(m.reg(1))
+            info = record.get("direct_buffer")
+            if info is None:
+                return 0 if name == "GetDirectBufferAddress" else -1
+            return info["address"] if name == "GetDirectBufferAddress" else info["capacity"]
         if name == "RegisterNatives":
             cls = self.get(m.reg(1), "java/lang/Class")["value"]
             table, count = m.reg(2), m.reg(3)
@@ -818,7 +925,10 @@ class Jni(JavaBridge):
         if descriptor in ("F", "D"):
             if type(spec) not in (int, float):
                 raise ArtifactError("floating JNI argument needs int or float")
-            value = float(spec)
+            try:
+                value = float(spec)
+            except OverflowError as error:
+                raise ArtifactError("floating JNI argument outside binary64 range") from error
             if not math.isfinite(value):
                 raise ArtifactError("non-finite floating JNI argument")
             if descriptor == "F":
@@ -1035,6 +1145,11 @@ class Jni(JavaBridge):
         key = self.methods[method]
         if not key[3]:
             self.get(obj)
+        if self.references:
+            obj = self._canonical(obj)
+            params, _ = signature(key[2])
+            args = [self._canonical(value) if param.startswith(("L", "[")) else value
+                    for param, value in zip(params, args)]
         self.m.event("java-call", class_name=key[0], method=key[1], signature=key[2], static=key[3],
                      arguments=[self._event_argument(arg) for arg in args])
         if key in self.handlers:

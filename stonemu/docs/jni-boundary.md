@@ -40,8 +40,16 @@ StonEMU 不执行 DEX/ART 字节码，也不把 App 的 Java 方法硬编码进�
 - `objects` 名称在模型内唯一；`model` 目前支持 `plain`（默认）和 `class_loader`。
   `class_loader` 对象支持 `loadClass`/`findClass`，返回符号 Class 句柄并记录
   `java-classloader` 替代，不初始化 DEX。
-- 对象字段值支持 64 位整数/布尔、`{"type":"string","value":"..."}` 以及
-  `{"type":"object","object":"..."}` 引用。
+- 对象字段值支持 64 位整数/布尔、`{"type":"string","value":"..."}`、`{"type":"object","object":"..."}`、
+  `{"type":"bytes","value":"<hex>"}`（`byte[]`）、`{"type":"object_array","objects":[...]}`、
+  `{"type":"int_array","values":[...]}`（`int[]`）、`{"type":"long_array","values":[...]}`（`long[]`）、
+  `{"type":"float","value":1.5}`（binary32）以及 `{"type":"double","value":2.25}`。
+  `static_fields` 接受同样的值类型，并可通过 `SetStatic*Field` 在运行中修改。
+- 顶层可选 `class_hierarchy` 对象声明类继承/接口关系，例如
+  `{"com/example/Sub": ["com/example/Base", "java/lang/Runnable"]}`。校验会拒绝自引用、
+  环和空父类列表；声明后 `IsAssignableFrom`/`IsInstanceOf` 支持传递闭包、接口和对象数组
+  协变。按源类声明的父类和接口判断可达性。除同类、Object 和数组的内建规则外，
+  未声明的源类会报 `JNI class hierarchy not supplied`。
 - 顶层可选 `stack_trace` 对象设置 `{"class":"...","method":"...","file":"...","line":-2}`，
   用于配置 `Thread.getStackTrace` 返回的合成单帧；未提供时使用通用默认帧
   `synthetic/NativeEntry` / `invoke` / `NativeEntry.java` / `-2`。
@@ -52,12 +60,17 @@ StonEMU 不执行 DEX/ART 字节码，也不把 App 的 Java 方法硬编码进�
   - `string`：创建 Java String 并返回句柄。
   - `field`：返回实例对象上同名字段的句柄/整数。
   - `store_fields`：把指定参数下标写入实例字段（用于 `<init>` 等）。
+  - `class_array`：返回 `Class[]` 数组。
+  - `parameter`：原样返回指定参数。
+  - `bytes`：返回指定十六进制内容的 `byte[]`。
+  - `int_array` / `long_array`：返回 `values` 指定的 `int[]` / `long[]`。
 - 方法可带可选 `when` 条件列表（1..16 项），用于在同一个方法键下按实参返回不同真实
   设备值。每项为 `{"index": 参数下标, "equals": 值}` 或
   `{"index": 参数下标, "in": [值, ...]}`；条件按文档顺序匹配，无条件条目作为最后兜底；
   没有条目匹配时抛出 `Java model method has no matching condition`，不会猜测默认值。
-  条件参数目前支持整数/布尔类型和 `Ljava/lang/String;`（按 Java String 文本比较），
-  其他引用类型或数组参数必须显式扩展模型。示例：
+  条件参数支持整数/布尔类型、`Ljava/lang/String;`（按 Java String 文本比较）以及
+  `F`/`D`（按有限浮点数值比较，`F` 先按 binary32 舍入），其他引用类型或数组参数
+  必须显式扩展模型。示例：
   ```json
   {"class": "test/Dev", "name": "query", "signature": "(I)Ljava/lang/String;", "static": true,
    "when": [{"index": 0, "equals": 135}],
@@ -72,7 +85,14 @@ StonEMU 不执行 DEX/ART 字节码，也不把 App 的 Java 方法硬编码进�
 
 ## 2. 已建模的 JNI 行为
 
-- 字符串 modified UTF-8/UTF-16、对象数组、基础类型数组、区域复制和元素锁定。
+- 字符串 modified UTF-8/UTF-16、对象数组、基础类型数组、区域复制、元素锁定以及
+  `GetStringCritical`/`ReleaseStringCritical`、`GetPrimitiveArrayCritical`/
+  `ReleasePrimitiveArrayCritical`（如实返回副本并在 `isCopy` 写 1，释放时按 mode 提交/丢弃）。
+- 直接缓冲区：`NewDirectByteBuffer` 检查地址范围已映射，`GetDirectBufferAddress`/
+  `GetDirectBufferCapacity` 返回声明的地址和容量（非直接缓冲区返回 0/-1）。
+- 引用辅助：`NewGlobalRef`/`NewLocalRef`/`NewWeakGlobalRef`、`Delete*Ref` 与
+  `GetObjectRefType`。显式创建的局部、全局和弱全局引用分别返回 1、2、3，空引用和已删除
+  的别名返回 0。删除别名不会释放会话中的原始对象，弱引用不会被 GC 自动清除。
 - `GetFieldID`/`GetStaticFieldID` 与对应 Get/Set，支持 Object/基本类型字段和静态字段；
   浮点字段通过 `s0/d0` 返回/读取。
 - `NewObject`（`NewObjectA/V`）、`AllocObject`、`Call*Method`（直接、`V`、`A`）、
@@ -94,7 +114,9 @@ result = jni.call_native("test/Native", "inc", "(I)I", [41], timeout=10, max_ins
 `call_native` 只接受已通过 `RegisterNatives` 或原生注册进入 `jni.natives` 的方法。
 它按描述符校验 `args` 并布置寄存器：`x0 = JNIEnv*`，`x1 = jclass`（默认）或 `target`
 指定的接收者对象，其余整数/对象参数按顺序进入 `x2..x7`，浮点参数按顺序进入 `v0..v7`。
-超出 `x7`/`v7` 的参数明确报 `Unsupported`，不会偷偷放到错误槽位。返回基本类型按 JNI
+超出 `x7`/`v7` 的参数按 AAPCS64 顺序写入 `[sp+0]` 起的 8 字节栈槽（整数与浮点共用栈槽
+递增顺序），最多 64 个参数。`Machine.call_nested` 同样支持超过 8 个参数落栈，并可用
+`("x", int)`、`("f", float)`、`("d", float)` 显式指定通用/浮点寄存器组。返回基本类型按 JNI
 宽度解码（`I` 符号扩展、`J` 有符号 64 位、`F/D` 从 `s0/d0` 读取），引用返回值解析为
 `describe_handle` 汇总；若句柄不在当前符号对象表内会报错。
 
@@ -155,8 +177,8 @@ exception，CLI 会失败并保留 `jni_onload_pending_exception`。
 ## 4. 限制
 
 - 对象生命周期是会话级句柄，不模拟 ART 局部/全局引用计数或 GC。
-- 没有真实类层次校验（`IsInstanceOf` 只接受同类或 `java/lang/Object`），方法查找不做
-  继承/重载解析；未注册方法直接停止。
+- 类层次只使用 `class_hierarchy` 显式声明的关系和上述内建规则。方法查找不做继承/重载解析，未注册方法直接停止。
+  `GetPrimitiveArrayCritical` 返回的是带 `isCopy=1` 的副本，不是 ART 锁定的原始数组内存。
 - Java model 的动作是显式边界值；修改模型会改变 native 分支结果，因此报告中始终保留
   model 的 SHA256、来源和 `environment_complete=false`。
 - 没有 ART/DEX、真实传感器/网络/ContentProvider 或并发线程调度。

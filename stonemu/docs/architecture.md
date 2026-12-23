@@ -154,7 +154,8 @@ VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进�
 真实 mmap 分配指针交给真实 `free`。
 
 Java 方法需按 class/name/descriptor/static 注册；JNI 对象生命周期是研究会话持有，
-不是 ART 引用计数/垃圾回收。未注册 Java 方法、非虚调用/critical API 等未建模 slot 会停止。
+不是 ART 引用计数/垃圾回收。未注册 Java 方法、非虚调用等未建模 slot 会停止；
+`GetPrimitiveArrayCritical`/`GetStringCritical` 以带 `isCopy=1` 的副本建模。
 `--java-model` 的命名对象/方法动作是显式边界，独立计划调用之间清空 pending exception
 会写入 `jni-plan` 事件。
 
