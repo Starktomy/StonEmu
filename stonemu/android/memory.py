@@ -40,11 +40,20 @@ def munmap(android, address, length, *_):
     m = android.m
     address &= ADDRESS_MASK
     size = _page_size(length)
-    if address % PAGE or not length or m._reservation(address, size) is None:
+    end = address + size
+    if address % PAGE or not length or address < m.mmap_base or end > m.mmap_limit:
         return -22
-    android._sync_file_mmaps(start=address, end=address + size)
-    m.unmap(address, size)
-    _change_file_views(android, address, address + size)
+    spans = [(address, end)]
+    if m._reservation(address, size) is None:
+        # Ignore already released holes but never unmap a module or harness allocation.
+        if any(m._reservation(r.address, r.size) is None for r in m.mapped_spans(address, size)):
+            return -22
+        spans = [(max(address, r["address"]), min(end, r["address"] + r["size"]))
+                 for r in m.reservations if r["address"] < end and address < r["address"] + r["size"]]
+    android._sync_file_mmaps(start=address, end=end)
+    for start, stop in spans:
+        m.unmap(start, stop - start)
+    _change_file_views(android, address, end)
     return 0
 
 
@@ -86,7 +95,7 @@ def _remap(android, address, old_length, new_length, flags, target):
         return -95  # File and ashmem moves require preserving the backing object.
     if fixed:
         dest = m._reservation(target, new_size)
-        if dest is None and target != m.mmap_next:
+        if dest is None and not m._range_free(target, new_size):
             return -12
         if dest and dest["backing"] != "anonymous":
             return -95
@@ -106,7 +115,7 @@ def _remap(android, address, old_length, new_length, flags, target):
         if not may_move:
             return -12
         if not fixed:
-            target = m.mmap_next
+            target = m.find_mmap_space(new_size)
         m.move_anonymous(address, old_size, target, new_size, prot, keep=keep)
         return target
     except (ExecutionError, MemoryError):

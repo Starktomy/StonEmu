@@ -77,7 +77,7 @@ class Machine:
         self.tail_target = None
         self.reservations = []
         self.shared_views = []
-        self.mmap_next = 0x500000000000
+        self.mmap_base = self.mmap_next = 0x500000000000
         self.mmap_limit = 0x600000000000
         self.tls_region = 0x730000000000
         self.tls = self.tls_region + 0x1000  # TP; bionic well-known slots live at negative/near offsets.
@@ -213,20 +213,31 @@ class Machine:
 
     def _range_free(self, address, size):
         end = address + size
-        return (end <= self.mmap_limit and
+        return (self.mmap_base <= address and end <= self.mmap_limit and
                 not any(r.address < end and address < r.address + r.size for r in self.regions) and
                 not any(item["address"] < end and address < item["address"] + item["size"]
                         for item in self.reservations))
 
-    def reserve(self, size, label, *, backing="anonymous"):
+    def find_mmap_space(self, size):
+        """Keep the normal replay order, then search holes when the cursor cannot fit."""
         if type(size) is not int or size <= 0 or size % PAGE:
             raise ExecutionError("reservation size must be page aligned")
-        address = self.mmap_next
-        if address + size > self.mmap_limit:
-            raise ExecutionError("mmap virtual address budget exhausted")
-        if not self._range_free(address, size):
-            raise ExecutionError("mmap reservation collision")
-        self.mmap_next = address + size
+        if self._range_free(self.mmap_next, size):
+            return self.mmap_next
+        occupied = [(r.address, r.address + r.size) for r in self.regions]
+        occupied.extend((r["address"], r["address"] + r["size"]) for r in self.reservations)
+        address = self.mmap_base
+        for start, end in sorted(occupied):
+            if start >= address + size:
+                break
+            address = max(address, end)
+        if address + size <= self.mmap_limit:
+            return address
+        raise ExecutionError("mmap virtual address budget exhausted")
+
+    def reserve(self, size, label, *, backing="anonymous"):
+        address = self.find_mmap_space(size)
+        self.mmap_next = max(self.mmap_next, address + size)
         item = {"address": address, "size": size, "label": label, "backing": backing}
         self.reservations.append(item)
         self._reservation_index = None
@@ -253,6 +264,7 @@ class Machine:
         """Allocate a guest mapping. Only untouched anonymous PROT_NONE pages may stay sparse."""
         if max_prot & ~7 or permissions & ~max_prot:
             raise ExecutionError("invalid mmap permissions")
+        cursor = self.mmap_next
         address = self.reserve(size, label, backing=backing)
         if max_prot != 7:
             self.reservations[-1]["max_prot"] = max_prot
@@ -264,7 +276,7 @@ class Machine:
             self.map(address, size, permissions, label, shared=shared, offset=offset)
         except Exception:
             self._release_reservation(address, size)
-            self.mmap_next = address
+            self.mmap_next = cursor
             raise
         return address
 
@@ -459,7 +471,7 @@ class Machine:
         dest = self._reservation(target, new_size)
         if (not source or source["backing"] != "anonymous" or
                 (dest and dest["backing"] != "anonymous") or
-                (not dest and (target != self.mmap_next or not self._range_free(target, new_size))) or
+                (not dest and not self._range_free(target, new_size)) or
                 (address < target + new_size and target < address + old_size)):
             raise ExecutionError("invalid anonymous move")
         old = list(self.mapped_spans(address, old_size))

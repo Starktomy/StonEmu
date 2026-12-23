@@ -76,8 +76,8 @@ def mmap(android, area, length, prot, flags, offset):
             return -12
         area["data"] = bytearray(total)
     name = area["name"].decode(errors="replace")
-    label = f"ashmem:{name}@{m.mmap_next:x}"
     try:
+        label = f"ashmem:{name}@{m.find_mmap_space(size):x}"
         address = m.mmap_new(size, prot, label, backing="ashmem", max_prot=area["mask"],
                              shared=area["data"] if flags == 1 else None, offset=offset)
     except ExecutionError:

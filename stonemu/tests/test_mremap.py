@@ -190,3 +190,20 @@ class RemapTests(unittest.TestCase):
             self.assertEqual(self.remap(addr, PAGE, 2 * PAGE, 1), -95)
             self.assertEqual(self.remap(anon, PAGE, PAGE, 3, addr), -95)
             self.assertEqual(m.read(addr, 4), b"file" if handle == fd else bytes(4))
+
+    def test_fixed_and_maymove_use_free_ranges_inside_the_layout(self):
+        m = self.m
+        base = m.mmap_base
+        m.mmap_limit = base + 5 * PAGE
+        addr = m.mmap_anonymous(PAGE, 3)
+        m.wq(addr, 87)
+        top = base + 4 * PAGE
+        self.assertEqual(self.remap(addr, PAGE, PAGE, 3, base - PAGE), -12)
+        self.assertEqual(self.remap(addr, PAGE, PAGE, 3, top), top)
+        self.assertEqual(m.rq(top), 87)
+        self.assertEqual(m.mmap_next, m.mmap_limit)
+        self.assertEqual(self.remap(top, PAGE, 4 * PAGE, 1), base)
+        self.assertEqual(m.rq(base), 87)
+        self.assertFalse(m.contains(top))
+        self.assertEqual(m.mmap_anonymous(PAGE, 3), top)
+        self.assertEqual(m.rq(top), 0)

@@ -209,3 +209,40 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(m.rq(base), 0)
         self.assertEqual(self.raw(215, tagged, 1), 0)
         self.assertIsNone(m._reservation(base, PAGE))
+
+    def test_tight_layout_reuses_holes_without_releasing_non_guest_mappings(self):
+        m = self.m
+        base = 0x30000000
+        self.android = Android(m, {"mmap": {"base": base, "limit": base + 5 * PAGE}})
+        m.map(base + 2 * PAGE, PAGE, 3, "external")
+        m.wq(base + 2 * PAGE, 999)
+        self.assertEqual(m.mmap_anonymous(2 * PAGE, 0), base)
+        self.assertEqual(m.mmap_anonymous(2 * PAGE, 3), base + 3 * PAGE)
+        m.unmap(base, 2 * PAGE)
+        with patch.object(m.backend, "mem_map", side_effect=ExecutionError("backend")):
+            self.assertEqual(self.raw(222, 0, PAGE, 3, 0x22, -1), -12)
+        self.assertEqual(m.mmap_next, m.mmap_limit)
+        for _ in range(4):
+            self.assertEqual(m.mmap_anonymous(2 * PAGE, 3), base)
+            self.assertEqual(self.raw(222, 0, PAGE, 0, 0x22, -1), -12)
+            self.assertEqual(self.raw(215, base, 5 * PAGE), -22)
+            self.assertTrue(m.contains(base, 2 * PAGE))
+            self.assertEqual(m.rq(base + 2 * PAGE), 999)
+            m.unmap(base, 2 * PAGE)
+
+    def test_munmap_spans_reservations_holes_and_file_boundaries(self):
+        m = self.m
+        base = m.mmap_anonymous(2 * PAGE, 0)
+        self.android.add_file("/data", b"0000")
+        fd = self.android._open("/data", 2)
+        mapped = self.raw(222, 0, 4, 3, 1, fd)
+        m.write(mapped, b"data")
+        last = m.mmap_anonymous(3 * PAGE, 3)
+        self.assertEqual(self.raw(215, last, PAGE), 0)
+        self.assertEqual(self.raw(215, base + PAGE, 4 * PAGE), 0)
+        self.assertEqual(self.raw(215, base + PAGE, 4 * PAGE), 0)
+        self.assertEqual(self.android.file_mmaps, [])
+        self.assertEqual(self.android.files["/data"]["content"], b"data")
+        self.assertEqual(len(m.reservations), 2)
+        self.assertEqual(m._reservation(base, PAGE)["size"], PAGE)
+        self.assertEqual(m._reservation(last + 2 * PAGE, PAGE)["size"], PAGE)
