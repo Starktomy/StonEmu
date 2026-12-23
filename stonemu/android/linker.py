@@ -8,8 +8,9 @@ from ..runtime_patches import apply_library_patches
 
 
 class AndroidLinker:
-    def __init__(self, android, catalog, assets=None):
+    def __init__(self, android, catalog, assets=None, *, strict_elf=False):
         self.android = android
+        self.strict_elf = strict_elf
         self.catalog = catalog
         self.packages = assets.apk if assets else None
         self.pending = []
@@ -55,7 +56,8 @@ class AndroidLinker:
         a = self.android
         loader = a.loader
         loaded = [(key, None, image.elf) for key, image in loader.images.items()]
-        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], self.packages)
+        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], self.packages,
+                                         strict_elf=self.strict_elf)
         new = {key for key, _, _ in extra if key in matched}
         profile = (_platform(ANDROID_API33_SDK, self.catalog) if new
                    else {"overrides": {}, "runtime_library_patches": []})

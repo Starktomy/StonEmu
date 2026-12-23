@@ -92,6 +92,8 @@ def parser():
         run.add_argument("--accept-unverified-snapshot", action="store_true")
         run.add_argument("--constructors", action="store_true")
         run.add_argument("--environment", type=Path, help="replace workspace settings and override the selected SDK defaults")
+        run.add_argument("--strict-elf", action="store_true",
+                         help="reject PT_DYNAMIC tables whose declared filesz omits DT_NULL (default: bionic-compatible scan)")
         run.add_argument("--java-model", type=Path, help="explicit declarative Java boundary spec for --jni")
         run.add_argument("--jni", action="store_true")
         run.add_argument("--trace", action="store_true", help="enable per-instruction Python hooks and recent-PC tracing (slower)")
@@ -197,7 +199,7 @@ def run(args):
 
 def _prepare(args):
     from .workspace import Workspace
-    work = Workspace(args.workspace)
+    work = Workspace(args.workspace, strict_elf=getattr(args, "strict_elf", False))
     machine, android, loader = work.build(environment=load_json(args.environment) if args.environment else None,
                                           trace=args.trace, compact_reports=args.report_format == "compact")
     image = loader.images[work.target]
@@ -358,6 +360,8 @@ def _finish_report(report, machine, android, loader):
     report["loader"] = loader.summary()
     report["constructors"] = loader.initialization_reports
     report["events"] = machine.events
+    if machine.event_overflow:
+        report["events_overflow"] = dict(machine.event_overflow)
     report["substitutions"] = machine.substitutions
     report["deferred_threads"] = [
         {**item, "handle": hex(item["handle"]), "start_routine": hex(item["start_routine"]),

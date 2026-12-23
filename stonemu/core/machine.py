@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from bisect import bisect_right
+import math
 import struct
 
 import unicorn as u
@@ -41,6 +42,9 @@ class Machine:
         self.regions = []
         self.max_memory, self.max_events, self.trace = max_memory, max_events, trace
         self.events, self.substitutions = [], []
+        self.event_total = 0
+        self.event_overflow = {}
+        self._event_budget = None
         self.recent = deque(maxlen=64)
         self._region_index = None
         self._reservation_index = None
@@ -478,14 +482,19 @@ class Machine:
         self.free_blocks.append((address, data))
 
     def event(self, kind, **fields):
-        if len(self.events) >= self.max_events:
+        if self._event_budget is not None and len(self.events) >= self._event_budget:
             raise ExecutionError("event budget exceeded")
+        self.event_total += 1
+        if len(self.events) >= self.max_events:
+            self.event_overflow[kind] = self.event_overflow.get(kind, 0) + 1
+            return False
         self.events.append({"kind": kind, **fields})
+        return True
 
     def substitute(self, kind, **fields):
         item = {"kind": kind, **fields}
-        self.event("substitution", model=kind, **fields)
-        self.substitutions.append(item)
+        if self.event("substitution", model=kind, **fields):
+            self.substitutions.append(item)
 
     def flush(self):
         if self._flush_depth and not self._running:
@@ -571,18 +580,57 @@ class Machine:
             raise ArtifactError("call entry is not aligned executable memory")
         if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
             raise ArtifactError("invalid call execution budget")
-        if len(args) > 8:
+        if len(args) > 64:
             raise ArtifactError("nested callback argument count limit")
-        if stack_pointer is None or not self.contains(stack_pointer, 64, 2) or stack_pointer % 16:
+        placed, stack = [], []
+        gp = fp = 0
+        for raw in args:
+            # Plain integers bind general-purpose registers; explicit
+            # ("x", int), ("f", float), ("d", float) tuples select the bank.
+            tag, value = raw if isinstance(raw, tuple) and len(raw) == 2 else ("x", raw)
+            if tag not in ("x", "f", "d"):
+                raise ArtifactError("nested callback argument tag must be x, f or d")
+            if tag == "x":
+                if type(value) is not int or not -(1 << 64) <= value < 1 << 64:
+                    raise ArtifactError("nested general argument must be a 64-bit integer")
+                if gp < 8:
+                    placed.append(("x", gp, value & MASK64))
+                    gp += 1
+                else:
+                    stack.append(value & MASK64)
+                continue
+            try:
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ArtifactError("nested floating argument must be a finite number")
+                encoded = struct.pack("<f" if tag == "f" else "<d", float(value))
+            except OverflowError as error:
+                raise ArtifactError("nested floating argument out of range") from error
+            bits = int.from_bytes(encoded, "little")
+            if fp < 8:
+                placed.append((tag, fp, bits))
+                fp += 1
+            else:
+                stack.append(bits)
+        if stack and (stack_pointer is None or not self.contains(stack_pointer, len(stack) * 8, 2)):
+            raise ArtifactError("nested callback stack arguments are not writable memory")
+        if stack_pointer is None or not self.contains(stack_pointer, 16, 2) or stack_pointer % 16:
             raise ArtifactError("nested callback stack pointer is not aligned writable memory")
         saved = self.backend.context_save()
         old_failure, old_instructions = self.failure, self.instructions
         old_report = self.last_report
         event_start = len(self.events)
         substitution_start = len(self.substitutions)
+        overflow_start = dict(self.event_overflow)
         try:
-            for index, value in enumerate(args):
-                self.set_reg(index, value)
+            for tag, index, value in placed:
+                if tag == "x":
+                    self.set_reg(index, value)
+                elif tag == "f":
+                    self.backend.reg_write(getattr(a, "UC_ARM64_REG_S" + str(index)), value)
+                else:
+                    self.backend.reg_write(getattr(a, "UC_ARM64_REG_D" + str(index)), value)
+            for slot, value in enumerate(stack):
+                self.wq(stack_pointer + slot * 8, value)
             self.backend.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
             self.set_reg(29, stack_pointer)
             self.set_reg(30, self.sentinel)
@@ -605,6 +653,11 @@ class Machine:
                       "error": self.failure, "events": self.events[event_start:],
                       "substitutions": self.substitutions[substitution_start:],
                       "environment_complete": False, "recent": list(self.recent)}
+            if self.event_overflow != overflow_start:
+                report["events_overflow"] = {
+                    kind: count - overflow_start.get(kind, 0)
+                    for kind, count in self.event_overflow.items()
+                    if count != overflow_start.get(kind, 0)}
         finally:
             self.backend.context_restore(saved)
             self.failure, self.instructions = old_failure, old_instructions
@@ -696,9 +749,10 @@ class Machine:
         self.failure, self.instructions = None, 0
         self.recent.clear()
         event_start = len(self.events)
-        old_max_events = self.max_events
+        overflow_start = dict(self.event_overflow)
+        old_budget = self._event_budget
         if event_budget is not None:
-            self.max_events = min(old_max_events, event_start + event_budget)
+            self._event_budget = min(self.max_events, event_start + event_budget)
         try:
             try:
                 self._execute(address, timeout, max_instructions)
@@ -706,7 +760,7 @@ class Machine:
                 if self.failure is None:
                     self.failure = str(error)
         finally:
-            self.max_events = old_max_events
+            self._event_budget = old_budget
         pc = self.backend.reg_read(a.UC_ARM64_REG_PC)
         returned = pc == self.sentinel and self.failure is None
         if not returned and self.failure is None:
@@ -719,6 +773,11 @@ class Machine:
                   "events": self.events[event_start:],
                   "environment_complete": False,
                   "recent": [{"pc": hex(p), "lr": hex(lr)} for p, lr in self.recent]}
+        if self.event_overflow != overflow_start:
+            report["events_overflow"] = {
+                kind: count - overflow_start.get(kind, 0)
+                for kind, count in self.event_overflow.items()
+                if count != overflow_start.get(kind, 0)}
         if self.compact_reports:
             report["substitutions_end"] = len(self.substitutions)
         else:

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -52,6 +53,20 @@ class ApkTests(unittest.TestCase):
         self.assertTrue(loader.images["liblate.so"].initialized)
         self.assertIn("config.arm64_v8a.apk!", loader.images["liblate.so"].guest_path)
         self.assertIn(b"libmain.so", a.vfs.lookup("/proc/self/maps")["content"])
+
+    def test_strict_elf_applies_to_late_apk_libraries(self):
+        raw = bytearray(elf_image(soname="libshort.so")[0])
+        struct.pack_into("<Q", raw, 176 + 32, 16)
+        with zipfile.ZipFile(self.split, "a") as z:
+            z.writestr("lib/arm64-v8a/libshort.so", raw)
+        create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
+        m, a, loader = Workspace(self.work, strict_elf=True).build()
+        with self.assertRaisesRegex(ExecutionError, "unterminated dynamic table"):
+            m.call(a.resolve("dlopen"), [m.alloc(b"libshort.so\0"), 2])
+        self.assertNotIn("libshort.so", loader.images)
+        m, a, loader = Workspace(self.work).build()
+        self.assertTrue(m.call(a.resolve("dlopen"), [m.alloc(b"libshort.so\0"), 2]))
+        self.assertTrue(loader.images["libshort.so"].elf.dynamic_overrun)
 
     def test_jni_assets(self):
         create(self.work, apk=self.base, splits=[self.split], library="libmain.so")

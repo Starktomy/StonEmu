@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from stonemu.core.elf import Elf, android_rela
-from stonemu.core.loader import Loader
+from stonemu.core.loader import MAX_IMAGES, Loader
 from stonemu.core.machine import Machine, PAGE, Region
 from stonemu.android.runtime import Android
 from stonemu.runtime_patches import apply_library_patches, validate_library_patches
@@ -185,6 +185,22 @@ class ElfTests(unittest.TestCase):
         self.assertEqual(len(bindings), 1)
         self.assertEqual(bindings[0]["ifunc_value"], hex(0x20002310))
 
+    def test_ifunc_relative_relocations_use_place_and_signed_range(self):
+        for kind, width in ((260, 8), (261, 4)):
+            with self.subTest(kind=kind):
+                raw, at = elf_image(imports=["provider"], export="provider", ifunc=True,
+                                    relative=False, kind=kind)
+                fixed = bytearray(raw)
+                base = 0x140000000
+                fixed[0x400:0x410] = struct.pack("<IIQ", 0x58000040, 0xD65F03C0, base + 0x2300)
+                struct.pack_into("<q", fixed, 0x1C10, -16)
+                m = Machine()
+                loader = Loader(m)
+                loader.add("ifunc", Elf(bytes(fixed)), base)
+                loader.relocate()
+                value = int.from_bytes(m.read(base + at["got"], width), "little", signed=True)
+                self.assertEqual(value, 0x2300 - 16 - at["got"])
+
     def test_static_tls_relocation_and_initial_image(self):
         raw, at = elf_image(relative=False, imports=["unused"])
         changed = bytearray(raw)
@@ -221,6 +237,78 @@ class MachineTests(unittest.TestCase):
     def setUp(self):
         self.m = Machine()
         self.m.map(0x100000, 4096, 5, "code")
+
+    def test_short_pt_dynamic_filesz_tolerates_bionic_overrun_and_records_it(self):
+        raw, _ = elf_image(needed=["libdl.so"])
+        changed = bytearray(raw)
+        dynamic_phdr = 64 + 2 * 56
+        struct.pack_into("<Q", changed, dynamic_phdr + 32, 16)  # p_filesz covers only one entry
+        with self.assertRaisesRegex(ArtifactError, "unterminated dynamic table"):
+            Elf(bytes(changed), strict_dynamic=True)
+        elf = Elf(bytes(changed))
+        self.assertIsNotNone(elf.dynamic_overrun)
+        self.assertEqual(elf.dynamic_overrun["declared_filesz"], 16)
+        self.assertGreater(elf.dynamic_overrun["actual_size"], 16)
+        self.assertGreaterEqual(elf.dynamic_overrun["extra_entries"], 1)
+        self.assertIn("libdl.so", elf.needed)
+        m = Machine()
+        loader = Loader(m)
+        loader.add("short", elf, 0x10000000)
+        self.assertEqual(m.substitutions[-1]["kind"], "dynamic-table-overrun")
+        self.assertEqual(m.substitutions[-1]["declared_filesz"], 16)
+        struct.pack_into("<Q", changed, dynamic_phdr + 32, elf.dynamic_overrun["actual_size"] - 1)
+        self.assertEqual(Elf(bytes(changed)).summary()["dynamic_overrun"]["extra_entries"], 1)
+        with self.assertRaisesRegex(ArtifactError, "truncated PT_DYNAMIC"):
+            Elf(bytes(changed), strict_dynamic=True)
+        struct.pack_into("<Q", changed, dynamic_phdr + 16, 0x8100)
+        with self.assertRaisesRegex(ArtifactError, "unterminated dynamic table"):
+            Elf(bytes(changed))
+
+    def test_dynamic_scan_respects_entry_limit_and_load_end(self):
+        raw, at = elf_image()
+        for count, limit in ((65536, 65537), (4, 4)):
+            changed = bytearray(raw)
+            start = at["dynamic_offset"]
+            changed[start:] = struct.pack("<qQ", 42, 1) * count + bytes(16)
+            size = start - 0x1000 + limit * 16
+            struct.pack_into("<QQ", changed, 120 + 32, size, size)
+            struct.pack_into("<Q", changed, 176 + 32, 16)
+            with self.assertRaisesRegex(ArtifactError, "unterminated dynamic table"):
+                Elf(bytes(changed))
+
+    def test_event_overflow_aggregates_outside_call_budget(self):
+        m = Machine(max_events=2)
+        m.map(0x100000, PAGE, 5, "code")
+        m.write(0x100000, bytes.fromhex("c0035fd6"), force=True)  # ret
+        stub = m.stub("stub", lambda machine: None)
+        m.event("a")
+        m.event("b")
+        m.event("a")
+        m.event("c")
+        self.assertEqual([event["kind"] for event in m.events], ["a", "b"])
+        self.assertEqual(m.event_overflow, {"a": 1, "c": 1})
+        self.assertEqual(m.event_total, 4)
+        m.call(stub)
+        self.assertEqual(m.last_report["events"], [])
+        self.assertEqual(m.last_report["events_overflow"], {"import": 1})
+
+    def test_call_nested_stack_and_typed_float_arguments(self):
+        m = self.m
+        sp = m.stack + m.stack_size - 0x10000
+        # ldr x0,[sp,#8]; add x0,x0,x1; ret
+        m.write(0x100000, bytes.fromhex("e00740f90000018bc0035fd6"), force=True)
+        result = m.call_nested(0x100000, list(range(1, 9)) + [100, 200],
+                               stack_pointer=sp, max_instructions=10)
+        self.assertEqual(result, 202)
+        # ldr x0,[sp]; ret -- reads a spilled double bit pattern.
+        m.write(0x100000, bytes.fromhex("e00340f9c0035fd6"), force=True)
+        args = [("d", i + 0.5) for i in range(9)]
+        result = m.call_nested(0x100000, args, stack_pointer=sp, max_instructions=10)
+        self.assertEqual(result, struct.unpack("<Q", struct.pack("<d", 8.5))[0])
+        for bad in ([("q", 1)], [("x", "no")], [("f", float("inf"))],
+                    [("f", 1e100)], [("d", 10**400)], [1] * 65):
+            with self.subTest(bad=str(bad)[:24]), self.assertRaises(ArtifactError):
+                m.call_nested(0x100000, bad, stack_pointer=sp, max_instructions=10)
 
     def test_timeout_invalid_read_and_bad_branch(self):
         self.m.write(0x100000, bytes.fromhex("00000014"), force=True)
@@ -385,6 +473,35 @@ class MachineTests(unittest.TestCase):
 
 
 class BundleTests(unittest.TestCase):
+    def test_workspace_image_limit_extended_beyond_64(self):
+        self.assertEqual(MAX_IMAGES, 256)
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            root = Path(temp)
+            primary = root / "main.so"
+            primary.write_bytes(elf_image(export="main_export")[0])
+            deps = []
+            for index in range(65):
+                path = root / f"dep{index}.so"
+                path.write_bytes(elf_image(soname=f"dep{index}.so", export=f"export_{index}")[0])
+                deps.append(path)
+            doc = create(root / "work", primary, dependencies=deps)
+            self.assertEqual(len(doc["images"]), 66)
+            self.assertEqual(Workspace(root / "work").doc["images"][-1]["key"], "dep64.so")
+
+    def test_workspace_strict_elf_switch_rejects_short_dynamic_table(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            root = Path(temp)
+            raw, _ = elf_image()
+            changed = bytearray(raw)
+            struct.pack_into("<Q", changed, 64 + 2 * 56 + 32, 16)
+            source = root / "short.so"
+            source.write_bytes(bytes(changed))
+            create(root / "work", source)
+            loader = Workspace(root / "work")
+            self.assertIsNotNone(loader.main_elf.dynamic_overrun)
+            with self.assertRaisesRegex(ArtifactError, "unterminated dynamic table"):
+                Workspace(root / "work", strict_elf=True)
+
     def test_java_model_workspace_identity(self):
         with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
             root = Path(temp)

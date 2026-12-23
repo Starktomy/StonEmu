@@ -3,9 +3,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import struct
 
-from .elf import DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, PT_TLS, Elf
+from .elf import DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, MAX_IMAGES, PT_TLS, Elf
 from .machine import PAGE, MASK64
 from ..errors import ArtifactError, ExecutionError, Unsupported
+
+
+def _relocation_value(kind, address, addend, target):
+    value = address + addend
+    if kind in (260, 261):  # PREL64 / PREL32
+        value -= target
+    if ((kind == 261 and not -(1 << 31) <= value < 1 << 31)
+            or (kind == 258 and not 0 <= value < 1 << 32)):
+        raise ArtifactError("32-bit relocation overflow")
+    return value & (0xFFFFFFFF if kind in (258, 261) else MASK64)
 
 
 @dataclass
@@ -56,6 +66,8 @@ class Loader:
     def add(self, key, elf, base):
         if self.relocated:
             raise ArtifactError("initial load is complete")
+        if len(self.images) >= MAX_IMAGES:
+            raise ArtifactError("image budget exceeded")
         return self._map_image(key, elf, base)
 
     def _map_image(self, key, elf, base):
@@ -108,6 +120,8 @@ class Loader:
         self.images[key] = image
         self._symbols_for(image)
         self._provider_cache.clear()
+        if elf.dynamic_overrun:
+            self.machine.substitute("dynamic-table-overrun", image=key, **elf.dynamic_overrun)
         self.machine.flush()
         return image
 
@@ -217,7 +231,7 @@ class Loader:
         self.relocated = True
 
     def load_more(self, items):
-        if not self.relocated or len(self.images) + len(items) > 64:
+        if not self.relocated or len(self.images) + len(items) > MAX_IMAGES:
             raise ArtifactError("invalid dynamic load or image budget exceeded")
         # Checkpoints retain the old immutable symbol index.
         self._symbol_index = dict(self._symbol_index)
@@ -257,7 +271,7 @@ class Loader:
                     planned.append((target, bytes(8)))
                     pending_ifunc.append((target, 8, resolver, {
                         "image": image.key, "name": "R_AARCH64_IRELATIVE", "provider": image.key,
-                        "target_rva": hex(r.offset), "resolution": "ifunc-resolver"}, 0))
+                        "target_rva": hex(r.offset), "resolution": "ifunc-resolver"}, r.kind, 0))
                     continue
                 if r.kind == 1030:
                     if image.tls_offset is None:
@@ -336,32 +350,27 @@ class Loader:
                         raise ArtifactError("IFUNC resolver outside executable mapping: " + symbol.name)
                     binding["resolution"] = "ifunc-resolver"
                     planned.append((target, bytes(width)))
-                    pending_ifunc.append((target, width, resolver, binding, addend))
+                    pending_ifunc.append((target, width, resolver, binding, r.kind, addend))
                     continue
-                value += addend
-                if r.kind in (260, 261):
-                    value -= target
-                if width == 4 and not ((-(1 << 31) <= value < (1 << 31)) if r.kind == 261 else (0 <= value < (1 << 32))):
-                    raise ArtifactError("32-bit relocation overflow")
+                value = _relocation_value(r.kind, value, addend, target)
                 self.bindings.append(binding)
-                planned.append((target, (value & ((1 << (width * 8)) - 1)).to_bytes(width, "little")))
+                planned.append((target, value.to_bytes(width, "little")))
         if len({address for address, _ in planned}) != len(planned):
             raise ArtifactError("multiple relocations target the same address")
         for address, data in planned:
             self.machine.write(address, data, force=True)
-        for target, width, resolver, binding, ifunc_addend in pending_ifunc:
+        for target, width, resolver, binding, kind, ifunc_addend in pending_ifunc:
             if "_ifunc" in binding:
                 provider_image, provider_symbol = binding.pop("_ifunc")
                 resolved = yield from self.ifunc_steps(provider_image, provider_symbol)
             else:
                 resolved = yield from self._ifunc_steps(resolver, binding["name"])
-            value = (resolved + ifunc_addend) & MASK64
-            if width == 4 and value >= 1 << 32:
-                raise ArtifactError("IFUNC resolved address does not fit 32-bit relocation")
-            self.machine.write(target, (value & ((1 << (width * 8)) - 1)).to_bytes(width, "little"), force=True)
+            value = _relocation_value(kind, resolved, ifunc_addend, target)
+            self.machine.write(target, value.to_bytes(width, "little"), force=True)
             summary = {**binding, "ifunc_resolved": hex(resolved)}
             if ifunc_addend:
                 summary["ifunc_addend"] = hex(ifunc_addend & MASK64)
+            if ifunc_addend or kind in (260, 261):
                 summary["ifunc_value"] = hex(value)
             self.bindings.append(summary)
         self.machine.flush()

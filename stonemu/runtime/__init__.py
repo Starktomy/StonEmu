@@ -46,12 +46,12 @@ def validate_manifest(document):
     return document
 
 
-def _verified_elf(root, item):
+def _verified_elf(root, item, *, strict_dynamic=False):
     from ..core.elf import Elf
     path = child_path(root, item["file"])
     if not path.is_file():
         raise ArtifactError("runtime library missing: " + item["file"])
-    elf = Elf(checked_bytes(path, item["sha256"], size=item["size"]), path.name)
+    elf = Elf(checked_bytes(path, item["sha256"], size=item["size"]), path.name, strict_dynamic=strict_dynamic)
     if elf.soname != item["soname"]:
         raise ArtifactError("runtime SONAME mismatch: " + item["file"])
     return path, elf

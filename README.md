@@ -142,6 +142,7 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
 |---|---|
 | `--trace` | 启用逐指令跟踪，保留最近的执行位置，会增加开销 |
 | `--instructions N`、`--timeout S` | 设置调用的指令数和超时秒数，默认分别为 1,000,000 和 30 |
+| `--strict-elf` | 拒绝 `p_filesz` 未覆盖到 `DT_NULL` 的 `PT_DYNAMIC`；默认按 bionic 兼容扫描并记录 `dynamic-table-overrun` |
 | `--timer-1ms` | 在支持的 Windows 系统上临时请求 1 ms 计时周期，适合大量短调用 |
 | `--logcat` | 将最近 256 条客体日志写入报告，正文可能包含应用数据 |
 | `--report-format legacy` | 为依赖旧版重复字段的工具生成兼容报告 |
@@ -158,7 +159,7 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
 | JNI 方法是否注册 | 对照 `registered_natives` 检查类名、方法名和签名，查看 `calls[].jni.pending_exception` |
 | 哪些行为由模型提供 | 查看 `substitutions`、`deferred_threads` 以及动态装载的 `dynamic-library` 记录 |
 
-默认采用严格模式。遇到未建模的系统调用、实际执行到的未解析函数或缺失的 Java 行为时会停止。环境文件可设置 `"mode": "compat"` 启用有限回退，报告会记录替代行为。详见[架构与执行限制](stonemu/docs/architecture.md)。
+默认采用严格模式。遇到未建模的系统调用、实际执行到的未解析函数或缺失的 Java 行为时会停止。环境文件可设置 `"mode": "compat"` 启用有限回退，报告会记录替代行为。默认情况下，超过 `max_events` 的事件只按类型计入 `events_overflow`。显式指定 `call(event_budget=...)` 时，超过调用预算或全局上限都会停止。详见[架构与执行限制](stonemu/docs/architecture.md)。
 
 StonEMU 使用单线程模型，工作线程只登记到 `deferred_threads`。Java 行为由声明式模型提供，当前不执行 ART/DEX。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
 

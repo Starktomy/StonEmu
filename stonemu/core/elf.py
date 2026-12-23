@@ -16,6 +16,8 @@ DT_GNU_HASH = 0x6FFFFEF5
 DT_ANDROID_RELA, DT_ANDROID_RELASZ = 0x60000011, 0x60000012
 DT_RELRSZ, DT_RELR, DT_RELRENT = 35, 36, 37
 MAX_ENTRIES = 1_000_000
+MAX_DYNAMIC_ENTRIES = 65536
+MAX_IMAGES = 256
 
 
 @dataclass(frozen=True)
@@ -58,9 +60,10 @@ class Relocation:
 
 
 class Elf:
-    def __init__(self, data: bytes, name="artifact.so"):
+    def __init__(self, data: bytes, name="artifact.so", *, strict_dynamic=False):
         self.data, self.name = data, name
         self.sha256 = digest(data)
+        self.dynamic_overrun = None
         if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
             raise ArtifactError("need ELF64 little-endian version 1")
         header = self.unpack("<HHIQQQIHHHHHH", 16)
@@ -88,13 +91,23 @@ class Elf:
         if len(dynamics) > 1:
             raise ArtifactError("multiple PT_DYNAMIC segments")
         for segment in dynamics:
-            if segment.filesz % 16 or segment.filesz > 65536 * 16:
+            if (strict_dynamic and segment.filesz % 16) or segment.filesz > MAX_DYNAMIC_ENTRIES * 16:
                 raise ArtifactError("truncated PT_DYNAMIC")
-            terminated = False
-            for off in range(segment.offset, segment.offset + segment.filesz, 16):
+            declared_end = segment.offset + segment.filesz
+            # Bionic's linker iterates the dynamic array until DT_NULL without
+            # trusting a short p_filesz. Stay inside the containing PT_LOAD
+            # file bytes so malformed artifacts cannot scan arbitrary data.
+            scan_end = declared_end
+            if not strict_dynamic:
+                for load in self.loads:
+                    if (load.offset <= segment.offset and declared_end <= load.offset + load.filesz
+                            and segment.vaddr - load.vaddr == segment.offset - load.offset):
+                        scan_end = min(segment.offset + MAX_DYNAMIC_ENTRIES * 16, load.offset + load.filesz)
+                        break
+            for off in range(segment.offset, scan_end - 15, 16):
                 tag, val = self.unpack("<qQ", off)
                 if tag == 0:
-                    terminated = True
+                    actual_end = off + 16
                     break
                 if tag == DT_NEEDED:
                     self.needed_offsets.append(val)
@@ -102,8 +115,16 @@ class Elf:
                     raise ArtifactError("conflicting dynamic tag")
                 else:
                     self.dynamic[tag] = val
-            if not terminated:
+            else:
                 raise ArtifactError("unterminated dynamic table")
+            if actual_end > declared_end:
+                if self.file_offset(segment.vaddr, actual_end - segment.offset) != segment.offset:
+                    raise ArtifactError("invalid PT_DYNAMIC file mapping")
+                self.dynamic_overrun = {
+                    "declared_filesz": segment.filesz,
+                    "actual_size": actual_end - segment.offset,
+                    "extra_entries": (actual_end - declared_end + 15) // 16,
+                }
         self.needed = [self.string(offset) for offset in self.needed_offsets]
         self.soname = self.string(self.dynamic[14]) if 14 in self.dynamic else name
         self.relocations = self._relocations()
@@ -111,8 +132,8 @@ class Elf:
         self.versions = self._versions()
 
     @classmethod
-    def open(cls, path):
-        return cls(read_bytes(path), Path(path).name)
+    def open(cls, path, *, strict_dynamic=False):
+        return cls(read_bytes(path), Path(path).name, strict_dynamic=strict_dynamic)
 
     def slice(self, offset, size):
         if not 0 <= offset <= len(self.data) or not 0 <= size <= len(self.data) - offset:
@@ -303,6 +324,7 @@ class Elf:
 
     def summary(self):
         return {"name": self.name, "sha256": self.sha256, "bytes": len(self.data),
+                **({"dynamic_overrun": self.dynamic_overrun} if self.dynamic_overrun else {}),
                 "soname": self.soname, "needed": self.needed, "entry_rva": hex(self.entry),
                 "loads": [s.__dict__ for s in self.loads], "symbols": len(self.symbols),
                 "imports": sorted({s.name for s in self.symbols if s.name and not s.defined}),

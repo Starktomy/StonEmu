@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import posixpath
 
-from .core.elf import Elf
+from .core.elf import MAX_IMAGES, Elf
 from .errors import ArtifactError
 from .io import checked_bytes, child_path, digest, integer, load_json, read_bytes, write_json
 from .profile import load_adapter
@@ -31,8 +31,8 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
     adapter_doc = load_adapter(adapter, main) if adapter else None
     extra, platform = resolve_runtime(runtime, loaded, packages)
     loaded.extend(extra)
-    if len(loaded) > 64:
-        raise ArtifactError("workspace exceeds 64 ELF images including platform dependencies")
+    if len(loaded) > MAX_IMAGES:
+        raise ArtifactError(f"workspace exceeds {MAX_IMAGES} ELF images including platform dependencies")
     combined_patches(platform, adapter_doc)
     handler_doc = None
     if handler_source:
@@ -129,23 +129,24 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
 
 
 class Workspace:
-    def __init__(self, path):
+    def __init__(self, path, *, strict_elf=False):
         self.path = Path(path)
         if self.path.is_dir():
             self.path = self.path / "workspace.json"
         self.root = self.path.parent
+        self.strict_elf = bool(strict_elf)
         self.doc = load_json(self.path)
         if not isinstance(self.doc, dict) or self.doc.get("schema") != 1 or self.doc.get("format") != "stonemu-workspace":
             raise ArtifactError("invalid workspace manifest")
         rows = self.doc.get("images")
-        if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_IMAGES:
             raise ArtifactError("invalid ELF image list")
         self.images = []
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("key"), str) or not row["key"]:
                 raise ArtifactError("invalid ELF image record")
             data = checked_bytes(child_path(self.root, row.get("file")), row.get("sha256"), size=row.get("size"))
-            elf = Elf(data, row.get("source_name", row["key"]))
+            elf = Elf(data, row.get("source_name", row["key"]), strict_dynamic=self.strict_elf)
             self.images.append((row["key"], elf, integer(row.get("base"), "ELF load bias")))
         if len({key for key, _, _ in self.images}) != len(self.images):
             raise ArtifactError("duplicate workspace image keys")
@@ -258,7 +259,7 @@ class Workspace:
                              mode=row.get("mode", 0o100644))
             if self.packages and row["path"] in self.packages.archives:
                 android.files[row["path"]].update(readonly=True, mode=0o100444)
-        mount_runtime(self.platform, android, self.images)
+        mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf)
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)

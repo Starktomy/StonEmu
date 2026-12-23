@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..core.elf import MAX_IMAGES
 from ..errors import ArtifactError
 from ..io import child_path, checked_bytes, digest, integer, parse_json, read_bytes, write_json
 from . import ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _validate_platform, _verified_elf, load_manifest
@@ -33,7 +34,7 @@ def resolve_runtime(name, loaded, packages=None):
     return extra, platform
 
 
-def select_libraries(root, bundle, loaded, pending, packages=None):
+def select_libraries(root, bundle, loaded, pending, packages=None, *, strict_elf=False):
     available = {row["soname"]: row for row in bundle["libraries"]}
     app = packages.libraries if packages else {}
     provided = {elf.soname for _, _, elf in loaded}
@@ -45,9 +46,12 @@ def select_libraries(root, bundle, loaded, pending, packages=None):
             continue
         if dep in keys:
             raise ArtifactError("explicit dependency filename conflicts with runtime SONAME: " + dep)
-        if len(loaded) + len(selected) >= 64:
-            raise ArtifactError("workspace exceeds 64 ELF images")
-        source, elf = packages.library(dep) if dep in app else _verified_elf(root, available[dep])
+        if len(loaded) + len(selected) >= MAX_IMAGES:
+            raise ArtifactError(f"workspace exceeds {MAX_IMAGES} ELF images")
+        if dep in app:
+            source, elf = packages.library(dep, strict_dynamic=strict_elf)
+        else:
+            source, elf = _verified_elf(root, available[dep], strict_dynamic=strict_elf)
         selected[dep] = (dep, source, elf)
         provided.add(dep)
         pending.extend(elf.needed)
@@ -127,7 +131,7 @@ def environment_for(profile, environment):
     return env
 
 
-def mount_runtime(profile, android, images):
+def mount_runtime(profile, android, images, *, strict_elf=False):
     if profile is None:
         return
     from ..android.resolver import AndroidResolver
@@ -135,7 +139,8 @@ def mount_runtime(profile, android, images):
     android.vfs.resolver = AndroidResolver(android)
     if "dynamic" in profile:
         from ..android.linker import AndroidLinker
-        android.linker = AndroidLinker(android, profile["dynamic"], getattr(android, "assets", None))
+        android.linker = AndroidLinker(android, profile["dynamic"], getattr(android, "assets", None),
+                                       strict_elf=strict_elf)
     mount_properties(android)
     if "_tzbytes" in profile:
         for path in ("/" + TZDATA, "/system/usr/share/zoneinfo/tzdata"):

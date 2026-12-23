@@ -87,11 +87,11 @@ class ApkSet:
             raise ArtifactError("short APK member: " + name)
         return data
 
-    def library(self, name):
+    def library(self, name, *, strict_dynamic=False):
         if name not in self.libraries:
             raise ArtifactError("arm64-v8a APK library missing: " + str(name))
         path = self.libraries[name]
-        elf = Elf(self._read(path, LIB + name, 128 * 1024 * 1024), name)
+        elf = Elf(self._read(path, LIB + name, 128 * 1024 * 1024), name, strict_dynamic=strict_dynamic)
         if elf.soname != name:
             raise ArtifactError("APK library SONAME mismatch: " + name)
         return Path(path + "!/" + LIB + name), elf

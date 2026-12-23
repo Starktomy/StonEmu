@@ -9,7 +9,11 @@
 - 字节码 VM 的 `offset` / `data_base` 是 **整个 dump 的 file offset**，包含 magic 前缀。
 
 `Elf.file_offset()` 只允许有唯一文件映射的地址。BSS 不能冒充文件字节读取。
-ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按旧大小寻找动态段。
+ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼容真实 Android linker
+的读取行为，当 `p_filesz` 小于到首个 `DT_NULL` 的实际表长时，会在所属 `PT_LOAD` 文件
+范围内继续扫描到 `DT_NULL` 并记录 `dynamic-table-overrun` 替代（含声明大小、实际大小与
+越界条目数）。扫描最多读取 65,536 项。`--strict-elf` 会对初始镜像和后续 `dlopen`
+的库一并关闭容错。工作区初始和动态加载的镜像合计最多 256 个。
 工件的 SHA256 和长度每次加载重验。适配文件还核对关键函数/解码逻辑的原始字节。
 
 ## 文件职责
@@ -122,7 +126,9 @@ harness 分配记审计事件并忽略，位于 mmap 预留区的真实分配指
 
 环境 JSON 可用可选 `mmap` 对象显式声明匿名 mmap 起始地址 `base` 与上限 `limit`
 （须页对齐且 `0 < base < limit`），用于重放显式地址布局；缺省保持 harness 默认范围。
-`Machine.call(event_budget=N)` 取调用前事件数加 `N` 与全局上限中的较小值，
+默认只保留前 `max_events` 条事件，超出的按类型计入 `events_overflow`，不再保存事件和
+替代记录的细节。报告顶层统计整个会话，调用报告只统计本次调用。
+显式设置 `Machine.call(event_budget=N)` 时，硬上限取调用前已保留事件数加 `N` 与全局上限中的较小值，
 结束后恢复原上限，用于确定性停止后台执行而不依赖宿主机 wall-clock。
 zlib 使用宿主 Python zlib，报告为替代；兼容解压不保证不同 zlib 版本压缩产物相同。
 `dlsym` 找不到符号时返回 NULL 并设置可读取的 `dlerror` 文本，同时记录
