@@ -957,7 +957,8 @@ class Jni(JavaBridge):
 
         target=None passes a symbolic jclass (static native); a reference spec
         passes an explicit receiver object instead. FP arguments use v0..v7 and
-        GP/object arguments use x2..x7 after JNIEnv/jclass per AAPCS64.
+        GP/object arguments use x2..x7 after JNIEnv/jclass per AAPCS64; arguments
+        beyond the register banks are written to ascending stack slots at SP.
         """
         if not isinstance(class_name, str) or not class_name or not isinstance(method, str) or not method:
             raise ArtifactError("invalid JNI native method identity")
@@ -970,24 +971,33 @@ class Jni(JavaBridge):
             raise ArtifactError(f"JNI native expects {len(params)} arguments, got {len(args)}")
         target_handle = self.class_handle(class_name) if target is None else self._encode_reference(target, 0)
         registers = {a.UC_ARM64_REG_X0: self.env, a.UC_ARM64_REG_X1: target_handle}
-        encoded, gp, fp = [], 2, 0
+        encoded, stack, gp, fp = [], [], 2, 0
         for param, spec in zip(params, args):
             value = self.encode_argument(param, spec)
             encoded.append((param, value))
             if param in ("F", "D"):
-                if fp >= 8:
-                    raise Unsupported("JNI native floating argument beyond v7")
-                if param == "F":
-                    bits = int.from_bytes(struct.pack("<f", value), "little")
-                    registers[getattr(a, "UC_ARM64_REG_S" + str(fp))] = bits
+                if fp < 8:
+                    if param == "F":
+                        bits = int.from_bytes(struct.pack("<f", value), "little")
+                        registers[getattr(a, "UC_ARM64_REG_S" + str(fp))] = bits
+                    else:
+                        registers[getattr(a, "UC_ARM64_REG_D" + str(fp))] = int.from_bytes(struct.pack("<d", value), "little")
+                    fp += 1
                 else:
-                    registers[getattr(a, "UC_ARM64_REG_D" + str(fp))] = int.from_bytes(struct.pack("<d", value), "little")
-                fp += 1
+                    stack.append(int.from_bytes(struct.pack("<f" if param == "F" else "<d", float(value)), "little"))
             else:
-                if gp >= 8:
-                    raise Unsupported("JNI native integer/object argument beyond x7")
-                registers[getattr(a, "UC_ARM64_REG_X" + str(gp))] = value & MASK
-                gp += 1
+                if gp < 8:
+                    registers[getattr(a, "UC_ARM64_REG_X" + str(gp))] = value & MASK
+                    gp += 1
+                else:
+                    stack.append(value & MASK)
+        if stack:
+            sp = self.m.stack + self.m.stack_size - 0x10000
+            raw = struct.pack(f"<{len(stack)}Q", *stack)
+            if not self.m.contains(sp, len(raw), 2):
+                raise ExecutionError("JNI native stack arguments exceed harness stack window")
+            with self.m.batch_updates():
+                self.m.write(sp, raw)
         entry = self.natives[key]
         self.m.call(entry, [], timeout=timeout, max_instructions=max_instructions, registers=registers)
         report = self.m.last_report

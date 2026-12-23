@@ -1153,6 +1153,23 @@ class NativeCallTests(unittest.TestCase):
         self.assertIsNone(result["return_value"])
         self.assertEqual(result["pending_exception"]["value"], "boom")
 
+    def test_call_native_stack_arguments(self):
+        captured = {}
+
+        def many_impl(m):
+            sp = m.uc.reg_read(a.UC_ARM64_REG_SP)
+            captured["regs"] = [m.reg(index) for index in range(2, 8)]
+            captured["stack"] = [m.rq(sp + index * 8) for index in range(4)]
+            return m.reg(2)
+        native = self.m.stub("test.native.many", many_impl, provenance="synthetic native stack test")
+        self.jni.natives[("test/Native", "many", "(IIIIIIIIII)I")] = native
+        result = self.jni.call_native("test/Native", "many", "(IIIIIIIIII)I",
+                                      list(range(1, 11)), max_instructions=1000)
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["regs"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(captured["stack"], [7, 8, 9, 10])
+        self.assertEqual(result["return_value"], 1)
+
     def test_call_native_strict_argument_validation(self):
         self.m.stub("test.native.none", lambda m: 0, provenance="synthetic native test")
         jni = self.jni
