@@ -249,11 +249,13 @@ class Machine:
     def mmap_anonymous(self, size, permissions, *, label="mmap"):
         return self.mmap_new(size, permissions, label, backing="anonymous")
 
-    def mmap_new(self, size, permissions, label, *, backing, shared=None, offset=0):
+    def mmap_new(self, size, permissions, label, *, backing, shared=None, offset=0, max_prot=7):
         """Allocate a guest mapping. Only untouched anonymous PROT_NONE pages may stay sparse."""
-        if permissions & ~7:
+        if max_prot & ~7 or permissions & ~max_prot:
             raise ExecutionError("invalid mmap permissions")
         address = self.reserve(size, label, backing=backing)
+        if max_prot != 7:
+            self.reservations[-1]["max_prot"] = max_prot
         if backing == "anonymous" and not permissions:
             return address
         try:
@@ -500,13 +502,13 @@ class Machine:
         if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or
                 address % PAGE or size % PAGE or address + size >= 1 << 64):
             raise ExecutionError("invalid discard range")
-        if self._reservation(address, size) is None:
+        item = self._reservation(address, size)
+        if item is None or item["backing"] != "anonymous":
             raise ExecutionError("discard outside an mmap reservation")
-        if not self.contains(address, size, 3):
-            raise ExecutionError("discard range is not fully readable/writable")
-        for offset in range(0, size, 1024 * 1024):
-            chunk = min(1024 * 1024, size - offset)
-            self.write(address + offset, bytes(chunk))
+        for region in self.mapped_spans(address, size):
+            for offset in range(0, region.size, 1 << 20):
+                chunk = min(1 << 20, region.size - offset)
+                self.write(region.address + offset, bytes(chunk), force=True)
 
     def read(self, address, size):
         if not self.contains(address, size, 1):

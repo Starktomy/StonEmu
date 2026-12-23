@@ -18,8 +18,7 @@ from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .vfs import MemoryVFS
 from .logcat import LOG_DEVICES, LOGD, Logcat
-from . import ashmem
-from .memory import mremap
+from . import ashmem, memory
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
@@ -1120,7 +1119,7 @@ class Android(SyscallHandler):
         del self.fds[fd]
         return 0
 
-    def _sync_file_mmaps(self, *, path=None, fd=None):
+    def _sync_file_mmaps(self, *, path=None, fd=None, start=0, end=1 << 64):
         for mapping in tuple(self.file_mmaps):
             if not mapping["shared"] or not mapping["writable"]:
                 continue
@@ -1129,16 +1128,17 @@ class Android(SyscallHandler):
             if fd is not None and mapping["fd"] != fd:
                 continue
             record = mapping["file"]
-            try:
-                data = self.m.read(mapping["address"], mapping["length"])
-            except ExecutionError:
-                continue
-            offset, length = mapping["offset"], mapping["length"]
-            if offset >= len(record["content"]):
-                continue
-            end = min(len(record["content"]), offset + length)
-            if memoryview(record["content"])[offset:end] != data[:end - offset]:
-                self.vfs.writable_content(record)[offset:end] = data[:end - offset]
+            base, offset = mapping["address"], mapping["offset"]
+            limit = min(end, base + mapping["length"], base + len(record["content"]) - offset)
+            for address in range(max(start, base), limit, 1 << 20):
+                size = min(limit - address, 1 << 20)
+                # Kernel writeback still sees dirty pages after guest read access is revoked.
+                if not self.m.contains(address, size):
+                    continue
+                data = self.m.backend.mem_read(address, size)
+                pos = offset + address - base
+                if memoryview(record["content"])[pos:pos + size] != data:
+                    self.vfs.writable_content(record)[pos:pos + size] = data
 
     def _stat(self, path, pointer):
         return self._stat_path(path, pointer)
@@ -2042,118 +2042,9 @@ class Android(SyscallHandler):
                 raise Unsupported("clone requires an explicit thread scheduler model")
             m.substitute("clone-thread-unavailable", flags=hex(args[0]), result="-EAGAIN")
             return -11
-        if number == 215:  # AArch64 munmap, restricted to mmap reservations.
-            self._sync_file_mmaps()
-            try:
-                m.unmap(args[0], args[1])
-                self.file_mmaps = [item for item in self.file_mmaps
-                                   if not (args[0] <= item["address"] < args[0] + args[1])]
-                return 0
-            except ExecutionError:
-                return -22
-        if number == 216:
-            result = mremap(m, *args[:5])
-            m.substitute("mremap", address=hex(args[0]), old_length=hex(args[1]),
-                         new_length=hex(args[2]), flags=hex(args[3]), target=hex(args[4]),
-                         result=hex(result))
-            if explicit and result < 0:
-                return self.error(-result)
-            return result
-        if number == 222:  # AArch64 mmap: anonymous mappings plus explicit VFS file mappings.
-            address, length, prot, flags, fd, offset = args
-            if length == 0 or length > 1 << 40:
-                return -22
-            if fd & 0xFFFFFFFF != 0xFFFFFFFF:
-                record = self.fds.get(fd)
-                if not record or record.get("directory") or record.get("socket") or "file" not in record:
-                    return -9
-                if "ashmem" in record["file"]:
-                    return ashmem.mmap(self, record["file"]["ashmem"], length, prot, flags, offset)
-                if offset % 4096 or offset < 0 or flags & ~(0x1 | 0x2 | 0x10) or flags & 0x10:
-                    raise Unsupported(f"VFS mmap flags {flags:#x} or non-page offset not modeled")
-                if prot & ~7:
-                    return -22
-                path = record.get("path")
-                if flags & 1 and prot & 2 and record["file"].get("readonly"):
-                    return -13
-                content = record["file"]["content"]
-                if offset + length > len(content):
-                    return -22
-                size = (length + 0xFFF) & -0x1000
-                if size > 512 * 1024 * 1024:
-                    return -12
-                try:
-                    base = m.mmap_new(size, prot, "vfs-mmap:" + (path or "?"), backing="vfs")
-                except ExecutionError:
-                    return -12
-                m.write(base, bytes(content[offset:offset + length]).ljust(size, b"\0"), force=True)
-                self.file_mmaps.append({"address": base, "length": length, "size": size,
-                                         "path": path, "offset": offset, "fd": fd,
-                                         "prot": prot, "shared": bool(flags & 1),
-                                         "writable": bool(prot & 2), "file": record["file"]})
-                m.substitute("vfs-mmap-file", path=path, length=hex(length), prot=prot,
-                             flags=hex(flags), shared=bool(flags & 1), offset=offset)
-                return base
-            if offset != 0:
-                return -22
-            if flags & 0x10:  # MAP_FIXED
-                if flags & ~(0x2 | 0x20 | 0x10 | 0x4000) or flags & 0x2 == 0 or flags & 0x20 == 0:
-                    raise Unsupported(f"VFS mmap flags {flags:#x} or file-backed mapping not modeled")
-                if address == 0 or address % 4096:
-                    return -22
-                size = (length + 0xFFF) & -0x1000
-                try:
-                    base = m.mmap_fixed(address, size, prot)
-                except ExecutionError as error:
-                    if "reservation" in str(error):
-                        raise Unsupported(f"MAP_FIXED outside a modeled reservation: {address:#x}+{size:#x}")
-                    return -12
-                m.substitute("mmap-fixed-anonymous", address=hex(base), length=hex(size), prot=prot,
-                             flags=hex(flags))
-                return base
-            if flags & ~(0x2 | 0x20 | 0x4000) or flags & 0x2 == 0 or flags & 0x20 == 0:
-                raise Unsupported(f"VFS mmap flags {flags:#x} or file-backed mapping not modeled")
-            size = (length + 0xFFF) & -0x1000
-            try:
-                base = m.mmap_anonymous(size, prot)
-            except ExecutionError:
-                return -12
-            m.substitute("mmap-anonymous", address=hex(base), length=hex(size), prot=prot, flags=hex(flags),
-                         committed=bool(prot))
-            return base
-        if number == 233:  # AArch64 madvise: anonymous discard/lazy-free only.
-            address, length, advice = args[:3]
-            if address % 4096:
-                return -22
-            if length == 0:
-                return 0
-            if length > 1 << 40:
-                return -22
-            size = (length + 0xFFF) & -0x1000
-            if advice == 4:  # MADV_DONTNEED
-                try:
-                    m.discard_pages(address, size)
-                except ExecutionError:
-                    return -12
-                m.substitute("madvise-dontneed", address=hex(address), length=hex(size))
-                return 0
-            if advice == 8:  # MADV_FREE content may stay until pressure; no-op keeps it intact.
-                if m._reservation(address, size) is None:
-                    return -12
-                m.substitute("madvise-free-retained", address=hex(address), length=hex(size))
-                return 0
-            if advice in (0, 3):  # MADV_NORMAL / MADV_WILLNEED
-                if m._reservation(address, size) is None:
-                    return -12
-                m.substitute("madvise-hint", advice=advice, address=hex(address), length=hex(size))
-                return 0
-            raise Unsupported(f"madvise advice {advice} not modeled")
-        if number == 226:  # AArch64 mprotect.
-            try:
-                m.protect(args[0], args[1], args[2])
-                return 0
-            except ExecutionError:
-                return -12  # -ENOMEM for unmapped or invalid ranges.
+        if number in memory.SYSCALLS:
+            result = memory.SYSCALLS[number](self, *args)
+            return self.error(-result) if explicit and result < 0 else result
         if self.mode == COMPAT:
             m.substitute("compat-unmodeled-syscall", number=number, result=-38)
             return -38

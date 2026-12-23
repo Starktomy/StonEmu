@@ -1,17 +1,64 @@
 """AArch64 mapping operations for the Android 13 guest."""
 from ..core.machine import MASK64, PAGE
-from ..errors import ExecutionError
+from ..errors import ExecutionError, Unsupported
+from . import ashmem
 
 
 MREMAP_MAYMOVE = 1
 MREMAP_FIXED = 2
 MREMAP_DONTUNMAP = 4
 MAX_LENGTH = 1 << 40
+ADDRESS_MASK = (1 << 56) - 1
 
 
-def mremap(m, address, old_length, new_length, flags, target):
+def _page_size(length):
+    return (length + PAGE - 1) & -PAGE
+
+
+def _change_file_views(android, start, end, prot=None):
+    """Remove or reprotect an interval without losing either residual file offset."""
+    rows = []
+    for row in android.file_mmaps:
+        base = row["address"]
+        stop = base + row["size"]
+        if stop <= start or end <= base or prot == row["prot"]:
+            rows.append(row)
+            continue
+        for left, right, bits in ((base, min(start, stop), row["prot"]),
+                                  (max(base, start), min(stop, end), prot),
+                                  (max(base, end), stop, row["prot"])):
+            if left >= right or bits is None:
+                continue
+            delta = left - base
+            rows.append(dict(row, address=left, size=right - left, offset=row["offset"] + delta,
+                             length=min(right - left, row["length"] - delta), prot=bits,
+                             writable=row["writable"] or bool(bits & 2)))
+    android.file_mmaps = rows
+
+
+def munmap(android, address, length, *_):
+    m = android.m
+    address &= ADDRESS_MASK
+    size = _page_size(length)
+    if address % PAGE or not length or m._reservation(address, size) is None:
+        return -22
+    android._sync_file_mmaps(start=address, end=address + size)
+    m.unmap(address, size)
+    _change_file_views(android, address, address + size)
+    return 0
+
+
+def mremap(android, address, old_length, new_length, flags, target, *_):
     # Android common 5.15 strips an arm64 tag only from the source pointer.
-    address &= (1 << 56) - 1
+    result = _remap(android, address & ADDRESS_MASK, old_length, new_length, flags, target)
+    android.m.substitute("mremap", address=hex(address), old_length=hex(old_length),
+                         new_length=hex(new_length), flags=hex(flags), target=hex(target),
+                         result=hex(result))
+    return result
+
+
+def _remap(android, address, old_length, new_length, flags, target):
+    m = android.m
     fixed = bool(flags & MREMAP_FIXED)
     keep = bool(flags & MREMAP_DONTUNMAP)
     may_move = bool(flags & MREMAP_MAYMOVE)
@@ -20,8 +67,7 @@ def mremap(m, address, old_length, new_length, flags, target):
             address % PAGE or not old_length or not new_length or
             max(old_length, new_length) > MASK64 - (PAGE - 1)):
         return -22
-    old_size = (old_length + PAGE - 1) & -PAGE
-    new_size = (new_length + PAGE - 1) & -PAGE
+    old_size, new_size = _page_size(old_length), _page_size(new_length)
     if fixed and (target % PAGE or target + new_size > 1 << 56 or
                   (address < target + new_size and target < address + old_size)):
         return -22
@@ -30,6 +76,12 @@ def mremap(m, address, old_length, new_length, flags, target):
     item = m._reservation(address, old_size)
     if item is None:
         return -14
+    if new_size <= old_size and not (fixed or keep):
+        if new_size < old_size:
+            error = munmap(android, address + new_size, old_size - new_size)
+            if error:
+                return error
+        return address
     if item["backing"] != "anonymous":
         return -95  # File and ashmem moves require preserving the backing object.
     if fixed:
@@ -38,11 +90,6 @@ def mremap(m, address, old_length, new_length, flags, target):
             return -12
         if dest and dest["backing"] != "anonymous":
             return -95
-
-    if new_size <= old_size and not (fixed or keep):
-        if new_size < old_size:
-            m.unmap(address + new_size, old_size - new_size)
-        return address
 
     # A growing/moving range must belong to one VMA. Uncommitted spans are PROT_NONE.
     spans = list(m.mapped_spans(address, min(old_size, new_size)))
@@ -64,3 +111,139 @@ def mremap(m, address, old_length, new_length, flags, target):
         return target
     except (ExecutionError, MemoryError):
         return -12
+
+
+def mmap(android, address, length, prot, flags, fd, offset):
+    m = android.m
+    if not length or length > MAX_LENGTH or prot & ~7 or offset % PAGE:
+        return -22
+    size = _page_size(length)
+    if flags & 0x20:  # MAP_ANONYMOUS ignores fd.
+        if offset:
+            return -22
+        if flags & ~(0x2 | 0x20 | 0x10 | 0x4000) or not flags & 2:
+            raise Unsupported(f"anonymous mmap flags {flags:#x} not modeled")
+        fixed = bool(flags & 0x10)
+        if fixed:
+            if not address or address % PAGE:
+                return -22
+            if m._reservation(address, size) is None:
+                raise Unsupported(f"MAP_FIXED outside a modeled reservation: {address:#x}+{size:#x}")
+            android._sync_file_mmaps(start=address, end=address + size)
+        try:
+            base = m.mmap_fixed(address, size, prot) if fixed else m.mmap_anonymous(size, prot)
+        except ExecutionError:
+            return -12
+        if fixed:
+            _change_file_views(android, address, address + size)
+        m.substitute("mmap-fixed-anonymous" if fixed else "mmap-anonymous",
+                     address=hex(base), length=hex(size), prot=prot, flags=hex(flags), committed=bool(prot))
+        return base
+
+    record = android.fds.get(fd)
+    if not record or record.get("directory") or record.get("socket") or "file" not in record:
+        return -9
+    file = record["file"]
+    if "ashmem" in file:
+        return ashmem.mmap(android, file["ashmem"], length, prot, flags, offset)
+    if flags & ~3:
+        raise Unsupported(f"VFS mmap flags {flags:#x} not modeled")
+    if flags not in (1, 2):
+        return -22
+    shared = flags == 1
+    mode = record["flags"] & 3
+    may_write = not shared or (mode == 2 and not file.get("readonly"))
+    if mode == 1 or (prot & 2 and not may_write):
+        return -13
+    path = record.get("path")
+    if offset + length > len(file["content"]):
+        return -22
+    if size > 512 * 1024 * 1024:
+        return -12
+    android._sync_file_mmaps(path=path)
+    try:
+        base = m.mmap_new(size, prot, "vfs-mmap:" + (path or "?"), backing="vfs",
+                          max_prot=7 if may_write else 5)
+    except ExecutionError:
+        return -12
+    for pos in range(0, length, 1 << 20):
+        n = min(length - pos, 1 << 20)
+        m.write(base + pos, file["content"][offset + pos:offset + pos + n], force=True)
+    android.file_mmaps.append({"address": base, "length": length, "size": size,
+                               "path": path, "offset": offset, "fd": fd, "prot": prot,
+                               "shared": shared, "writable": bool(prot & 2), "file": file})
+    m.substitute("vfs-mmap-file", path=path, length=hex(length), prot=prot,
+                 flags=hex(flags), shared=shared, offset=offset)
+    return base
+
+
+def mprotect(android, address, length, prot, *_):
+    m = android.m
+    address &= ADDRESS_MASK
+    if address % PAGE or prot & ~7:
+        return -22
+    if not length:
+        return 0
+    size = _page_size(length)
+    end = address + size
+    if end > MASK64:
+        return -12
+    item = m._reservation(address, size)
+    if item:
+        if prot & ~item.get("max_prot", 7):
+            return -13
+    elif any(prot & ~r.get("max_prot", 7) and r["address"] < end and
+             address < r["address"] + r["size"] for r in m.reservations):
+        return -13
+    try:
+        m.protect(address, size, prot)
+    except ExecutionError:
+        return -12
+    if android.file_mmaps:
+        _change_file_views(android, address, end, prot)
+    return 0
+
+
+def msync(android, address, length, flags, *_):
+    address &= ADDRESS_MASK
+    if address % PAGE or flags & ~7 or flags & 5 == 5:
+        return -22
+    end = address + _page_size(length)
+    if end > MASK64:
+        return -12
+    if flags & 4:  # MS_SYNC. The offline VFS has no asynchronous I/O or locked pages.
+        android._sync_file_mmaps(start=address, end=end)
+    while address < end:
+        item = android.m._reservation(address, 1)
+        if item is None:
+            return -12
+        address = item["address"] + item["size"]
+    return 0
+
+
+def madvise(android, address, length, advice, *_):
+    m = android.m
+    address &= ADDRESS_MASK
+    if address % PAGE or length > MAX_LENGTH:
+        return -22
+    if not length:
+        return 0
+    size = _page_size(length)
+    item = m._reservation(address, size)
+    if item is None:
+        return -12
+    if advice in (4, 8) and item["backing"] != "anonymous":
+        return -95
+    if advice == 4:  # MADV_DONTNEED
+        m.discard_pages(address, size)
+        m.substitute("madvise-dontneed", address=hex(address), length=hex(size))
+    elif advice == 8:  # MADV_FREE can retain content until memory pressure.
+        m.substitute("madvise-free-retained", address=hex(address), length=hex(size))
+    elif advice in (0, 3):
+        m.substitute("madvise-hint", advice=advice, address=hex(address), length=hex(size))
+    else:
+        raise Unsupported(f"madvise advice {advice} not modeled")
+    return 0
+
+
+SYSCALLS = {215: munmap, 216: mremap, 222: mmap, 226: mprotect, 227: msync, 233: madvise}

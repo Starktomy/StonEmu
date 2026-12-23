@@ -118,3 +118,94 @@ class MappingTests(unittest.TestCase):
         for pos in (0, 2 * PAGE):
             m.wq(alias + pos, 25)
             self.assertEqual(m.rq(addr + pos), 25)
+
+    def test_partial_unmap_and_fixed_replacement_write_back_only_file_views(self):
+        m = self.m
+        self.android.add_file("/multi", b"." * (5 * PAGE))
+        fd = self.android._open("/multi", 2)
+        base = self.raw(222, 0, 3 * PAGE + 8, 3, 1, fd, PAGE)
+        self.assertGreater(base, 0)
+        m.write(base + PAGE, b"B")
+        m.write(base + 2 * PAGE, b"C")
+        self.assertEqual(self.raw(215, base + PAGE, 1), 0)
+        self.assertEqual(self.raw(222, base + 2 * PAGE, PAGE, 3, 0x32, -1), base + 2 * PAGE)
+        m.write(base + 2 * PAGE, b"X")
+        m.write(base, b"A")
+        m.write(base + 3 * PAGE, b"D")
+        self.assertEqual([(r["offset"], r["length"]) for r in self.android.file_mmaps],
+                         [(PAGE, PAGE), (4 * PAGE, 8)])
+        self.assertEqual(self.android._close(fd), 0)
+        self.assertEqual(self.android.files["/multi"]["content"][::PAGE], b".ABCD")
+        m.write(base + 3 * PAGE, b"E")
+        self.assertEqual(self.raw(215, base + 3 * PAGE, 8), 0)
+        self.assertEqual(self.android.files["/multi"]["content"][::PAGE], b".ABCE")
+
+    def test_fixed_pages_never_write_back_into_replaced_file(self):
+        self.android.add_file("/mapped", b"o" * PAGE)
+        fd = self.android._open("/mapped", 2)
+        base = self.raw(222, 0, PAGE, 3, 1, fd)
+        self.m.write(base, b"original")
+        self.assertEqual(self.raw(222, base, PAGE, 3, 0x32, -1), base)
+        self.m.write(base, b"replaced")
+        self.assertEqual(self.android._close(fd), 0)
+        self.assertEqual(self.android.files["/mapped"]["content"][:8], b"original")
+        self.assertEqual(self.android.file_mmaps, [])
+
+    def test_partial_msync_and_file_shrink_after_close(self):
+        m = self.m
+        self.android.add_file("/shared", b"." * (3 * PAGE))
+        fd = self.android._open("/shared", 2)
+        base = self.raw(222, 0, 3 * PAGE, 1, 1, fd)
+        self.assertEqual(self.android._close(fd), 0)
+        self.assertEqual(self.raw(226, base, 3 * PAGE, 3), 0)
+        for i in range(3):
+            m.write(base + i * PAGE, bytes([65 + i]))
+        self.assertEqual(self.raw(226, base + PAGE, 1, 0), 0)
+        self.assertEqual(self.raw(227, base, PAGE, 5), -22)
+        self.assertEqual(self.raw(227, base + 1, PAGE, 4), -22)
+        self.assertEqual(self.raw(227, base, 3 * PAGE, 1), 0)
+        self.assertEqual(self.android.files["/shared"]["content"][::PAGE], b"...")
+        self.assertEqual(self.raw(227, base + PAGE, 1, 4), 0)
+        self.assertEqual(self.android.files["/shared"]["content"][::PAGE], b".B.")
+        self.assertEqual(self.raw(216, base, 3 * PAGE, PAGE, 0), base)
+        self.assertEqual(self.android.files["/shared"]["content"][::PAGE], b".BC")
+        self.assertEqual(self.raw(227, base, 3 * PAGE, 4), -12)
+        self.assertEqual(self.android.files["/shared"]["content"][::PAGE], b"ABC")
+        self.assertEqual(len(self.android.file_mmaps), 1)
+        self.assertEqual(self.android.file_mmaps[0]["size"], PAGE)
+
+    def test_write_permissions_follow_descriptor_and_ashmem_mask(self):
+        self.android.add_file("/source", b"text")
+        fd = self.android._open("/source", 0)
+        self.assertEqual(self.raw(222, 0, 4, 3, 1, fd), -13)
+        shared = self.raw(222, 0, 4, 1, 1, fd)
+        private = self.raw(222, 0, 4, 3, 2, fd)
+        self.assertEqual(self.raw(226, shared, PAGE, 3), -13)
+        self.assertEqual(self.raw(226, shared, 2 * PAGE, 3), -13)
+        self.assertEqual(self.raw(233, shared, PAGE, 4), -95)
+        self.m.write(private, b"copy")
+        self.assertEqual(self.raw(227, private, PAGE, 4), 0)
+        self.assertEqual(self.android.files["/source"]["content"], b"text")
+        self.android.fds[70] = {"file": {"ashmem": dict(ashmem.new_area(), size=PAGE, mask=1)}}
+        alias = self.raw(222, 0, PAGE, 1, 1, 70)
+        self.assertGreater(alias, 0)
+        self.assertEqual(self.raw(226, alias, PAGE, 3), -13)
+        self.assertEqual(self.raw(233, alias, PAGE, 4), -95)
+
+    def test_tagged_sparse_discard_rounding_and_invalid_ranges(self):
+        m = self.m
+        size = 1 << 40
+        base = self.raw(222, 0, size, 0, 0x22, 0)
+        tagged = base | 0xAA << 56
+        self.assertEqual(self.raw(226, tagged, 1, 3), 0)
+        self.assertEqual(self.raw(226, tagged + 1, 1, 3), -22)
+        self.assertEqual(self.raw(226, tagged, PAGE, 8), -22)
+        self.assertEqual(self.raw(226, tagged, 0, 3), 0)
+        m.wq(base, 55)
+        self.assertEqual(self.raw(226, tagged, PAGE, 0), 0)
+        self.assertEqual(self.raw(233, tagged, size, 4), 0)
+        self.assertFalse(m.contains(base + PAGE))
+        self.assertEqual(self.raw(226, tagged, PAGE, 1), 0)
+        self.assertEqual(m.rq(base), 0)
+        self.assertEqual(self.raw(215, tagged, 1), 0)
+        self.assertIsNone(m._reservation(base, PAGE))
