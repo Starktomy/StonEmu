@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from stonemu.android.jni import Jni
@@ -94,3 +95,15 @@ class ApkTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactError, "invalid APK"):
             create(self.work, apk=self.base, library="libmain.so")
         self.assertFalse(self.work.exists())
+
+    def test_reuse_read_only_archive_across_snapshots(self):
+        create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
+        work = Workspace(self.work)
+        _, android, loader = work.build()
+        with patch("stonemu.android.apk.zipfile.ZipFile", side_effect=AssertionError("ZIP reopened")):
+            checkpoint = RuntimeCheckpoint(loader)
+            for _ in range(2):
+                self.assertEqual(android.assets.apk.asset("data/a"), b"example")
+                self.assertEqual(android.assets.apk.asset("b"), b"split")
+                checkpoint.restore()
+                self.assertIs(android.assets.apk, work.packages)

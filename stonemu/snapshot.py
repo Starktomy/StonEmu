@@ -38,6 +38,8 @@ class RuntimeCheckpoint:
         # Bound methods/closures always refer to these same instances. Copy the
         # data as one graph so descriptors, shared mappings and VFS files stay aliased.
         self._shared = [*self._owners, m.backend, m.debugger, *(i.elf for i in loader.images.values())]
+        if getattr(runtime, "assets", None):
+            self._shared.append(runtime.assets.apk)
         if loader.relocated:
             self._shared.append(loader._symbol_index)
         self._ranges = tuple(m.debugger.range_hooks)

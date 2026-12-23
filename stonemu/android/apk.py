@@ -30,28 +30,29 @@ class ApkSet:
         self.archives = archives
         self.libraries = {}
         self.assets = {}
-        self.entries = {}
+        self._index = {}
         for path, data in archives.items():
             seen = set()
             try:
-                with zipfile.ZipFile(io.BytesIO(data)) as z:
-                    for info in z.infolist():
-                        name = info.orig_filename
-                        if info.is_dir():
-                            continue
-                        if not safe_name(name) or name in seen or len(seen) >= 100_000:
-                            raise ArtifactError("unsafe, duplicate or excessive APK entries")
-                        seen.add(name)
-                        if name.startswith(LIB) and name.endswith(".so") and "/" not in name[len(LIB):]:
-                            leaf = name[len(LIB):]
-                            if leaf in self.libraries:
-                                raise ArtifactError("ambiguous APK library: " + leaf)
-                            self.libraries[leaf] = path
-                        elif name.startswith("assets/"):
-                            self.assets[name[7:]] = path
-                        else:
-                            continue
-                        self.entries[path, name] = info
+                # Retain one central directory per immutable, memory-backed archive.
+                # Each ZipExtFile reader has an independent offset and checks the CRC.
+                z = self._index[path] = zipfile.ZipFile(io.BytesIO(data))
+                if len(z.infolist()) > 100_000:
+                    raise ArtifactError("excessive APK entries")
+                for info in z.infolist():
+                    name = info.orig_filename
+                    if info.is_dir():
+                        continue
+                    if not safe_name(name) or name in seen or name != info.filename:
+                        raise ArtifactError("unsafe or duplicate APK entry")
+                    seen.add(name)
+                    if name.startswith(LIB) and name.endswith(".so") and "/" not in name[len(LIB):]:
+                        leaf = name[len(LIB):]
+                        if leaf in self.libraries:
+                            raise ArtifactError("ambiguous APK library: " + leaf)
+                        self.libraries[leaf] = path
+                    elif name.startswith("assets/"):
+                        self.assets[name[7:]] = path
             except ZIP_ERRORS as error:
                 raise ArtifactError("invalid APK: " + path) from error
 
@@ -73,12 +74,13 @@ class ApkSet:
         return cls(files)
 
     def _read(self, path, name, limit):
-        info = self.entries[path, name]
+        z = self._index[path]
+        info = z.getinfo(name)
         if info.file_size > limit or info.compress_type not in (0, 8) or info.flag_bits & 1:
             raise ArtifactError("unsupported or oversized APK member: " + name)
         try:
-            with zipfile.ZipFile(io.BytesIO(self.archives[path])) as z:
-                data = z.read(info)
+            with z.open(info) as stream:
+                data = stream.read(limit + 1)
         except ZIP_ERRORS as error:
             raise ArtifactError("invalid APK member: " + name) from error
         if len(data) != info.file_size:
