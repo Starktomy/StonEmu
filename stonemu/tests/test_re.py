@@ -139,6 +139,26 @@ class RuntimeHookTests(unittest.TestCase):
             },
         }
 
+    def test_checkpoint_restores_activated_hook_state(self):
+        from stonemu.core.loader import Loader
+        from stonemu.snapshot import RuntimeCheckpoint
+        raw, _ = elf_image(code=bytes.fromhex("c0035fd6c0035fd6"))
+        m = Machine()
+        android = Android(m, {"package_code_path": "/data/app/demo/base.apk"})
+        loader = android.loader = Loader(m, android)
+        image = loader.add("primary", Elf(raw), 0x100000)
+        loader.relocate()
+        hooks = android.runtime_hooks = install_runtime_hooks(m, android, image, self._adapter(image.elf))
+        hooks.activate("test-rewrite")
+        vregs = m.alloc(bytes(0x100))
+        m.write(vregs + 64, struct.pack("<QQQ", 1, 6, 58))
+        checkpoint = RuntimeCheckpoint(loader)
+        for _ in range(2):
+            m.call(0x102400, registers={a.UC_ARM64_REG_X25: vregs})
+            self.assertEqual(m.rq(vregs + 80), 40)
+            checkpoint.restore()
+            self.assertEqual(m.rq(vregs + 80), 58)
+
     def test_helper_rewrite_context_and_activation(self):
         raw, _ = elf_image(code=bytes.fromhex("c0035fd6c0035fd6"))
         elf = Elf(raw, "fixture.so")

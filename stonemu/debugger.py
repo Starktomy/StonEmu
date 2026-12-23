@@ -40,6 +40,19 @@ class ProbeDebugger(Debugger):
             machine._dispatch_address(pc)
         self.address_hooks[address] = machine.backend.hook_add(u.UC_HOOK_CODE, hook, begin=address, end=address)
 
+    def restore_probes(self, probes, spans):
+        machine = self.machine
+        self.detach()
+        self.attach(machine)
+        self.probes.update(probes)
+        machine.probes = self.probes
+        machine.address_hooks = self.address_hooks
+        for lo, hi in spans:
+            self._watch_range(lo, hi)
+        for address in probes:
+            self._watch(address)
+        machine.flush()
+
     def _watch_range(self, lo, hi):
         machine = self.machine
         if machine.trace:

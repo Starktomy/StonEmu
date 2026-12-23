@@ -5,12 +5,79 @@ bind bytes to a bundle; they do not prove how the bundle was collected.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 import struct
 
 from .errors import ArtifactError
 from .io import checked_bytes, child_path, digest, integer, load_json, read_bytes, write_json
 from .core.machine import PAGE
+
+
+class RuntimeCheckpoint:
+    """Reusable in-process checkpoint of a native/JNI session between calls.
+
+    Keeps live callback owners and the backend in place. Never serialize Python
+    callables, host pointers, hook handles or CPU contexts to a workspace.
+    """
+
+    def __init__(self, loader):
+        self.machine = m = loader.machine
+        self._check_idle()
+        runtime = loader.runtime
+        owners = [m, loader, *loader.images.values()]
+        if runtime is not None:
+            owners.extend([runtime, runtime.vfs, runtime.jni, getattr(runtime, "runtime_hooks", None)])
+        self._owners = [owner for owner in owners if owner is not None]
+        # Bound methods/closures always refer to these same instances. Copy the
+        # data as one graph so descriptors, shared mappings and VFS files stay aliased.
+        self._shared = [*self._owners, m.backend, m.debugger, *(i.elf for i in loader.images.values())]
+        if loader.relocated:
+            self._shared.append(loader._symbol_index)
+        self._ranges = tuple(m.debugger.range_hooks)
+        fields = [dict(vars(obj)) for obj in self._owners]
+        fields[0].pop("address_hooks")
+        self._state = self._copy(fields)
+        self._cpu = m.backend.context_save()
+        self._blocks = []
+        chunk = 256 * 1024
+        zero = bytes(chunk)
+        for region in m.regions:
+            for offset in range(0, region.size, chunk):
+                address = region.address + offset
+                data = m.backend.mem_read(address, min(chunk, region.size - offset))
+                if data != zero[:len(data)]:
+                    self._blocks.append((address, data))
+
+    def _check_idle(self):
+        m = self.machine
+        if m._running or m._flush_depth:
+            raise ArtifactError("runtime checkpoint requires an idle machine")
+        if any(r.label == "vm.module" for r in m.regions):
+            raise ArtifactError("capture or restore before attaching a VM module")
+
+    def _copy(self, fields):
+        return deepcopy(fields, {id(obj): obj for obj in self._shared})
+
+    def restore(self):
+        self._check_idle()
+        fields = self._copy(self._state)
+        m = self.machine
+        # Recreate mappings even if a plan changed permissions or split regions.
+        # Fresh mappings supply the zero chunks skipped at capture.
+        for region in m.regions:
+            m.backend.mem_unmap(region.address, region.size)
+        for obj, state in zip(self._owners, fields):
+            vars(obj).clear()
+            vars(obj).update(state)
+        for region in m.regions:
+            m.backend.mem_map(region.address, region.size, region.permissions)
+        for address, data in self._blocks:
+            m.backend.mem_write(address, data)
+        m.backend.context_restore(self._cpu)
+        with m.batch_updates():
+            m.debugger.restore_probes(m.probes, self._ranges)
+            m.flush()
 
 
 def prepare(path, loader, *, allow_unverified=False):

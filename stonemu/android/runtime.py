@@ -1127,6 +1127,7 @@ class Android(SyscallHandler):
                 flush = m.reg(1)
                 if flush == 4:
                     output += stream["obj"].flush()
+                    stream["obj"] = None  # Only pending bytes remain. Finished compressors cannot be copied.
                     stream["finished"] = True
                 elif flush not in (0,):
                     raise Unsupported("deflate flush mode not modeled")

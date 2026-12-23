@@ -206,6 +206,7 @@ class RuntimeHooks:
         self._rewrites = {row["name"]: row for row in self.config.get("vm_call_rewrites", [])}
         self._actions = {row["name"]: row for row in self.config.get("vm_enter_actions", [])}
         self._installed = set()
+        self._states = {}
         self._activated = set()
         self._provider = self.config.get("vm_helper_provider")
         self._provider_header = None
@@ -344,7 +345,7 @@ class RuntimeHooks:
         return path
 
     def _install_rewrite(self, row):
-        state = {"fired": False, "normalized": False, "context": 0}
+        self._states[row["name"]] = {"fired": False, "normalized": False, "context": 0}
         handler_rva = integer(row["handler_rva"], "rewrite handler RVA")
         match = {int(key): integer(value, "match vreg") for key, value in row["match_vregs"].items()}
         replace = {int(key): integer(value, "replace vreg") for key, value in row["replace_vregs"].items()}
@@ -354,6 +355,7 @@ class RuntimeHooks:
         branch = row.get("after_call_branch")
 
         def on_helper(machine, address):
+            state = self._states[row["name"]]
             if state["fired"] and once:
                 return
             x25 = machine.reg(25)
@@ -376,7 +378,7 @@ class RuntimeHooks:
                                context_vreg=context_vreg, context=hex(context), path=path)
         self.m.add_probe(self.image.base + handler_rva, on_helper)
         if branch is not None:
-            self._install_branch(row, branch, state)
+            self._install_branch(row, branch)
 
     def activate(self, name):
         if not isinstance(name, str) or not name:
@@ -398,7 +400,7 @@ class RuntimeHooks:
                 self._installed.add(dependent_name)
                 self._install_enter(row)
 
-    def _install_branch(self, row, branch, state):
+    def _install_branch(self, row, branch):
         module_spec = _module_spec(branch["module"], row["name"] + " branch module")
         magic = bytes.fromhex(module_spec["magic"])
         total = module_spec["total"]
@@ -409,6 +411,7 @@ class RuntimeHooks:
         replace = branch["replace"]
 
         def on_branch(machine, address):
+            state = self._states[row["name"]]
             if not state["fired"] or state["normalized"]:
                 return
             vpc = machine.reg(21)
@@ -428,7 +431,7 @@ class RuntimeHooks:
         self.m.add_probe(self.image.base + handler_rva, on_branch)
 
     def _install_enter(self, row):
-        state = {"fired": False, "view_active": False, "original": None}
+        self._states[row["name"]] = {"fired": False, "view_active": False, "original": None}
         module_spec = _module_spec(row["module"], row["name"] + " module")
         magic = bytes.fromhex(module_spec["magic"])
         total = module_spec["total"]
@@ -439,6 +442,7 @@ class RuntimeHooks:
         once = row.get("once", True)
 
         def on_enter(machine, address):
+            state = self._states[row["name"]]
             vpc = machine.reg(21)
             restore = None
             for candidate in restore_offsets:
