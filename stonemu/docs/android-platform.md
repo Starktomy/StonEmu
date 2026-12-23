@@ -1,0 +1,72 @@
+# Android 13 Native 平台
+
+当前运行环境为 API 33、arm64-v8a、单进程和单个执行线程。系统目录、设备和日志都在
+模拟器内实现。不会读取宿主的同名文件、连接宿主 logd 或采集设备数据。
+
+## 库的来源与生命周期
+
+1. 创建工作区时，先解析主镜像和显式 `--dependency` 的 SONAME。
+2. 递归检查 `DT_NEEDED`。同名库优先使用已有镜像，然后检查已绑定 APK，最后查找 SDK。
+3. 工作区保存实际选用的 ELF、APK、时区数据、平台参数和动态库清单。加载时重验大小和 SHA256。
+4. `dlopen` 先复用已加载镜像，支持模型库和未预载的 APK、SDK 库。SDK 文件按创建工作区时记录的
+   哈希校验。若需要把工作区搬到缺少这些 SDK 文件的机器，可在创建时用 `--dependency` 预载。
+5. 新镜像按现有静态 TLS 区容量分配空间，执行新增重定位、IFUNC 和构造函数。
+   客体回调继续使用原调用的栈和执行预算。重复打开增加引用计数，最后一次 `dlclose`
+   后保留映射，重新打开可复用。尚未实现卸载析构、完整命名空间和通用动态 TLS。
+6. `RuntimeCheckpoint` 支持在一次装载完成后保存状态。恢复更早的检查点会同时恢复
+   镜像集合、符号索引、句柄、内存、日志与资源读取位置。磁盘快照仍要求相同镜像身份和基址。
+
+## 文件与设备
+
+| 路径 | 来源或行为 |
+|---|---|
+| `/proc/self/maps`、`/proc/<pid>/maps` | 打开时按客体已映射内存区域生成，包含权限、地址、模块路径和栈。未提交的虚拟地址保留区不在列表内 |
+| `/proc/self/{stat,status,comm,cmdline}` | 使用客体 PID、UID、线程名和 `process_name`，进程只描述当前执行线程 |
+| `/proc/self/fd`、`/proc/self/task/<pid>` | 提供模拟器维护的描述符链接和单线程视图。支持绝对路径 `readlinkat` |
+| `/proc/self/exe` | `readlink` 返回合成启动路径 `/system/bin/app_process64`，没有随包提供 ART 可执行文件 |
+| `/proc/{cpuinfo,uptime,stat,meminfo}` | 从 CPU 数、客体时钟、内存预算和已映射字节生成简化值。空闲时间仅为合成值 |
+| `/dev/{zero,null,random,urandom}` | 零字节流、空设备和与 `getrandom` 共用的可重放随机源，随机数据只用于离线模拟 |
+| `/dev/__properties__/` | 每次构建从合并后的属性生成 Android 13 只读属性区、上下文索引和序列号。使用一个合成上下文，短属性值最多 91 字节 |
+| `/apex/com.android.tzdata/etc/tz/tzdata` | Android 13 初版的 IANA 2022a 数据，同时挂载到 `/system/usr/share/zoneinfo/tzdata`。后续时区规则变动未覆盖 |
+| `/dev/socket/logdw`、`/dev/log/*` | 捕获客体日志。Python 可读取 `android.logcat.records`，CLI 使用 `--logcat`。最多保留 256 条 |
+| `/dev/ashmem` | 支持设置和查询名称、大小、保护掩码、页范围 pin/unpin 与状态。单个区域最多 64 MiB。Unicorn 的共享映射即时互通，私有映射复制初值。没有跨进程传递或内存压力回收 |
+
+工作区或环境提供的普通文件优先于平台资源。系统属性区由 `properties` 生成。
+单独替换 `/system/build.prop` 只会改变文件读取结果。时区示例可保存为 `env.json`，
+执行时指定 `--environment env.json`。
+
+```json
+{
+  "properties": {"persist.sys.timezone": "Asia/Shanghai"},
+  "process_name": "com.example.app",
+  "cpus": 2,
+  "pid": 1234,
+  "uid": 10123
+}
+```
+
+## APK 和资源
+
+```powershell
+py -3.10 -m stonemu init workspace/example --apk base.apk --library libexample.so `
+  --split-apk config.arm64_v8a.apk --package-name com.example.app
+py -3.10 -m stonemu boot workspace/example --report reports/example.json
+```
+
+- 显式提供基础包和各分包。虚拟路径是 `/data/app/<package-name>/base.apk` 和同目录下的分包原文件名。
+  默认名称为 `stonemu`。不解析包管理器的安装记录，也不执行 DEX 或校验应用签名。
+- 工作区按 SHA256 固定输入。APK 最多 32 个，合计最多 512 MiB。只读取 `lib/arm64-v8a/` 与
+  `assets/` 的选中条目，支持 ZIP 存储和 Deflate。重复库名报错，同路径资源后指定的分包优先。
+  单库上限 128 MiB，单个资源上限 16 MiB，打开资源的总上限 64 MiB。
+- JNI 模型需提供 `android/content/res/AssetManager` 对象。可用 `AAssetManager_fromJava`
+  取得管理器，用 `AAssetManager_open` 打开相对于 `assets/` 的路径。
+  资源支持 `AAsset_read`、`AAsset_seek[64]`、`AAsset_getLength[64]`、
+  `AAsset_getRemainingLength[64]`、`AAsset_getBuffer` 和 `AAsset_close`。
+  目前没有 Android 资源表、限定符筛选或完整 Java 框架。
+
+## 参考源码
+
+- [unidbg AndroidResolver](https://github.com/zhkl0228/unidbg/blob/8e3092839567c172b5bd958790c61f3f7f3276fa/unidbg-android/src/main/java/com/github/unidbg/linux/android/AndroidResolver.java) 和 [AndroidElfLoader](https://github.com/zhkl0228/unidbg/blob/8e3092839567c172b5bd958790c61f3f7f3276fa/unidbg-android/src/main/java/com/github/unidbg/linux/AndroidElfLoader.java) 的资源与依赖解析流程。
+- Android Common Kernel 5.15 的 [字符设备](https://android.googlesource.com/kernel/common/+/android13-5.15/drivers/char/mem.c)、[proc 映射](https://android.googlesource.com/kernel/common/+/android13-5.15/fs/proc/task_mmu.c) 和 [ashmem UAPI](https://android.googlesource.com/kernel/common/+/android13-5.15/drivers/staging/android/uapi/ashmem.h)。
+- Android 13 的 [bionic 属性区](https://android.googlesource.com/platform/bionic/+/android-13.0.0_r1/libc/system_properties/)、[时区查找](https://android.googlesource.com/platform/bionic/+/android-13.0.0_r1/libc/tzcode/bionic.cpp) 和 [liblog](https://android.googlesource.com/platform/system/logging/+/android-13.0.0_r1/liblog/logd_writer.cpp)。
+- 数据来源与授权声明见 [SDK NOTICE](../resources/android/sdk33/NOTICE.md)。

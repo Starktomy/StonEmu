@@ -7,8 +7,9 @@
 
 准备新 ELF、同一安装或进程的应用依赖、字节码 VM dump 和来源记录。
 执行 `inspect` 检查 ELF 类型、LOAD、导入和动态表，再用 `init` 建立新工作区。
-默认的 `api33` 会递归补齐 `DT_NEEDED` 中的已知系统库。用 `--dependency` 指定应用库、
-需要覆盖的系统库和只通过 `dlopen` 打开的库。需要完全复现一套外部依赖时使用 `--runtime none`。
+默认的 `api33` 会递归补齐 `DT_NEEDED` 中的已知系统库。`--apk` 和可重复的 `--split-apk`
+可提供应用依赖和资源。`dlopen` 会按需加载其中的库以及 SDK 库。用 `--dependency` 提供其他
+库或覆盖已有构建。需要完全复现一套外部依赖时使用 `--runtime none`。
 核心可以支持新布局/基址，但未知 relocation 必须先实现 ABI 语义和测试，不能 `continue`。
 
 运行 `boot`，先核对 `runtime.auto_dependencies` 和 `loader.missing_dependencies`。

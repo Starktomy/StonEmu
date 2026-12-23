@@ -94,6 +94,7 @@ stonemu/resources/android/sdk33/
 ├── manifest.json
 ├── platform.json
 ├── NOTICE.md
+├── apex/com.android.tzdata/etc/tz/tzdata
 ├── lib64/
 │   ├── libc.so       libm.so     libdl.so    ld-android.so
 │   └── libc++.so     liblog.so   libz.so
@@ -101,30 +102,50 @@ stonemu/resources/android/sdk33/
     └── build.prop
 ```
 
-`init` 递归读取目标和显式依赖的 `DT_NEEDED`，先按 SONAME 匹配已有镜像，再从 SDK 补齐缺失的
+`init` 递归读取目标和显式依赖的 `DT_NEEDED`，先按 SONAME 匹配已有镜像，再查找已指定的 APK，最后由 SDK 补齐缺失的
 系统库。例如只依赖 `libc.so` 时，会加入 `libc.so`、`libdl.so` 和 `ld-android.so`。
 没有声明依赖的 ELF 不会附带 7 个库。工作区将选中的 ELF 和平台配置分别保存到
 `artifacts/` 和 `runtime.json`，记录大小和 SHA256。查看 `runtime.auto_dependencies`
-可确认自动加入的库，查看运行报告的 `loader.missing_dependencies` 可定位缺失项。
+可确认自动加入的 SDK 库，查看运行报告的 `loader.missing_dependencies` 可定位缺失项。
 
 - `--runtime none` 关闭平台自动配置和补库。旧工作区沿用原有清单，改用 API 33 需新建工作区。
-- 只在运行中通过 `dlopen` 打开的库需预先用 `--dependency` 加入，或用 `model_libraries`
-  声明已建模的符号。运行时不会去宿主目录搜索文件。
+- 对未预载的库，`dlopen` 可从已绑定 APK 或安装包的 SDK 清单按需装载。SDK 文件须与
+  创建工作区时记录的哈希一致。动态装载的路径、地址与哈希记入 `dynamic-library`。
+  `dlclose` 释放句柄引用，已映射模块继续驻留。未声明的库返回 NULL，可通过 `dlerror` 查询。
 - `--environment` 替换工作区环境设置，在 SDK 默认值上逐项覆盖属性、时钟和 auxv。
-  默认采用单线程模型，`/dev`、`/proc` 是虚拟目录。显式 VFS 文件优先于平台生成的
+  默认采用单线程模型。模拟器根据当前客体状态生成 `/proc`，提供虚拟设备与属性区。
+  时区默认为 UTC，设置 `properties` 中的 `persist.sys.timezone` 可选择 `Asia/Shanghai` 等时区。
+  显式 VFS 文件优先于平台生成的
   `/system/build.prop` 和 `/system/lib64/*.so`。应用 APK、Java 模型和设备数据需另行提供。
 
 Python 的 `create()` 与 CLI 使用相同的默认值。可用 `doctor` 或 `verify_bundle()` 校验整个 SDK。
 
 ```python
-from stonemu.runtime import library_path, verify_bundle
+from stonemu.runtime import verify_bundle
 from stonemu.workspace import create
 
 verify_bundle()
 doc = create("workspace/python-demo", "target.so", runtime="api33")
 print(doc["runtime"]["auto_dependencies"])
-# 仅在运行时打开 libz.so 时，可在 create() 中传入 dependencies=[library_path("libz.so")]
 ```
+
+### 从 APK 创建工作区
+
+```powershell
+py -3.10 -m stonemu init workspace/apk-demo --apk base.apk --library libexample.so `
+  --split-apk config.arm64_v8a.apk --package-name com.example.app
+py -3.10 -m stonemu boot workspace/apk-demo --logcat
+```
+
+`--split-apk` 可省略或重复指定。`--library` 按文件名查找包内的 `lib/arm64-v8a/`。
+也可用 `--so target.so --apk base.apk` 为外部 ELF 提供应用资源。
+`--package-name` 设置虚拟安装路径和默认进程名，省略时为 `stonemu`。
+Python 对应调用为 `create("workspace/app", apk="base.apk", library="libexample.so", splits=["config.arm64_v8a.apk"])`。
+
+NDK 资源访问支持 `AAssetManager_fromJava`、`AAssetManager_open`、读取、定位、长度、
+缓冲区和关闭。Java 层的 `android/content/res/AssetManager` 对象由调用者的 JNI 模型提供。
+默认报告只记录日志元数据。`--logcat` 会把最近 256 条客体日志写入报告，可能含有应用数据。
+实现细节及支持范围见 [Android 平台说明](stonemu/docs/android-platform.md)。
 
 ## 安装与检查
 

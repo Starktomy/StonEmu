@@ -26,6 +26,10 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按�
 | `core/machine.py` | Unicorn、内存、堆、ABI 调用、探针、报告、执行上限 |
 | `android/runtime.py` | 显式 Android/bionic 环境模型，不使用宿主文件或网络；实现 `SyscallHandler` |
 | `android/vfs.py` | `MemoryVFS`：`VFSProvider` 的内存虚拟文件系统实现 |
+| `android/resolver.py`、`procfs.py` | 动态虚拟文件、设备节点、进程和线程状态 |
+| `android/properties.py`、`logcat.py`、`ashmem.py` | 只读属性区、客体日志、共享页 |
+| `android/linker.py` | 在客体调用栈上执行延迟装载的 IFUNC 与构造函数 |
+| `android/apk.py`、`assets.py` | 基础包与分包索引、NDK 资源句柄 |
 | `android/formatting.py` | printf 子集、AAPCS64 GP/FP 变参读取 |
 | `android/jni.py` | JNI table、对象/字符串/数组、Java 方法边界、条件参数分派、`call_native` |
 | `android/javamodel.py` | 声明式 Java 对象/方法/`when` 条件 schema 与校验 |
@@ -86,12 +90,12 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 `workspace.json` 记录 `runtime.auto_dependencies` 和 `runtime.json` 的文件身份。
 后者包含平台参数、选中库的哈希、适用的导入覆盖和补丁。
 显式输入的 SONAME 和哈希均匹配 SDK 时也能使用相同的平台服务。
-构建时重验工作区内的副本，升级或移走系统 SDK 不会改变已创建工作区的依赖。
-`--runtime none` 和旧版无 `runtime` 的清单沿用纯显式装载方式。
+构建时重验工作区内的副本。预载的库可独立重放。首次动态加载未复制的 SDK 库时，
+仍需要相同版本的 SDK 文件。`--runtime none` 和旧版无 `runtime` 的清单关闭 SDK 补库。
 
 运行时以 SDK 的属性、auxv 和时钟为基础，逐键合并工作区环境或 `--environment` 中的值。
 虚拟目录和导入覆盖列表合并去重。API 33 默认启用单线程模型，显式关闭时不自动覆盖
-`pthread_create`。平台提供空的 `/dev` 与 `/proc` 目录，将选中的 SDK 原始 ELF 映射到
+`pthread_create`。平台根据[客体运行状态](android-platform.md)生成 `/dev` 与 `/proc` 内容，将选中的 SDK 原始 ELF 映射到
 `/system/lib64/`，用生效的版本和 ABI 属性生成 `/system/build.prop`。显式 VFS 文件优先。
 三个 bionic 调试属性默认为空字符串，其他未声明的属性仍按 `missing_property` 策略处理。
 
@@ -136,8 +140,8 @@ VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进�
 `prctl` 仅建模显式选项：`PR_SET_NAME`/`PR_GET_NAME`、`PR_GET_DUMPABLE`、
 `PR_SET_DUMPABLE`、`PR_SET_NO_NEW_PRIVS`、`PR_GET_NO_NEW_PRIVS` 和 Android 匿名 VMA
 命名 `PR_SET_VMA(0x53564d41)`（记录 `prctl-vma-name`）；其他选项停止。
-网络 syscall、socket、DNS、未建模信号默认失败。`clone` 无调度器时失败；单线程同步
-模型必须显式开启。`pthread_create` 在单线程模型下只登记 `deferred-threads` 并返回成功
+网络访问、DNS 和未建模信号默认失败。平台支持到内存日志服务的本地数据报。
+`clone` 无调度器时失败。`pthread_create` 在单线程模型下只登记 `deferred-threads` 并返回成功
 句柄，**不执行 worker**。`alloc_boundary` 用于显式运行时边界对象；在无真实 `free`
 提供者或模型堆场景下，guest `free` 会记录 `boundary-free-ignored` 而不释放；普通未知/
 重复 free 仍立即停止。真实 `libc` 分配器模式下，边界对象仍由上述 guard 审计忽略，
@@ -163,17 +167,17 @@ vreg 匹配/替换、来源说明）。hook 在计划调用显式给出 `activat
 真实 `libdl.so` 的代码可执行，但它依赖的 `__loader_*` 在 `ld-android.so` 中是占位
 `bti c; brk #0x100`，因此这些符号通过 `runtime_import_overrides` 显式绑定到运行时
 模型。内置 SDK 自动提供这些绑定。`__loader_shared_globals` 提供合成的 auxv/StaticTlsLayout 共享区。
-`dlopen` 仅查找工作区已经装载的镜像和显式声明的模型库，不会在执行时重新解析 SDK 或扫描宿主目录。
+`dlopen` 支持已加载镜像、模型库和工作区登记的 APK 与 SDK 来源，不会扫描宿主目录。
 `__loader_cfi_fail` 及未实现的 namespace 管理函数若被调用立即停止。`dladdr` 根据已装载镜像范围和符号表填写
 `Dl_info` 并记录 `dladdr` 替代；这不是完整 Android linker 语义。
 环境可用 `model_libraries` 将 soname 映射到已建模符号列表，形成无真实 ELF 的模型库句柄；
 `dlsym` 对模型库句柄只返回该库声明的符号，未声明符号仍是 `dlsym-missing`。内建的
-`libandroid.so` 模型只覆盖 `ALooper_*` 与 `ASensor*` 的最小显式桩。
+`libandroid.so` 支持最小 `ALooper_*`、`ASensor*` 模型，绑定 APK 后提供 `AAsset*`。
 
 当前页权限按 `PT_LOAD` 页合并，支持 VERSYM/VERDEF/VERNEED 名称匹配与隐藏版本筛选、
 静态 `PT_TLS` 布局和 `R_AARCH64_TLS_TPREL64`、bionic AArch64 GNU IFUNC resolver ABI、
 延迟 `GLOB_DAT/JUMP_SLOT` 解析，以及与 bionic 布局一致的 TLS/TCB/DTV harness 槽位。
-不实现完整 linker namespace、COPY relocation、动态加载模块 TLS、动态 unload 或完整
+不实现完整 linker namespace、COPY relocation、通用动态 TLS 分配、动态 unload 或完整
 Android linker 语义；导入解析顺序为 manifest 加载顺序，不得据此宣称与 Android 完全一致。
 
 ## 明确未验证
