@@ -35,5 +35,5 @@
   "ifunc_hwcap": 0,
   "ifunc_hwcap2": 0,
   "ifunc_hwcap_source": "synthetic baseline; generic IFUNC implementations selected",
-  "source": "Synthetic deterministic diagnostic environment, not observed device values. HWCAP=0 selects non-LSE paths; AT_RANDOM is derived from the explicit seed at first use. malloc/calloc/realloc are not overridden and bind to the real loaded libc.so; free remains a guarded boundary stub that audits harness/boundary pointers and tail-calls the real libc free for mmap-allocation pointers. libc Scudo top-byte header tags are neutralized by the adapter's hash-pinned runtime_library_patches because the Unicorn CPU TLB lacks the AArch64 TBI data path."
+  "source": "Synthetic deterministic diagnostic environment. HWCAP=0 selects generic IFUNC paths. AT_RANDOM derives from the seed. The API 33 SDK supplies linker services and hash-pinned Scudo TBI patches for its bundled libraries. The explicit import overrides here also support older workspaces. With bundled libc, malloc/calloc/realloc use Scudo and the free guard delegates mmap pointers to libc."
 }

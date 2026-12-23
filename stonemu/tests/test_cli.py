@@ -23,8 +23,10 @@ class CliTests(unittest.TestCase):
             raw, at = elf_image(constructors=True)
             source = root / "fixture.so"
             source.write_bytes(raw)
-            self.command(["init", root / "work", "--so", source])
-            self.command(["boot", root / "work"])
+            init = self.command(["init", root / "work", "--so", source])
+            self.assertEqual(init["runtime"]["name"], "api33")
+            self.assertEqual(init["runtime"]["auto_dependencies"], [])
+            self.assertEqual(self.command(["boot", root / "work"])["runtime"], init["runtime"])
             plan = {"schema": 1, "probes": [{"rva": at["entry"]}],
                 "calls": [{"symbol": "add_one", "args": [41]}, {"symbol": "add_one", "args": [9]}]}
             (root / "plan.json").write_text(json.dumps(plan))
@@ -34,6 +36,17 @@ class CliTests(unittest.TestCase):
             self.assertFalse(report["environment_complete"])
             self.assertTrue((root / "report.json").exists())
             self.command(["native", root / "work", "--symbol", "add_one", "--report", root / "report.json"], expected=1)
+
+    def test_cli_runtime_selection(self):
+        with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
+            root = Path(temp)
+            source = root / "fixture.so"
+            source.write_bytes(elf_image(needed=["libdl.so"])[0])
+            for name, count in (("api33", 3), ("none", 1)):
+                result = self.command(["init", root / name, "--so", source, "--runtime", name])
+                self.assertEqual(result["runtime"]["name"], name)
+                self.assertEqual(result["images"], count)
+                self.assertEqual(self.command(["boot", root / name])["runtime"], result["runtime"])
 
     def test_cli_init_copies_java_model(self):
         with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
@@ -147,3 +160,5 @@ class CliTests(unittest.TestCase):
     def test_doctor(self):
         result = self.command(["doctor"])
         self.assertTrue(result["arm64_add"])
+        self.assertEqual(result["runtime"]["name"], "api33")
+        self.assertIn("libc.so", result["runtime"]["libraries"])

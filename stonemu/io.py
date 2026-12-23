@@ -52,11 +52,15 @@ def _pairs(items):
 
 
 def load_json(path, *, limit=8 * 1024 * 1024):
+    return parse_json(read_bytes(path, limit=limit), Path(path).name)
+
+
+def parse_json(data, name):
     try:
-        return json.loads(read_bytes(path, limit=limit), object_pairs_hook=_pairs,
+        return json.loads(data, object_pairs_hook=_pairs,
                           parse_constant=lambda text: (_ for _ in ()).throw(ArtifactError("nonfinite JSON")))
     except (ValueError, UnicodeError, RecursionError) as error:
-        raise ArtifactError(f"invalid JSON: {Path(path).name}") from error
+        raise ArtifactError(f"invalid JSON: {name}") from error
 
 
 def write_json(path, value):

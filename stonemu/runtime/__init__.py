@@ -1,21 +1,22 @@
 """Bundled, hash-pinned Android runtime libraries."""
 from __future__ import annotations
 
-import hashlib
-import json
 from pathlib import Path
 
 from ..errors import ArtifactError
+from ..io import checked_bytes, child_path, load_json, parse_json
+from ..runtime_patches import validate_library_patches
 
-RUNTIME_ROOT = Path(__file__).resolve().parent
-ANDROID_API33_DIR = RUNTIME_ROOT / "android-api33"
-ANDROID_API33_MANIFEST = ANDROID_API33_DIR / "manifest.json"
+RUNTIME_ROOT = Path(__file__).resolve().parent.parent / "resources" / "android"
+ANDROID_API33_SDK = RUNTIME_ROOT / "sdk33"
+ANDROID_API33_DIR = ANDROID_API33_SDK / "lib64"
+ANDROID_API33_MANIFEST = ANDROID_API33_SDK / "manifest.json"
 
 
 def load_manifest(path=ANDROID_API33_MANIFEST):
     path = Path(path)
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = load_json(path)
     except (OSError, ValueError) as error:
         raise ArtifactError("cannot read runtime manifest: " + str(path)) from error
     if not isinstance(document, dict) or document.get("schema") != 1:
@@ -32,25 +33,91 @@ def load_manifest(path=ANDROID_API33_MANIFEST):
                 not isinstance(item.get("sha256"), str) or len(item["sha256"]) != 64 or
                 type(item.get("size")) is not int or item["size"] < 0):
             raise ArtifactError("invalid runtime library entry")
-        if item["soname"] in seen or Path(item["file"]).name != item["file"]:
+        name = item["soname"]
+        if (name in seen or name in (".", "..") or any(c in name for c in "/\\:\0")
+                or item["file"] not in (name, "lib64/" + name)):
             raise ArtifactError("duplicate or unsafe runtime library entry")
         seen.add(item["soname"])
     return document
 
 
+def _verified_elf(root, item):
+    from ..core.elf import Elf
+    path = child_path(root, item["file"])
+    if not path.is_file():
+        raise ArtifactError("runtime library missing: " + item["file"])
+    elf = Elf(checked_bytes(path, item["sha256"], size=item["size"]), path.name)
+    if elf.soname != item["soname"]:
+        raise ArtifactError("runtime SONAME mismatch: " + item["file"])
+    return path, elf
+
+
+def _resource(root, row, filename):
+    if not isinstance(row, dict) or type(row.get("size")) is not int or not 0 < row["size"] <= 8 * 1024 * 1024:
+        raise ArtifactError("invalid Android resource record: " + filename)
+    if row.get("file") != filename:
+        raise ArtifactError("unexpected Android resource path: " + filename)
+    path = child_path(root, filename)
+    if not path.is_file():
+        raise ArtifactError("missing Android resource: " + filename)
+    return checked_bytes(path, row.get("sha256"), size=row["size"])
+
+
+def _validate_platform(profile, hashes):
+    if (not isinstance(profile, dict) or profile.get("schema") != 1 or profile.get("api_level") != 33
+            or profile.get("abi") != "arm64-v8a" or not isinstance(profile.get("environment"), dict)
+            or not isinstance(profile.get("overrides"), dict)
+            or not isinstance(profile.get("runtime_library_patches"), list)):
+        raise ArtifactError("invalid API 33 platform profile")
+    env = profile["environment"]
+    if (not all(isinstance(env.get(k), dict) for k in ("properties", "auxv", "clocks_ns"))
+            or not isinstance(env.get("single_thread"), bool) or not isinstance(env.get("directories"), list)
+            or not all(isinstance(path, str) for path in env["directories"])):
+        raise ArtifactError("invalid Android platform environment")
+    props = profile.get("build_properties")
+    if (not isinstance(props, dict) or props.get("ro.build.version.sdk") != str(profile["api_level"])
+            or props.get("ro.product.cpu.abi") != profile["abi"]
+            or not all(k and isinstance(v, str) for k, v in props.items())):
+        raise ArtifactError("invalid API 33 build properties")
+    for name, symbols in profile["overrides"].items():
+        if (name not in hashes or not isinstance(symbols, list)
+                or not all(isinstance(symbol, str) and symbol for symbol in symbols)):
+            raise ArtifactError("invalid platform import overrides: " + name)
+    validate_library_patches(profile["runtime_library_patches"])
+    for patch in profile["runtime_library_patches"]:
+        if hashes.get(patch["soname"]) != patch["library_sha256"]:
+            raise ArtifactError("platform patch does not match runtime manifest: " + patch["soname"])
+
+
+def _platform(root, document):
+    data = _resource(root, document.get("platform"), "platform.json")
+    profile = parse_json(data, "platform.json")
+    if not isinstance(profile, dict):
+        raise ArtifactError("invalid Android platform profile")
+    data = _resource(root, document.get("build_properties"), "system/build.prop")
+    try:
+        props = {}
+        for line in data.decode().splitlines():
+            if line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                if key in props:
+                    raise ArtifactError("duplicate Android build property: " + key)
+                props[key] = value
+    except ValueError as error:
+        raise ArtifactError("invalid system/build.prop") from error
+    profile["build_properties"] = props
+    _validate_platform(profile, {item["soname"]: item["sha256"] for item in document["libraries"]})
+    return profile
+
+
 def verify_bundle(path=ANDROID_API33_MANIFEST):
-    path = Path(path)
+    root = Path(path).parent
     document = load_manifest(path)
-    root = path.parent
+    if "platform" in document or "build_properties" in document or any(
+            item["file"].startswith("lib64/") for item in document["libraries"]):
+        _platform(root, document)
     for item in document["libraries"]:
-        target = root / item["file"]
-        if not target.is_file():
-            raise ArtifactError("runtime library missing: " + item["file"])
-        data = target.read_bytes()
-        if len(data) != item["size"]:
-            raise ArtifactError("runtime library size mismatch: " + item["file"])
-        if hashlib.sha256(data).hexdigest() != item["sha256"]:
-            raise ArtifactError("runtime library hash mismatch: " + item["file"])
+        _verified_elf(root, item)
     return document
 
 

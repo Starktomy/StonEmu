@@ -28,10 +28,10 @@ Android 初始化并生成有效签名”的成品**。当前只对一套真实�
   环境可选 `mmap` 对象可显式固定匿名 mmap 起始地址与上限：
   `{"base": 0, "limit": 4096, "source": "..."}`（值须页对齐且 `0 < base < limit`；
   未提供时保持默认 0x500000000000 / 0x600000000000），用于重放目标进程的地址布局夹具。
-- 默认合成环境不覆盖 `malloc/calloc/realloc`，它们绑定到工作区内真实 `libc.so` 的
+- 加载内置 `libc.so` 后，`malloc/calloc/realloc` 默认绑定到该库的
   Scudo 分配器；`free` 作为显式边界 guard，对 `alloc_boundary`/harness 分配记录审计事件后
   忽略，其余 mmap 分配指针尾调用真实 `libc.so` 的 `free`。由于 Unicorn 的 ARM64 数据
-  访问缺少 AArch64 TBI（top-byte ignore）通路，adapter 的 `runtime_library_patches`
+  访问缺少 AArch64 TBI（top-byte ignore）通路，SDK 的 `runtime_library_patches`
   按库 SHA256 与精确原始字节校验后，把真实 `libc.so` 中 24 条 Scudo 内部 chunk header
   tag ORR 指令在内存中替换为等价 `ADD xD, xN, #0`，并在 `substitutions` 记录
   `runtime-code-patch`；库本身与其余分配器指令保持真实执行。真实
@@ -75,27 +75,56 @@ Android 初始化并生成有效签名”的成品**。当前只对一套真实�
 `compat-java-default`、`compat-java-condition-default`。结构/ABI 错误、非法内存访问和未建模
 JNIEnv slot 在两种模式下仍然停止，不会静默成功。
 
-## 内置 API 33 依赖库
+## 默认 Android 环境
 
-`stonemu/runtime/android-api33/` 内置 7 个通用 Android API 33 arm64-v8a 运行时库：
+新工作区默认使用 **Android 13 / API 33 / arm64-v8a**。StonEMU 提供平台库、动态链接器服务、
+bionic 运行环境、合成系统属性和虚拟文件系统。只需提供目标 ELF，应用私有库可用
+`--dependency` 追加。
+
+```powershell
+py -3.10 -m stonemu init workspace/demo --so target.so
+py -3.10 -m stonemu boot workspace/demo
+```
+
+资源按 API 版本组织，目录参考了 [unidbg 的 Android 资源目录](https://github.com/zhkl0228/unidbg/tree/master/unidbg-android/src/main/resources/android)。
+沿用本仓库已有的 7 个 ELF，文件名保留原始 SONAME。
 
 ```text
-libc.so  libm.so  libdl.so  ld-android.so  libz.so  libc++.so  liblog.so
+stonemu/resources/android/sdk33/
+├── manifest.json
+├── platform.json
+├── NOTICE.md
+├── lib64/
+│   ├── libc.so       libm.so     libdl.so    ld-android.so
+│   └── libc++.so     liblog.so   libz.so
+└── system/
+    └── build.prop
 ```
 
-每个文件的 SONAME、大小和 SHA256 记录在 `manifest.json`，可通过 Python API 校验和使用：
+`init` 递归读取目标和显式依赖的 `DT_NEEDED`，先按 SONAME 匹配已有镜像，再从 SDK 补齐缺失的
+系统库。例如只依赖 `libc.so` 时，会加入 `libc.so`、`libdl.so` 和 `ld-android.so`。
+没有声明依赖的 ELF 不会附带 7 个库。工作区将选中的 ELF 和平台配置分别保存到
+`artifacts/` 和 `runtime.json`，记录大小和 SHA256。查看 `runtime.auto_dependencies`
+可确认自动加入的库，查看运行报告的 `loader.missing_dependencies` 可定位缺失项。
+
+- `--runtime none` 关闭平台自动配置和补库。旧工作区沿用原有清单，改用 API 33 需新建工作区。
+- 只在运行中通过 `dlopen` 打开的库需预先用 `--dependency` 加入，或用 `model_libraries`
+  声明已建模的符号。运行时不会去宿主目录搜索文件。
+- `--environment` 替换工作区环境设置，在 SDK 默认值上逐项覆盖属性、时钟和 auxv。
+  默认采用单线程模型，`/dev`、`/proc` 是虚拟目录。显式 VFS 文件优先于平台生成的
+  `/system/build.prop` 和 `/system/lib64/*.so`。应用 APK、Java 模型和设备数据需另行提供。
+
+Python 的 `create()` 与 CLI 使用相同的默认值。可用 `doctor` 或 `verify_bundle()` 校验整个 SDK。
 
 ```python
-from stonemu.runtime import verify_bundle, library_paths
+from stonemu.runtime import library_path, verify_bundle
+from stonemu.workspace import create
 
-manifest = verify_bundle()
-paths = library_paths()   # {"libc.so": Path(...), ...}
+verify_bundle()
+doc = create("workspace/python-demo", "target.so", runtime="api33")
+print(doc["runtime"]["auto_dependencies"])
+# 仅在运行时打开 libz.so 时，可在 create() 中传入 dependencies=[library_path("libz.so")]
 ```
-
-这些库是通用平台依赖，不包含任何 SG profile 或私有夹具；目标特定的
-`libsgmainso.so`、APK、状态文件和模块 dump 仍在独立的 `StonEmu-SG` 仓库/私有 workspace。
-工作区仍按 SHA256 绑定每个依赖，`runtime_library_patches` 也会核对精确的 `libc.so` 哈希和字节，
-因此替换 API 33 runtime bundle 时必须同步更新对应 profile 的补丁证据。
 
 ## 安装与检查
 
@@ -148,7 +177,7 @@ py -3.14 -B -X utf8 -m pip wheel . --no-deps --no-build-isolation --wheel-dir di
 ```powershell
 py -3.10 -m stonemu inspect 'D:\private\target.so' --modules
 py -3.10 -m stonemu init 'workspace/build-a' --so 'D:\private\target.so' `
-  --dependency 'D:\private\libc.so' --module 'module.bin' `
+  --dependency 'D:\private\libapp.so' --module 'module.bin' `
   --adapter 'profile.json' `
   --vfs-file '/data/app/example/base.apk=D:\private\base.apk'
 ```

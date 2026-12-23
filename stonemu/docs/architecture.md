@@ -37,9 +37,11 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按�
 | `workspace.py` | 便携工件 bundle、配置、哈希绑定 VFS 文件、独立构建机器 |
 | `probes.py` | 有界 PC 探针、输入 buffer、显式 VM 边界提供者 |
 | `runtime_hooks.py` | adapter 声明式冷启动边界：handler 字节签名、vreg 改写、分支归一、VFS 视图切换 |
-| `runtime_patches.py` | adapter 声明的按库 SHA256/精确字节校验的内存代码补丁与替代审计 |
+| `runtime_patches.py` | 校验 SDK 和 adapter 声明的库 SHA256 与精确字节，执行内存补丁并记录替代 |
 | `reversing.py` | 通用 ELF/AArch64 逆向：字符串、原生反汇编、xref、wildcard 扫描、构建差分、报告摘要 |
-| `runtime/android-api33/` | 通用 Android API 33 arm64-v8a 运行时库及其 SHA256 manifest |
+| `runtime/__init__.py` | Android 资源清单、文件校验、ELF 身份检查和库路径查询 |
+| `runtime/platform.py` | 按 SONAME 解析依赖，保存并重放平台配置，合并运行环境和挂载 SDK 文件 |
+| `resources/android/sdk33/` | API 33 的 `lib64/`、`system/build.prop`、`platform.json` 与 `manifest.json` |
 | `verify.py` | 通用离线自检与外部回归插件加载 |
 
 ## 四条运行路径
@@ -74,7 +76,26 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 未知数据符号不能绑定到代码 trap，直接拒绝重定位。未定义 weak symbol 按 ELF 规则取零，
 与“未知强符号返回零”明确区分。
 
-## 环境模型而非真实 Android
+## Android 平台和工作区
+
+新工作区默认选择 `api33`。创建时从目标和所有显式依赖出发，递归收集 `DT_NEEDED`。
+已有 SONAME 优先。SDK 只读取和校验选中的库，按清单顺序追加，保留显式输入的顺序及基址。
+依赖图中的环和重复引用只会引入一份 SDK 镜像。未知库保留在 `loader.missing_dependencies`。
+构造函数顺序由 `Loader.initialize` 根据依赖关系决定。
+
+`workspace.json` 记录 `runtime.auto_dependencies` 和 `runtime.json` 的文件身份。
+后者包含平台参数、选中库的哈希、适用的导入覆盖和补丁。
+显式输入的 SONAME 和哈希均匹配 SDK 时也能使用相同的平台服务。
+构建时重验工作区内的副本，升级或移走系统 SDK 不会改变已创建工作区的依赖。
+`--runtime none` 和旧版无 `runtime` 的清单沿用纯显式装载方式。
+
+运行时以 SDK 的属性、auxv 和时钟为基础，逐键合并工作区环境或 `--environment` 中的值。
+虚拟目录和导入覆盖列表合并去重。API 33 默认启用单线程模型，显式关闭时不自动覆盖
+`pthread_create`。平台提供空的 `/dev` 与 `/proc` 目录，将选中的 SDK 原始 ELF 映射到
+`/system/lib64/`，用生效的版本和 ABI 属性生成 `/system/build.prop`。显式 VFS 文件优先。
+三个 bionic 调试属性默认为空字符串，其他未声明的属性仍按 `missing_property` 策略处理。
+
+## 环境模型
 
 环境 JSON 的 `"mode": "strict"`（默认）与 `"mode": "compat"` 控制显式运行边界策略：严格模式下
 未知 syscall、未解析导入、缺失 Java 方法/条件直接停止；兼容模式分别返回 `-38`、0 或类型默认值，
@@ -87,8 +108,8 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 绑定到真实 `libc.so`。`getrandom` 等 syscall 仍由环境 PRNG 提供可重放实验熵，
 **不是 bionic CSPRNG 或真实设备同分布实现**。
 
-`malloc/calloc/realloc` 在示例环境绑定真实 API33 `libc.so` 的 Scudo；Scudo 在 Unicorn 中
-缺少 AArch64 TBI 数据访问，adapter 通过 `runtime_library_patches` 对库 SHA256 和 24 条
+`malloc/calloc/realloc` 在加载内置 `libc.so` 时绑定真实 Scudo。为补偿 Unicorn 的
+AArch64 TBI 数据访问限制，平台通过 `runtime_library_patches` 对库 SHA256 和 24 条
 精确字节校验后，把内部 chunk header tag 的 ORR 指令在内存中替换为 `ADD #0`，并记录
 `runtime-code-patch`。`mmap` 支持预留区内的 `MAP_FIXED` 匿名提交和 `madvise` 匿名页
 丢弃/惰性释放模型，仍不等价真实 Linux 内存管理。`free` 是显式 guard：`alloc_boundary`/
@@ -141,10 +162,9 @@ vreg 匹配/替换、来源说明）。hook 在计划调用显式给出 `activat
 
 真实 `libdl.so` 的代码可执行，但它依赖的 `__loader_*` 在 `ld-android.so` 中是占位
 `bti c; brk #0x100`，因此这些符号通过 `runtime_import_overrides` 显式绑定到运行时
-模型：`__loader_shared_globals` 提供合成的 auxv/StaticTlsLayout 共享区，
-`__loader_dlopen/dlsym/dlvsym/dlerror/dlclose/dladdr` 调用的仍是 manifest 镜像/声明式
-VFS 范围（无真实 linker namespace），`__loader_dl_iterate_phdr`、`__loader_cfi_fail`
-及 namespace 管理函数若被调用立即停止。`dladdr` 根据已装载镜像范围和符号表填写
+模型。内置 SDK 自动提供这些绑定。`__loader_shared_globals` 提供合成的 auxv/StaticTlsLayout 共享区。
+`dlopen` 仅查找工作区已经装载的镜像和显式声明的模型库，不会在执行时重新解析 SDK 或扫描宿主目录。
+`__loader_cfi_fail` 及未实现的 namespace 管理函数若被调用立即停止。`dladdr` 根据已装载镜像范围和符号表填写
 `Dl_info` 并记录 `dladdr` 替代；这不是完整 Android linker 语义。
 环境可用 `model_libraries` 将 soname 映射到已建模符号列表，形成无真实 ELF 的模型库句柄；
 `dlsym` 对模型库句柄只返回该库声明的符号，未声明符号仍是 `dlsym-missing`。内建的

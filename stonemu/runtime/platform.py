@@ -1,0 +1,142 @@
+"""Resolve SDK dependencies at workspace creation and replay the pinned platform offline."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from ..errors import ArtifactError
+from ..io import child_path, checked_bytes, digest, integer, parse_json, read_bytes, write_json
+from . import ANDROID_API33_MANIFEST, _platform, _validate_platform, _verified_elf, load_manifest
+
+DEFAULT_RUNTIME = "api33"
+RUNTIMES = (DEFAULT_RUNTIME, "none")
+
+
+def resolve_runtime(name, loaded):
+    """Return only missing DT_NEEDED libraries, in stable SDK manifest order."""
+    if name == "none":
+        return [], None
+    if name != DEFAULT_RUNTIME:
+        raise ArtifactError("unsupported Android runtime: " + str(name))
+    path = ANDROID_API33_MANIFEST
+    bundle = load_manifest(path)
+    platform = _platform(path.parent, bundle)
+    available = {row["soname"]: row for row in bundle["libraries"]}
+    provided = {elf.soname for _, _, elf in loaded}
+    keys = {key for key, _, _ in loaded}
+    pending = [dep for _, _, elf in loaded for dep in elf.needed]
+    selected = {}
+    while pending:
+        dep = pending.pop()
+        if dep in provided or dep not in available:
+            continue
+        if dep in keys:
+            raise ArtifactError("explicit dependency filename conflicts with runtime SONAME: " + dep)
+        source, elf = _verified_elf(path.parent, available[dep])
+        selected[dep] = (dep, source, elf)
+        provided.add(dep)
+        pending.extend(elf.needed)
+    extra = [selected[dep] for dep in available if dep in selected]
+    # A caller may already supply the exact bundled binary under another filename.
+    # Never apply SDK patches or import overrides to a different build by name alone.
+    identities = {(elf.soname, elf.sha256) for _, _, elf in loaded + extra}
+    matched = {dep: row["sha256"] for dep, row in available.items() if (dep, row["sha256"]) in identities}
+    platform["libraries"] = matched
+    platform["auto_dependencies"] = [key for key, _, _ in extra]
+    platform["overrides"] = {dep: symbols for dep, symbols in platform["overrides"].items() if dep in matched}
+    platform["runtime_library_patches"] = [
+        row for row in platform["runtime_library_patches"] if row["soname"] in matched]
+    return extra, platform
+
+
+def save_runtime(root, profile):
+    if profile is None:
+        return {"name": "none"}
+    path = Path(root) / "runtime.json"
+    write_json(path, profile)
+    data = read_bytes(path)
+    return {"name": DEFAULT_RUNTIME, "api_level": profile["api_level"], "abi": profile["abi"],
+            "auto_dependencies": profile["auto_dependencies"], "file": path.name,
+            "sha256": digest(data), "size": len(data)}
+
+
+def load_runtime(root, record, images):
+    if record == {"name": "none"}:
+        return None
+    if not isinstance(record, dict) or record.get("name") != DEFAULT_RUNTIME:
+        raise ArtifactError("invalid workspace runtime")
+    path = child_path(root, record.get("file"))
+    size = integer(record.get("size"), "platform profile size", maximum=8 * 1024 * 1024)
+    profile = parse_json(checked_bytes(path, record.get("sha256"), size=size), path.name)
+    if (not isinstance(profile, dict) or not isinstance(profile.get("libraries"), dict)
+            or profile.get("api_level") != record.get("api_level") or profile.get("abi") != record.get("abi")
+            or not isinstance(profile.get("auto_dependencies"), list)
+            or record.get("auto_dependencies") != profile["auto_dependencies"]):
+        raise ArtifactError("invalid workspace Android platform profile")
+    _validate_platform(profile, profile["libraries"])
+    actual = {(elf.soname, elf.sha256) for _, elf, _ in images}
+    for soname, sha in profile["libraries"].items():
+        if not isinstance(sha, str) or (soname, sha) not in actual:
+            raise ArtifactError("workspace runtime library mismatch: " + soname)
+    if any(not isinstance(name, str) or name not in profile["libraries"] for name in profile["auto_dependencies"]):
+        raise ArtifactError("unbound runtime dependency")
+    return profile
+
+
+def environment_for(profile, environment):
+    """Layer caller values over platform defaults without losing linker services."""
+    if profile is None:
+        return environment
+    if not isinstance(environment, dict):
+        raise ArtifactError("environment must be an object")
+    defaults = profile["environment"]
+    env = {**defaults, **environment}
+    for key in ("properties", "auxv", "clocks_ns"):
+        if not isinstance(environment.get(key, {}), dict):
+            raise ArtifactError(key + " must be an object")
+        env[key] = {**defaults[key], **environment.get(key, {})}
+    env["properties"] = {**profile["build_properties"], **env["properties"]}
+    overrides = [name for symbols in profile["overrides"].values() for name in symbols
+                 if name != "pthread_create" or env["single_thread"]]
+    for key, base in (("directories", defaults["directories"]), ("runtime_import_overrides", overrides)):
+        values = environment.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise ArtifactError(key + " must list strings")
+        env[key] = list(dict.fromkeys([*base, *values]))
+    return env
+
+
+def mount_runtime(profile, android, images):
+    if profile is None:
+        return
+    # Explicit VFS files (including workspace artifacts) always win.
+    if "/system/build.prop" not in android.files:
+        data = "".join(f"{key}={android.props[key]}\n" for key in profile["build_properties"])
+        android.add_file("/system/build.prop", data.encode(), mode=0o100444)
+    for _, elf, _ in images:
+        if profile["libraries"].get(elf.soname) == elf.sha256:
+            path = "/system/lib64/" + elf.soname
+            if path not in android.files:
+                android.add_file(path, elf.data, mode=0o100444)
+
+
+def combined_patches(profile, adapter):
+    """Keep existing adapter patches, deduplicate identical sites and reject conflicts."""
+    platform = profile["runtime_library_patches"] if profile else []
+    extra = (adapter or {}).get("runtime_library_patches") or []
+    if not platform or not extra:
+        return platform or extra
+    result = list(platform)
+    pinned = {(row["library_sha256"], row["soname"], integer(site["rva"])):
+              (site["expected"].lower(), site["replacement"].lower())
+              for row in platform for site in row["replacements"]}
+    for row in extra:
+        remaining = []
+        for site in row["replacements"]:
+            key = (row["library_sha256"], row["soname"], integer(site["rva"]))
+            if key not in pinned:
+                remaining.append(site)
+            elif pinned[key] != (site["expected"].lower(), site["replacement"].lower()):
+                raise ArtifactError(f"adapter conflicts with platform patch: {row['soname']}+{key[2]:#x}")
+        if remaining:
+            result.append(dict(row, replacements=remaining))
+    return result

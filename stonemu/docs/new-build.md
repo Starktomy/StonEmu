@@ -5,25 +5,28 @@
 
 ## 1. 建立身份与通用装载证据
 
-准备新 ELF 和同一安装/进程对应的依赖库、字节码 VM dump、来源记录。
-执行 `inspect` 检查 ELF 类型、LOAD、导入和动态表；建立全新的 workspace。
+准备新 ELF、同一安装或进程的应用依赖、字节码 VM dump 和来源记录。
+执行 `inspect` 检查 ELF 类型、LOAD、导入和动态表，再用 `init` 建立新工作区。
+默认的 `api33` 会递归补齐 `DT_NEEDED` 中的已知系统库。用 `--dependency` 指定应用库、
+需要覆盖的系统库和只通过 `dlopen` 打开的库。需要完全复现一套外部依赖时使用 `--runtime none`。
 核心可以支持新布局/基址，但未知 relocation 必须先实现 ABI 语义和测试，不能 `continue`。
 
-运行 `boot` 的最小环境诊断。先提供实测 auxv、属性、时间/clock 和必要 VFS 内容，
-再供应真实依赖库。为观察路径而使用合成常量时，必须保留来源并逐项列为替代。
+运行 `boot`，先核对 `runtime.auto_dependencies` 和 `loader.missing_dependencies`。
+按需提供实测 auxv、属性、时钟和必要 VFS 内容。为观察路径而使用合成常量时，保留来源和替代记录。
 `examples/environment.synthetic.json` 只能作为实验模板，不能称为真机数据。
 
 真实配套库同样按哈希绑定：工作区记录每个依赖的 SHA256、长度和来源名；不要用文件名
 或目录结构猜测版本。`ld-android.so` 的 `__loader_*` 符号是 `bti c; brk #0x100` 占位，
-不能当作实现执行；环境通过 `runtime_import_overrides` 显式绑定到运行时链接器服务模型
-（见 `docs/architecture.md`）。所有依赖偏移和补丁都必须按当前构建的实际字节核验，
+不能当作实现执行。SDK 为匹配的库自动配置 `runtime_import_overrides`，将占位符绑定到链接器服务
+（见 [平台和工作区](architecture.md#android-平台和工作区)）。所有依赖偏移和补丁都必须按当前构建的实际字节核验，
 不能把旧库偏移套到新版本。
 
 `malloc/calloc/realloc` 默认交给真实 `libc.so` 的 Scudo；`free` 由显式 guard 在边界对象
 审计与真实 `libc free` 尾调用之间分流。Unicorn 的 ARM64 数据访问没有 AArch64 TBI
-通路，真实 Scudo 会在内部 chunk 指针上使用 top-byte tag 1/2；adapter 的
-`runtime_library_patches` 必须按目标库 SHA256、soname 与精确原始字节校验后把对应
-ORR 指令替换为等价 `ADD #0`，并把全部补丁列入 `runtime-code-patch` 替代记录。
+通路，真实 Scudo 会在内部 chunk 指针上使用 top-byte tag 1/2。SDK 的
+`runtime_library_patches` 按目标库 SHA256、SONAME 与精确原始字节校验后把对应
+ORR 指令替换为 `ADD #0`，并把全部补丁列入 `runtime-code-patch` 替代记录。
+使用内置库时，应用适配器可以省略这组补丁。旧适配器中的同一位置和字节只应用一次，冲突会报错。
 更换 `libc.so` 或构建时必须从新库重新提取并核对这组补丁，字节不符会直接停止，
 不能把旧偏移或旧字节模式套到新版本。该机制只补偿 Unicorn 缺少的 TBI 地址标签忽略，
 其余分配器与真实 `libc` 代码照常执行；`mmap` 预留区内的 `MAP_FIXED` 提交及

@@ -1,0 +1,192 @@
+{
+  "schema": 1,
+  "api_level": 33,
+  "abi": "arm64-v8a",
+  "environment": {
+    "single_thread": true,
+    "directories": ["/dev", "/proc", "/system/lib64"],
+    "auxv": {
+      "6": 4096,
+      "16": 0,
+      "17": 100,
+      "23": 0,
+      "26": 0
+    },
+    "clocks_ns": {
+      "1": 0,
+      "4": 0,
+      "6": 0,
+      "7": 0
+    },
+    "properties": {
+      "libc.debug.malloc.options": "",
+      "libc.debug.hooks.enable": "",
+      "heapprofd.enable": ""
+    },
+    "ifunc_hwcap": 0,
+    "ifunc_hwcap2": 0,
+    "ifunc_hwcap_source": "API 33 synthetic baseline for generic ARM64"
+  },
+  "overrides": {
+    "libc.so": [
+      "free",
+      "pthread_create",
+      "__system_property_get",
+      "__system_property_find",
+      "__system_property_read"
+    ],
+    "ld-android.so": [
+      "__loader_shared_globals",
+      "__loader_dlopen",
+      "__loader_dlsym",
+      "__loader_dlvsym",
+      "__loader_dlerror",
+      "__loader_dlclose",
+      "__loader_dladdr",
+      "__loader_dl_iterate_phdr",
+      "__loader_cfi_fail",
+      "__loader_android_get_LD_LIBRARY_PATH",
+      "__loader_android_get_application_target_sdk_version",
+      "__loader_android_dlopen_ext",
+      "__loader_android_create_namespace",
+      "__loader_android_dlwarning",
+      "__loader_android_get_exported_namespace",
+      "__loader_android_init_anonymous_namespace",
+      "__loader_android_link_namespaces",
+      "__loader_android_set_application_target_sdk_version",
+      "__loader_android_update_LD_LIBRARY_PATH",
+      "__loader_add_thread_local_dtor",
+      "__loader_remove_thread_local_dtor"
+    ]
+  },
+  "runtime_library_patches": [
+    {
+      "soname": "libc.so",
+      "library_sha256": "551d916a4f38136a4e356b1012301be9e814336d48518aa7a655c001832e68a0",
+      "source": "Android API 33 arm64-v8a libc.so, verified Scudo ORR instruction sites",
+      "reason": "Unicorn lacks AArch64 TBI for tagged Scudo header addresses. Preserve both registers and omit only the top byte tag.",
+      "replacements": [
+        {
+          "rva": "0x43858",
+          "expected": "170347b2",
+          "replacement": "17030091"
+        },
+        {
+          "rva": "0x4385c",
+          "expected": "5c0347b2",
+          "replacement": "5c030091"
+        },
+        {
+          "rva": "0x43a50",
+          "expected": "180047b2",
+          "replacement": "18000091"
+        },
+        {
+          "rva": "0x43a54",
+          "expected": "5c0347b2",
+          "replacement": "5c030091"
+        },
+        {
+          "rva": "0x43d2c",
+          "expected": "690247b2",
+          "replacement": "69020091"
+        },
+        {
+          "rva": "0x43e30",
+          "expected": "290148b2",
+          "replacement": "29010091"
+        },
+        {
+          "rva": "0x44004",
+          "expected": "690247b2",
+          "replacement": "69020091"
+        },
+        {
+          "rva": "0x440b0",
+          "expected": "080148b2",
+          "replacement": "08010091"
+        },
+        {
+          "rva": "0x44304",
+          "expected": "690247b2",
+          "replacement": "69020091"
+        },
+        {
+          "rva": "0x444b0",
+          "expected": "290148b2",
+          "replacement": "29010091"
+        },
+        {
+          "rva": "0x446f0",
+          "expected": "880347b2",
+          "replacement": "88030091"
+        },
+        {
+          "rva": "0x44778",
+          "expected": "080148b2",
+          "replacement": "08010091"
+        },
+        {
+          "rva": "0x44844",
+          "expected": "290347b2",
+          "replacement": "29030091"
+        },
+        {
+          "rva": "0x448e0",
+          "expected": "290148b2",
+          "replacement": "29010091"
+        },
+        {
+          "rva": "0x460a0",
+          "expected": "1a0148b2",
+          "replacement": "1a010091"
+        },
+        {
+          "rva": "0x46104",
+          "expected": "1a0148b2",
+          "replacement": "1a010091"
+        },
+        {
+          "rva": "0x4610c",
+          "expected": "280348b2",
+          "replacement": "28030091"
+        },
+        {
+          "rva": "0x47d60",
+          "expected": "490348b2",
+          "replacement": "49030091"
+        },
+        {
+          "rva": "0x47d9c",
+          "expected": "290148b2",
+          "replacement": "29010091"
+        },
+        {
+          "rva": "0x480e0",
+          "expected": "490047b2",
+          "replacement": "49000091"
+        },
+        {
+          "rva": "0x485cc",
+          "expected": "570048b2",
+          "replacement": "57000091"
+        },
+        {
+          "rva": "0x4956c",
+          "expected": "290047b2",
+          "replacement": "29000091"
+        },
+        {
+          "rva": "0x495c0",
+          "expected": "290047b2",
+          "replacement": "29000091"
+        },
+        {
+          "rva": "0x49670",
+          "expected": "080148b2",
+          "replacement": "08010091"
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,12 @@
+import json
+from pathlib import Path
+import shutil
+import tempfile
 import unittest
 
 from stonemu.errors import ArtifactError
-from stonemu.runtime import library_path, library_paths, load_manifest, verify_bundle
+from stonemu.io import digest, load_json
+from stonemu.runtime import ANDROID_API33_SDK, library_path, library_paths, load_manifest, verify_bundle
 
 EXPECTED = {"libc.so", "libm.so", "libdl.so", "ld-android.so", "libz.so", "libc++.so", "liblog.so"}
 
@@ -17,6 +22,7 @@ class RuntimeBundleTests(unittest.TestCase):
         for soname, path in paths.items():
             self.assertTrue(path.is_file(), soname)
             self.assertEqual(path.name, soname)
+            self.assertEqual(path.parent, ANDROID_API33_SDK / "lib64")
         libc = next(item for item in document["libraries"] if item["soname"] == "libc.so")
         self.assertEqual(libc["sha256"], "551d916a4f38136a4e356b1012301be9e814336d48518aa7a655c001832e68a0")
         self.assertEqual(library_path("libc.so").name, "libc.so")
@@ -28,6 +34,32 @@ class RuntimeBundleTests(unittest.TestCase):
     def test_manifest_validation_rejects_bad_shape(self):
         with self.assertRaises(ArtifactError):
             load_manifest("does-not-exist.json")
+
+    def test_sdk_resource_integrity_and_schema(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "sdk33"
+            shutil.copytree(ANDROID_API33_SDK, root)
+            path = root / "manifest.json"
+            doc = load_manifest(path)
+            profile = load_json(root / "platform.json")
+            profile.pop("runtime_library_patches")
+            for field, raw in (("platform", json.dumps(profile).encode()), ("build_properties", b"invalid")):
+                with self.subTest(field=field):
+                    resource = root / doc[field]["file"]
+                    original = resource.read_bytes()
+                    resource.write_bytes(raw)
+                    with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+                        verify_bundle(path)
+                    bad_doc = dict(doc, **{field: dict(doc[field], sha256=digest(raw), size=len(raw))})
+                    path.write_text(json.dumps(bad_doc))
+                    with self.assertRaisesRegex(ArtifactError, "invalid"):
+                        verify_bundle(path)
+                    resource.write_bytes(original)
+                    path.write_text(json.dumps(doc))
+            doc["libraries"][0]["file"] = "../libc.so"
+            path.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ArtifactError, "unsafe"):
+                load_manifest(path)
 
 
 if __name__ == "__main__":

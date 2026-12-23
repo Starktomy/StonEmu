@@ -10,6 +10,7 @@ from typing import NamedTuple, TYPE_CHECKING
 from . import __version__
 from .errors import ArtifactError, ExecutionError, ResearchError
 from .io import digest, integer, load_json, read_bytes, write_json
+from .runtime.platform import DEFAULT_RUNTIME, RUNTIMES
 
 if TYPE_CHECKING:
     from .android.runtime import Android
@@ -29,7 +30,7 @@ class _Session(NamedTuple):
 def parser():
     root = argparse.ArgumentParser(description="StonEMU: hash-bound offline ARM64 / VM research; no device or production I/O")
     sub = root.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor", help="dependency versions and executable ARM64 smoke check")
+    sub.add_parser("doctor", help="check package versions, the Android SDK bundle and ARM64 execution")
     inspect = sub.add_parser("inspect", help="inspect an ELF or VM artifact, without executing it")
     inspect.add_argument("artifact", type=Path)
     inspect.add_argument("--modules", action="store_true", help="discover embedded raw/zlib VM images")
@@ -37,6 +38,8 @@ def parser():
     init.add_argument("directory", type=Path)
     init.add_argument("--so", required=True, type=Path)
     init.add_argument("--dependency", action="append", default=[], type=Path)
+    init.add_argument("--runtime", choices=RUNTIMES, default=DEFAULT_RUNTIME,
+                      help="resolve Android platform dependencies from DT_NEEDED (default: api33)")
     init.add_argument("--module", action="append", default=[], type=Path)
     init.add_argument("--handler-source", type=Path, help="optional old-format metadata; adapter dispatch decoding is preferred")
     init.add_argument("--adapter", type=Path)
@@ -83,7 +86,7 @@ def parser():
         run.add_argument("--snapshot", type=Path)
         run.add_argument("--accept-unverified-snapshot", action="store_true")
         run.add_argument("--constructors", action="store_true")
-        run.add_argument("--environment", type=Path, help="explicit environment document for this run, replacing workspace defaults")
+        run.add_argument("--environment", type=Path, help="replace workspace settings and override the selected SDK defaults")
         run.add_argument("--java-model", type=Path, help="explicit declarative Java boundary spec for --jni")
         run.add_argument("--jni", action="store_true")
         run.add_argument("--trace", action="store_true", help="enable per-instruction Python hooks and recent-PC tracing (slower)")
@@ -156,6 +159,14 @@ def doctor():
     expected = {"unicorn": "2.1.4", "capstone": "5.0.9"}
     result = {"ok": versions == expected, "version": __version__, "python": sys.version.split()[0],
               "packages": versions, "expected": expected, "device_access": False, "production_requests": 0}
+    from .runtime import verify_bundle
+    try:
+        manifest = verify_bundle()
+        result["runtime"] = {"name": DEFAULT_RUNTIME, "api_level": manifest["api_level"], "abi": manifest["abi"],
+                             "libraries": [row["soname"] for row in manifest["libraries"]]}
+    except (OSError, ResearchError) as error:
+        result["runtime"] = {"name": DEFAULT_RUNTIME, "error": str(error)}
+        result["ok"] = False
     if result["ok"]:
         from .core.machine import Machine
         m = Machine()
@@ -192,6 +203,8 @@ def _prepare(args):
               "environment_sha256": digest(json.dumps(android.env, sort_keys=True, allow_nan=False).encode())}
     if machine.compact_reports:
         report["report_schema"] = 2
+    if "runtime" in work.doc:
+        report["runtime"] = work.runtime
     java_model = None
     if args.java_model:
         from .android.javamodel import load_model
@@ -376,8 +389,9 @@ def main(argv=None):
                 vfs_files.append((vfs_path, Path(host_path)))
             result = create(args.directory, args.so, dependencies=args.dependency, modules=args.module,
                             handler_source=args.handler_source, adapter=args.adapter, java_model=args.java_model,
-                            vfs_files=vfs_files)
+                            vfs_files=vfs_files, runtime=args.runtime)
             emit({"ok": True, "manifest": str(args.directory / "workspace.json"), "images": len(result["images"]),
+                  "runtime": result["runtime"],
                   "modules": len(result["modules"]), "vfs_files": len(result.get("vfs_files", [])),
                   "has_adapter": "adapter" in result, "has_handlers": "handlers" in result})
         elif args.command == "handlers":

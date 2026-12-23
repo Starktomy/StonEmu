@@ -8,10 +8,12 @@ from .core.elf import Elf
 from .errors import ArtifactError
 from .io import checked_bytes, child_path, digest, integer, load_json, read_bytes, write_json
 from .profile import load_adapter
+from .runtime.platform import (DEFAULT_RUNTIME, combined_patches, environment_for, load_runtime,
+                               mount_runtime, resolve_runtime, save_runtime)
 
 
 def create(directory, so, *, dependencies=(), modules=(), handler_source=None, adapter=None,
-           java_model=None, vfs_files=()):
+           java_model=None, vfs_files=(), runtime=DEFAULT_RUNTIME):
     directory = Path(directory)
     if directory.exists():
         raise ArtifactError("workspace must be a new directory")
@@ -21,6 +23,11 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
     loaded = [(key, path, Elf.open(path)) for key, path in artifacts]
     main = loaded[0][2]
     adapter_doc = load_adapter(adapter, main) if adapter else None
+    extra, platform = resolve_runtime(runtime, loaded)
+    loaded.extend(extra)
+    if len(loaded) > 64:
+        raise ArtifactError("workspace exceeds 64 ELF images including platform dependencies")
+    combined_patches(platform, adapter_doc)
     handler_doc = None
     if handler_source:
         from .vm.handlers import import_table
@@ -59,8 +66,10 @@ def create(directory, so, *, dependencies=(), modules=(), handler_source=None, a
     manifest = {"schema": 1, "format": "stonemu-workspace", "target": "primary", "images": [],
                 "modules": {}, "vfs_files": [],
                 "environment": {"wall_time_ns": 0, "pid": 1000, "uid": 1000,
-                "seed": 0, "single_thread": False, "properties": {}, "files": {}},
-                "boundary": "empty/synthetic environment, no automatic device collection or unknown-input fallback"}
+                "seed": 0, "single_thread": platform["environment"]["single_thread"] if platform else False,
+                "properties": {}, "files": {}},
+                "boundary": "synthetic environment, no automatic device collection or unknown-input fallback"}
+    manifest["runtime"] = save_runtime(directory, platform)
     for index, (key, path, elf) in enumerate(loaded):
         name = f"artifacts/{elf.sha256}.so"
         if not (directory / name).exists():
@@ -127,6 +136,9 @@ class Workspace:
         if self.target not in {key for key, _, _ in self.images}:
             raise ArtifactError("workspace target missing")
         self.main_elf = next(elf for key, elf, _ in self.images if key == self.target)
+        # Workspaces created before SDK support retain their original dependency graph.
+        self.runtime = self.doc.get("runtime", {"name": "none"})
+        self.platform = load_runtime(self.root, self.runtime, self.images)
         self.adapter = load_adapter(child_path(self.root, self.doc["adapter"]), self.main_elf) if self.doc.get("adapter") else None
         self.handlers = load_json(child_path(self.root, self.doc["handlers"])) if self.doc.get("handlers") else None
         if self.handlers:
@@ -189,21 +201,24 @@ class Workspace:
         from .core.loader import Loader
         from .android.runtime import Android
         machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports)
-        android = Android(machine, self.doc.get("environment") if environment is None else environment)
+        settings = self.doc.get("environment", {}) if environment is None else environment
+        android = Android(machine, environment_for(self.platform, settings))
         loader = Loader(machine, android)
         android.loader = loader
         with machine.batch_updates():
             for key, elf, base in self.images:
                 loader.add(key, elf, base)
             loader.relocate()
-            if self.adapter and self.adapter.get("runtime_library_patches"):
+            patches = combined_patches(self.platform, self.adapter)
+            if patches:
                 from .runtime_patches import apply_library_patches
-                apply_library_patches(machine, loader, self.adapter["runtime_library_patches"])
+                apply_library_patches(machine, loader, patches)
         for row in self.vfs_files:
             if row["path"] in android.files:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])
             android.add_file(row["path"], self._vfs_data[row["path"]], mtime=row.get("mtime"),
                              mode=row.get("mode", 0o100644))
+        mount_runtime(self.platform, android, self.images)
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)
