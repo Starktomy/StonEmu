@@ -247,6 +247,18 @@ def diff_elfs(first, second, *, maximum=1000):
     }
 
 
+def call_substitutions(report, call):
+    """Return the history visible at one call, for compact and original reports."""
+    if isinstance(call.get("substitutions"), list):
+        return list(call["substitutions"])
+    end = call.get("substitutions_end")
+    history = report.get("substitutions")
+    if (report.get("report_schema") != 2 or not isinstance(history, list)
+            or type(end) is not int or not 0 <= end <= len(history)):
+        raise ArtifactError("invalid call substitution history")
+    return history[:end]
+
+
 def summarize_report(document, *, maximum_imports=128):
     if not isinstance(document, dict):
         raise ArtifactError("execution report must be a JSON object")

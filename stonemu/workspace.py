@@ -184,11 +184,11 @@ class Workspace:
         template = row["template"]
         return Module(checked_bytes(child_path(self.root, template["file"]), template["sha256"]))
 
-    def build(self, *, environment=None, trace=False, backend=None):
+    def build(self, *, environment=None, trace=False, backend=None, compact_reports=False):
         from .core.machine import Machine
         from .core.loader import Loader
         from .android.runtime import Android
-        machine = Machine(trace=trace, backend=backend)
+        machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports)
         android = Android(machine, self.doc.get("environment") if environment is None else environment)
         loader = Loader(machine, android)
         android.loader = loader

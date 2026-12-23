@@ -66,7 +66,7 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 - `recent` 和 `instructions` 只在 `--trace` 时采集（逐指令钩子开销高）；报告用
   `trace_enabled` 明确区分。非 trace 模式用 BRK stub 与按地址探针。
 - `deferred_threads` 列出单线程模型下只排队、未执行的 `pthread_create` worker。
-- 同一机器连续调用会保留所有历史替代，防止初始化时替代在后续报告中消失。
+- 同一机器连续调用会保留所有历史替代，CLI 默认通过 `substitutions_end` 引用顶层历史的前缀。
 
 未知导入绑定到 **执行时 trap**，允许研究不经过该导入的纯函数；并不代表依赖完整。
 未知数据符号不能绑定到代码 trap，直接拒绝重定位。未定义 weak symbol 按 ELF 规则取零，

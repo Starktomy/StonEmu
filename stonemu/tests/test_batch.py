@@ -1,9 +1,15 @@
+import contextlib
+import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from stonemu import cli
 from stonemu.android.jni import Jni
 from stonemu.errors import ArtifactError, ExecutionError
+from stonemu.io import load_json
+from stonemu.reversing import call_substitutions
 from stonemu.snapshot import RuntimeCheckpoint
 from stonemu.workspace import Workspace, create
 from .fixtures import jni_onload_image
@@ -19,6 +25,19 @@ class BatchTests(unittest.TestCase):
         so.write_bytes(jni_onload_image()[0])
         blob.write_bytes(b"original")
         create(self.workspace, so, vfs_files=[("/file", blob)])
+
+    def plan(self, value, *, method="inc", count=1):
+        path = self.root / f"plan-{value}-{count}.json"
+        call = {"class": "test/Native", "method": method, "signature": "(I)I",
+                "args": [value], "set_wall_time_ns": value}
+        path.write_text(json.dumps({"schema": 1, "calls": [call] * count}), encoding="utf-8")
+        return path
+
+    def execute(self, *args, expected=0):
+        with contextlib.redirect_stdout(io.StringIO()) as stream:
+            code = cli.main([str(arg) for arg in args])
+        self.assertEqual(code, expected, stream.getvalue()[:500])
+        return json.loads(stream.getvalue()) if stream.getvalue() else None
 
     def test_runtime_checkpoint_restores_guest_and_all_aliases(self):
         work = Workspace(self.workspace)
@@ -80,3 +99,26 @@ class BatchTests(unittest.TestCase):
             m.call(stub)
         with m.batch_updates(), self.assertRaises(ArtifactError):
             RuntimeCheckpoint(loader)
+
+    def test_compact_calls_round_trip_to_legacy(self):
+        args = ["jni-call", self.workspace, "--plan", self.plan(5, count=8)]
+        compact = self.execute(*args)
+        legacy = self.execute(*args, "--report-format", "legacy")
+        self.assertEqual(compact["report_schema"], 2)
+        initial = len(legacy["calls"][0]["substitutions"])
+        self.assertGreater(initial, 0)
+        self.assertEqual([c["substitutions_end"] for c in compact["calls"]], list(range(initial, initial + 9)))
+        for call in compact["calls"]:
+            call["substitutions"] = call_substitutions(compact, call)
+            del call["substitutions_end"]
+        del compact["report_schema"]
+        self.assertEqual(compact, legacy)
+        with self.assertRaises(ArtifactError):
+            call_substitutions({"report_schema": 2, "substitutions": []}, {"substitutions_end": 1})
+
+    def test_large_report_does_not_raise_configuration_limit(self):
+        report = self.root / "large.json"
+        report.write_text('{"ok":true,"padding":"' + "x" * (8 * 1024 * 1024) + '"}', encoding="utf-8")
+        with self.assertRaisesRegex(ArtifactError, "exceeds"):
+            load_json(report)
+        self.assertTrue(self.execute("trace-summary", report)["ok"])

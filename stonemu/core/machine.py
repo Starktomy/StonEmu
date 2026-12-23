@@ -32,8 +32,9 @@ class Region:
 
 class Machine:
     def __init__(self, *, max_memory=512 * 1024 * 1024, max_events=200000, trace=False,
-                 backend=None):
+                 backend=None, compact_reports=False):
         self.backend = UnicornBackend() if backend is None else backend
+        self.compact_reports = compact_reports
         self._flush_depth = 0
         self._flush_pending = False
         self._running = 0
@@ -688,9 +689,13 @@ class Machine:
                   "instructions": self.instructions if self.trace else None,
                   "trace_enabled": self.trace,
                   "error": self.failure,
-                  "events": self.events[event_start:], "substitutions": list(self.substitutions),
+                  "events": self.events[event_start:],
                   "environment_complete": False,
                   "recent": [{"pc": hex(p), "lr": hex(lr)} for p, lr in self.recent]}
+        if self.compact_reports:
+            report["substitutions_end"] = len(self.substitutions)
+        else:
+            report["substitutions"] = list(self.substitutions)
         self.last_report = report
         if not returned:
             raise ExecutionError(self.failure, report)

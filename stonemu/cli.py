@@ -61,6 +61,9 @@ def parser():
         run.add_argument("--timeout", type=float, default=30)
         run.add_argument("--instructions", type=int, default=1_000_000)
         run.add_argument("--report", type=Path)
+        run.add_argument("--report-format", choices=("compact", "legacy"), default="compact",
+                         help="store substitution history once, or repeat it for legacy consumers")
+        run.add_argument("--quiet", action="store_true", help="skip duplicate stdout JSON when writing a report")
         run.add_argument("--snapshot", type=Path)
         run.add_argument("--accept-unverified-snapshot", action="store_true")
         run.add_argument("--constructors", action="store_true")
@@ -153,7 +156,7 @@ def run(args):
         raise ArtifactError("report destination already exists; choose a new path")
     work = Workspace(args.workspace)
     machine, android, loader = work.build(environment=load_json(args.environment) if args.environment else None,
-                                          trace=args.trace)
+                                          trace=args.trace, compact_reports=args.report_format == "compact")
     image = loader.images[work.target]
     report = {"ok": False, "mode": args.command, "workspace_elf": image.elf.sha256,
               "environment_complete": False, "production_requests": 0, "calls": [],
@@ -162,6 +165,8 @@ def run(args):
                                       for row in work.vfs_files],
               "environment_sha256": digest(json.dumps(android.env, sort_keys=True, allow_nan=False).encode())}
     buffers = {}
+    if machine.compact_reports:
+        report["report_schema"] = 2
     java_model = None
     if args.java_model:
         from .android.javamodel import load_model
@@ -288,7 +293,10 @@ def run(args):
     report["deferred_threads"] = [
         {**item, "handle": hex(item["handle"]), "start_routine": hex(item["start_routine"]),
          "arg": hex(item["arg"]), "attr": hex(item["attr"])} for item in android.deferred_threads]
-    emit(report, args.report)
+    if args.report and args.quiet:
+        write_json(args.report, report)
+    else:
+        emit(report, args.report)
     return 0 if report["ok"] else 1
 
 
@@ -426,7 +434,8 @@ def main(argv=None):
             emit({"ok": True, **diff_elfs(Elf.open(args.first), Elf.open(args.second), maximum=args.maximum)})
         elif args.command == "trace-summary":
             from .reversing import summarize_report
-            emit({"ok": True, **summarize_report(load_json(args.report), maximum_imports=args.maximum_imports)})
+            doc = load_json(args.report, limit=128 * 1024 * 1024)
+            emit({"ok": True, **summarize_report(doc, maximum_imports=args.maximum_imports)})
         elif args.command == "disasm":
             from .vm.module import Module
             module = Module(read_bytes(args.artifact))
