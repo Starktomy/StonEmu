@@ -1,6 +1,7 @@
 """Execute the target ELF's original ARM64 handlers, not a Python opcode clone."""
 from __future__ import annotations
 
+from collections import deque
 import struct
 
 from unicorn import arm64_const as a
@@ -14,7 +15,7 @@ from .module import Module
 
 class Vm:
     def __init__(self, machine, image, module: Module, handlers, adapter, *, data_base,
-                 allow_fp_bookkeeping=False, module_base=0x2000000000):
+                 allow_fp_bookkeeping=False, module_base=0x2000000000, probe_mode="auto", full_trace=True):
         self.m, self.image, self.module, self.adapter = machine, image, module, adapter
         if adapter.get("elf_sha256") != image.elf.sha256:
             raise ArtifactError("VM adapter ELF mismatch")
@@ -24,7 +25,10 @@ class Vm:
         self.config = adapter["vm"]
         if handlers.get("vpc_register") != "x" + str(self.config["registers"]["vpc"]):
             raise ArtifactError("handler metadata VPC register does not match adapter")
-        if str(self.config["sentinel_opcode"]) in self.rows:
+        opcodes = [integer(key, "opcode", maximum=65535) for key in self.rows]
+        if len(set(opcodes)) != len(opcodes):
+            raise ArtifactError("duplicate VM opcode")
+        if self.config["sentinel_opcode"] in opcodes:
             raise ArtifactError("VM sentinel opcode collides with target opcode table")
         self.base = module_base
         self.data_base = integer(data_base, "module DATA file offset")
@@ -36,26 +40,34 @@ class Vm:
         self.frame = machine.alloc(0x10000)
         self.context = machine.alloc(0x1000)
         self.module_context = machine.alloc(0x1000)
-        self.dispatch = machine.alloc(65536 * 8)
-        self.stack = machine.alloc(4 * 1024 * 1024)
         self.vm_calls, self.helpers = {}, {}
         self.indirect = None
         self.on_instruction = None
-        self.trace = []
+        self.full_trace = full_trace
+        self.trace = [] if full_trace else deque(maxlen=64)
+        self.instructions = 0
         self.data_model_reported = False
         self.handler_ops = {}
-        for key, row in self.rows.items():
-            opcode = int(key)
+        self.entries = {}
+        dispatch = bytearray(65536 * 8)
+        for opcode, row in zip(opcodes, self.rows.values()):
             address = image.base + integer(row["rva"])
-            machine.wq(self.dispatch + opcode * 8, address)
+            self.entries[opcode] = address
+            struct.pack_into("<Q", dispatch, opcode * 8, address)
             self.handler_ops.setdefault(address, set()).add(opcode)
         # VM return dispatch reads this opcode; native call termination remains
         # Machine.sentinel and is not overwritten with VM bytes.
+        struct.pack_into("<Q", dispatch, self.config["sentinel_opcode"] * 8, machine.sentinel)
+        self.dispatch = machine.alloc(dispatch)
+        self.stack = machine.alloc(4 * 1024 * 1024)
         self.return_slot = machine.alloc(32)
         machine.write(self.return_slot, struct.pack("<H", self.config["sentinel_opcode"]))
-        machine.wq(self.dispatch + self.config["sentinel_opcode"] * 8, machine.sentinel)
-        for address in self.handler_ops:
-            machine.add_probe(address, self._handler)
+        with machine.batch_updates():
+            machine.debugger.add_group(self.handler_ops, self._handler, mode=probe_mode)
+            self._install_boundaries(machine, image, adapter, allow_fp_bookkeeping)
+        self.allow_fp_bookkeeping = allow_fp_bookkeeping
+
+    def _install_boundaries(self, machine, image, adapter, allow_fp_bookkeeping):
         natives = adapter.get("native", {})
         for name, callback in (("vm_data_lookup", self._data), ("vm_helper", self._helper), ("vm_indirect", self._indirect)):
             if name in natives:
@@ -64,8 +76,6 @@ class Vm:
             for record in self.config.get("fp_bookkeeping_noops", []):
                 machine.add_probe(image.base + integer(record["rva"]), self._skip_fp)
             machine.substitute("vm-fp-bookkeeping", equivalence="integer probes only; full VM equivalence unverified")
-        self.allow_fp_bookkeeping = allow_fp_bookkeeping
-        machine.flush()
 
     def read(self, address, size):
         return self.m.read(address, size)
@@ -96,7 +106,7 @@ class Vm:
         self.m.wq(self.vregs + index * 8, value)
 
     def _return_native(self):
-        self.m.uc.reg_write(a.UC_ARM64_REG_PC, self.m.reg(30))
+        self.m.backend.reg_write(a.UC_ARM64_REG_PC, self.m.reg(30))
 
     def _skip_fp(self, machine, address):
         machine.event("vm-fp-bookkeeping-bypass", rva=hex(address - self.image.base))
@@ -113,7 +123,10 @@ class Vm:
         self._return_native()
 
     def _arguments(self):
-        return [self.v(self.config["argument_vreg"] + i) for i in range(6)]
+        first = self.config["argument_vreg"]
+        if not 0 <= first <= 250:
+            raise ArtifactError("VM arguments outside vreg file")
+        return list(struct.unpack("<6Q", self.m.read(self.vregs + first * 8, 48)))
 
     def _helper(self, machine, address):
         key = machine.reg(2)
@@ -144,26 +157,28 @@ class Vm:
     def _next(self, offset):
         opcode = self._opcode(offset)
         self.m.set_reg(self.config["registers"]["vpc"], self.base + offset)
-        self.m.uc.reg_write(a.UC_ARM64_REG_PC, self.image.base + integer(self.rows[str(opcode)]["rva"]))
+        self.m.backend.reg_write(a.UC_ARM64_REG_PC, self.entries[opcode])
 
     def _opcode(self, offset):
         if not self.module.header + self.module.total <= offset <= len(self.module.data) - 16 or offset % 16:
             raise ExecutionError("VM program counter outside/alignment mismatch")
         opcode, = struct.unpack("<H", self.m.read(self.base + offset, 2))
-        if str(opcode) not in self.rows:
+        if opcode not in self.entries:
             raise Unsupported(f"unknown opcode {opcode:#x}; no old-version fallback")
         return opcode
 
     def _handler(self, machine, address):
-        offset = self.offset()
-        if machine.reg(self.config["registers"]["vpc"]) == self.return_slot:
-            machine.uc.reg_write(a.UC_ARM64_REG_PC, machine.sentinel)
+        vpc = machine.reg(self.config["registers"]["vpc"])
+        if vpc == self.return_slot:
+            machine.backend.reg_write(a.UC_ARM64_REG_PC, machine.sentinel)
             return
+        offset = vpc - self.base
         opcode = self._opcode(offset)
         if opcode not in self.handler_ops[address]:
             return  # Shared native tail, not a fresh VM dispatch.
-        self.trace.append({"offset": hex(offset), "opcode": hex(opcode)})
-        if len(self.trace) > 100000:
+        self.instructions += 1
+        self.trace.append({"offset": hex(offset), "opcode": hex(opcode)} if self.full_trace else (offset, opcode))
+        if self.instructions > 100000:
             raise ExecutionError("VM trace budget exceeded")
         if self.on_instruction is not None and self.on_instruction(self, offset, opcode):
             return
@@ -195,8 +210,9 @@ class Vm:
         registers = {getattr(a, "UC_ARM64_REG_X" + str(number)): values[name]
                      for name, number in self.config["registers"].items()}
         self.trace.clear()
+        self.instructions = 0
         try:
-            self.m.call(self.image.base + integer(self.rows[str(opcode)]["rva"]),
+            self.m.call(self.entries[opcode],
                          timeout=timeout, max_instructions=max_instructions, registers=registers)
             if self.m.reg(self.config["registers"]["vpc"]) != self.return_slot:
                 message = "native handler returned without reaching the VM return slot"
@@ -204,9 +220,11 @@ class Vm:
                 raise ExecutionError(message, self.m.last_report)
         finally:
             if self.m.last_report is not None:
+                recent = self.trace[-64:] if self.full_trace else [
+                    {"offset": hex(pc), "opcode": hex(op)} for pc, op in self.trace]
                 self.m.last_report["vm"] = {"module_sha256": self.module.sha256,
                     "entry_file_offset": hex(offset), "data_base_file_offset": hex(self.data_base),
-                    "instructions": len(self.trace), "recent": self.trace[-64:],
+                    "instructions": self.instructions, "recent": recent,
                     "fp_bookkeeping_bypassed": self.allow_fp_bookkeeping,
                     "full_vm_equivalence": False}
         return self.v(self.config["result_vreg"])

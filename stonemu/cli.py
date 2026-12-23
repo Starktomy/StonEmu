@@ -76,6 +76,8 @@ def parser():
         elif name == "jni-call":
             run.add_argument("--plan", type=Path, required=True, help="declarative registered-native call plan")
         elif name == "vm":
+            run.add_argument("--probe-mode", choices=("auto", "point", "range"), default="auto")
+            run.add_argument("--vm-full-trace", action="store_true", help="include all VM steps in the report")
             run.add_argument("--module", required=True)
             run.add_argument("--offset", required=True)
             run.add_argument("--data-base", required=True, help="verified module DATA file offset; never guessed")
@@ -260,11 +262,16 @@ def run(args):
                 raise ArtifactError("VM execution needs this ELF's adapter and validated handler table")
             module, _ = work.module(args.module)
             vm = Vm(machine, image, module, work.handlers, work.adapter, data_base=integer(args.data_base),
+                    probe_mode=args.probe_mode, full_trace=args.vm_full_trace,
                     allow_fp_bookkeeping=args.allow_integer_fp_bookkeeping)
             if args.boundaries:
                 bind_vm(vm, load_json(args.boundaries))
-            value = vm.call(integer(args.offset), arguments(machine, json.loads(args.args), buffers),
-                            timeout=args.timeout, max_instructions=args.instructions)
+            try:
+                value = vm.call(integer(args.offset), arguments(machine, json.loads(args.args), buffers),
+                                timeout=args.timeout, max_instructions=args.instructions)
+            finally:
+                if args.vm_full_trace:
+                    report["vm_trace"] = vm.trace
             report["calls"].append(machine.last_report)
             report["vm_return_value"] = hex(value)
         report["ok"] = True

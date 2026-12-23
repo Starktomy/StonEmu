@@ -1,13 +1,51 @@
 """Regression tests for dispatch, resource accounting, and private machine state."""
+import struct
 import unittest
 from unittest.mock import patch
 
+from unicorn import arm64_const as arm
 
 from stonemu.android.jni import Jni
 from stonemu.android.runtime import Android
 from stonemu.core.backend import UnicornBackend
+from stonemu.core.elf import Elf
+from stonemu.core.loader import Loader
 from stonemu.core.machine import Machine, PAGE
 from stonemu.errors import ExecutionError
+from stonemu.vm.module import Module
+from stonemu.vm.runner import Vm
+from .fixtures import elf_image, module_image
+
+
+def make_vm(num, steps, mode="auto", full_trace=True):
+    # 64 bytes per handler. Increment vreg 8 and dispatch through x23.
+    nop = 0xd503201f
+    normal = struct.pack("<16I", 0x91000400, 0xf9002320, *([nop] * 8),
+                         0x78410ea2, 0xf8627ae3, 0xd61f0060, nop, nop, nop)
+    # Restore VPC to the VM return slot and return to the native sentinel.
+    final = struct.pack("<3I", 0xf9403f35, 0x910042b5, 0xd65f03c0).ljust(64, b"\0")
+    code = normal * (num - 1) + final
+    raw = bytearray(elf_image()[0])
+    # Add an executable PT_LOAD to the test ELF.
+    struct.pack_into("<H", raw, 56, 4)
+    struct.pack_into("<IIQQQQQQ", raw, 232, 1, 5, len(raw), 0x10000, 0x10000,
+                     len(code), len(code), PAGE)
+    raw.extend(code)
+    m = Machine()
+    img = Loader(m).add("vm", Elf(bytes(raw)), 0x10000000)
+    adapter = {"elf_sha256": img.elf.sha256, "native": {}, "vm": {
+        "registers": {"vpc": 21, "vregs": 25, "frame": 24, "dispatch": 23,
+                      "context": 27, "module_context": 26},
+        "sentinel_opcode": 1023, "argument_vreg": 8, "result_vreg": 8, "stack_vreg": 14,
+        "return_vreg": 15, "return_bias": 16, "call_stride": 16}}
+    meta = {"schema": 1, "elf_sha256": img.elf.sha256, "vpc_register": "x21", "handlers": {
+        str(i + 1): {"rva": 0x10000 + i * 64, "bytes": code[i * 64:(i + 1) * 64].hex()}
+        for i in range(num)}}
+    dump = bytearray(module_image(expanded=True)[:0x180])
+    for i in range(steps - 1):
+        dump.extend(struct.pack("<H14x", 1 + i % (num - 1)))
+    dump.extend(struct.pack("<H14x", num))
+    return Vm(m, img, Module(dump), meta, adapter, data_base=0, probe_mode=mode, full_trace=full_trace)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -74,6 +112,61 @@ class ExecutionTests(unittest.TestCase):
             flush.assert_called_once()
         self.assertTrue(m.contains(0x100ffc, 8, 1))
         self.assertFalse(m.contains(0x100ffc, 8, 4))
+
+    def test_grouped_probes_with_overlap_redirect_and_removal(self):
+        for trace in (False, True):
+            m = Machine(trace=trace)
+            base = 0x100000
+            m.map(base, PAGE, 5, "code")
+            m.write(base, bytes.fromhex("0004009100040091c0035fd6"), force=True)
+            seen = []
+
+            def first(machine, address):
+                seen.append("first")
+
+            def group(machine, address):
+                seen.append(address)
+
+            def redirect(machine, address):
+                seen.append("redirect")
+                machine.backend.reg_write(arm.UC_ARM64_REG_PC, machine.sentinel)
+
+            m.add_probe(base, first)
+            m.debugger.add_group([base, base + 8], group, mode="range")
+            m.add_probe(base + 4, redirect)
+            m.add_probe(base + 4, first)
+            self.assertEqual(m.call(base), 1)
+            self.assertEqual(seen, ["first", base, "redirect"])
+            seen.clear()
+            m.remove_probe(base + 4, redirect)
+            m.remove_probe(base + 4, first)
+            self.assertEqual(m.call(base), 2)
+            self.assertEqual(seen, ["first", base, base + 8])
+            m.remove_probe(base, first)
+            m.remove_probe(base, group)
+            m.remove_probe(base + 8, group)
+            self.assertFalse(m.debugger.range_hooks)
+            self.assertFalse(m.address_hooks)
+
+    def test_dense_and_sparse_vm_modes_produce_identical_reports(self):
+        for n in (2, 300):
+            ref = make_vm(n, 601, "point")
+            self.assertEqual(ref.call(0x180), 600)
+            self.assertEqual(len(ref.trace), 601)
+            for mode in ("auto", "range"):
+                vm = make_vm(n, 601, mode, full_trace=False)
+                self.assertEqual(bool(vm.m.debugger.range_hooks), mode == "range" or n == 300)
+                for _ in range(2):
+                    self.assertEqual(vm.call(0x180), 600)
+                    self.assertEqual(len(vm.trace), 64)
+                    self.assertEqual(vm.m.last_report, ref.m.last_report)
+
+    def test_recent_only_keeps_vm_budget(self):
+        vm = make_vm(2, 100001, full_trace=False)
+        with self.assertRaisesRegex(ExecutionError, "VM trace budget"):
+            vm.call(0x180, max_instructions=2_000_000)
+        self.assertEqual(vm.m.last_report["vm"]["instructions"], 100001)
+        self.assertEqual(len(vm.trace), 64)
 
 
 class FileIsolationTests(unittest.TestCase):
