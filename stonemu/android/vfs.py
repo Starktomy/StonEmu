@@ -43,7 +43,15 @@ class MemoryVFS(VFSProvider):
             if current == "/":
                 break
             current = posixpath.dirname(current)
-        self.files[path] = {"content": bytearray(content), "mtime": mtime, "mode": mode, "inode": inode}
+        self.files[path] = {"content": bytes(content), "mtime": mtime, "mode": mode, "inode": inode}
+
+    @staticmethod
+    def writable_content(record):
+        """Detach the immutable workspace bytes while keeping all open descriptors aliased."""
+        data = record["content"]
+        if isinstance(data, bytes):
+            data = record["content"] = bytearray(data)
+        return data
 
     def exists(self, path):
         return path in self.files or path in self.directories

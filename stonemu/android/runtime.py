@@ -890,7 +890,7 @@ class Android(SyscallHandler):
         if flags & 0x200:
             if not flags & 3:
                 return self.error(22)
-            self.files[path]["content"].clear()
+            self.files[path]["content"] = b""
         fd = self.next_fd
         self.next_fd += 1
         self.fds[fd] = {"path": path, "file": self.files[path], "flags": flags, "position": 0, "eof": False, "error": 0}
@@ -957,9 +957,13 @@ class Android(SyscallHandler):
         at = len(content) if record["flags"] & 0x400 else record["position"]
         if at + size > 16 * 1024 * 1024:
             raise ExecutionError("VFS file budget")
+        if not size:
+            return 0
+        data = self.m.read(pointer, size)
+        content = self.vfs.writable_content(record["file"])
         if len(content) < at + size:
             content.extend(bytes(at + size - len(content)))
-        content[at:at + size] = self.m.read(pointer, size)
+        content[at:at + size] = data
         record["position"] = at + size
         return size
 
@@ -986,9 +990,7 @@ class Android(SyscallHandler):
                 continue
             if fd is not None and mapping["fd"] != fd:
                 continue
-            record = self.files.get(mapping["path"])
-            if record is None:
-                continue
+            record = mapping["file"]
             try:
                 data = self.m.read(mapping["address"], mapping["length"])
             except ExecutionError:
@@ -997,7 +999,8 @@ class Android(SyscallHandler):
             if offset >= len(record["content"]):
                 continue
             end = min(len(record["content"]), offset + length)
-            record["content"][offset:end] = data[:end - offset]
+            if memoryview(record["content"])[offset:end] != data[:end - offset]:
+                self.vfs.writable_content(record)[offset:end] = data[:end - offset]
 
     def _stat(self, path, pointer):
         return self._stat_path(path, pointer)
@@ -1599,9 +1602,9 @@ class Android(SyscallHandler):
                 return -22
             content = record["file"]["content"]
             if length < len(content):
-                del content[length:]
+                record["file"]["content"] = content[:length]
             elif length > len(content):
-                content.extend(bytes(length - len(content)))
+                self.vfs.writable_content(record["file"]).extend(bytes(length - len(content)))
             return 0
         if number == 53:  # AArch64 fchmodat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):

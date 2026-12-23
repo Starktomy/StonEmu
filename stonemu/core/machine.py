@@ -123,6 +123,7 @@ class Machine:
         if self._region_index is None:
             ordered = sorted(self.regions, key=lambda r: r.address)
             self._region_index = ([r.address for r in ordered], ordered)
+            self._last_region = None
         return self._region_index
 
     def contains(self, address, size=1, permissions=0):
@@ -130,34 +131,41 @@ class Machine:
             return False
         if size == 0:
             return True
-        cursor, end = address, address + size
+        end = address + size
         starts, ordered = self._indexed_regions()
-        index = bisect_right(starts, cursor) - 1
+        last = self._last_region
+        if last is not None and last.address <= address and end <= last.address + last.size:
+            return last.permissions & permissions == permissions
+        index = bisect_right(starts, address) - 1
         if index < 0:
             return False
-        for region in ordered[index:]:
-            if region.address > cursor:
+        cursor = address
+        while index < len(ordered):
+            region = ordered[index]
+            if region.address > cursor or region.permissions & permissions != permissions:
                 return False
-            if region.address <= cursor < region.address + region.size and region.permissions & permissions == permissions:
-                cursor = min(end, region.address + region.size)
-                if cursor == end:
-                    return True
-            elif region.address + region.size <= cursor:
-                continue
-            else:
+            if cursor >= region.address + region.size:
                 return False
+            cursor = region.address + region.size
+            if cursor >= end:
+                self._last_region = region
+                return True
+            index += 1
         return False
 
     def _exec_overlaps(self, address, end):
         starts, ordered = self._indexed_regions()
-        index = bisect_right(starts, address) - 1
-        if index < 0:
-            index = 0
-        for region in ordered[index:]:
+        last = self._last_region
+        if last is not None and last.address <= address and end <= last.address + last.size:
+            return bool(last.permissions & 4)
+        index = max(0, bisect_right(starts, address) - 1)
+        while index < len(ordered):
+            region = ordered[index]
             if region.address >= end:
                 return False
             if region.address < end and region.address + region.size > address and region.permissions & 4:
                 return True
+            index += 1
         return False
 
     def _reservation(self, address, size):
@@ -243,9 +251,15 @@ class Machine:
                 if first < last:
                     bits = permissions if first >= address and last <= end else region.permissions
                     updated.append(Region(first, last - first, bits, region.label))
-        updated.sort(key=lambda r: r.address)
+        merged = []
+        for region in sorted(updated, key=lambda r: r.address):
+            if (merged and merged[-1].address + merged[-1].size == region.address
+                    and merged[-1].permissions == region.permissions and merged[-1].label == region.label):
+                previous = merged.pop()
+                region = Region(previous.address, previous.size + region.size, region.permissions, region.label)
+            merged.append(region)
         self.backend.mem_protect(address, size, permissions)
-        self.regions = updated
+        self.regions = merged
         self._region_index = None
         self.flush()
 
@@ -257,20 +271,38 @@ class Machine:
         end = address + size
         reservation = self._reservation(address, size)
         if reservation is not None:
-            cursor = address
-            while cursor < end:
-                mapped = self.contains(cursor, PAGE)
-                stop = cursor + PAGE
-                while stop < end and self.contains(stop, PAGE) == mapped:
-                    stop += PAGE
-                if mapped:
-                    self._protect_mapped(cursor, stop - cursor, permissions)
-                elif permissions:
-                    if sum(region.size for region in self.regions) + stop - cursor > self.max_memory:
-                        raise ExecutionError("machine memory budget exceeded by mmap commit")
-                    self.map(cursor, stop - cursor, permissions, reservation["label"])
+            # Plan spans before mutating the index. A sparse reservation can be terabytes.
+            starts, ordered = self._indexed_regions()
+            cursor, holes, mapped = address, [], []
+            index = max(0, bisect_right(starts, address) - 1)
+            while index < len(ordered) and ordered[index].address < end:
+                region = ordered[index]
+                index += 1
+                stop = min(end, region.address + region.size)
+                if stop <= cursor:
+                    continue
+                if region.address > cursor:
+                    holes.append((cursor, region.address - cursor))
+                    cursor = region.address
+                if mapped and mapped[-1][1] == cursor:
+                    mapped[-1] = (mapped[-1][0], stop)
+                else:
+                    mapped.append((cursor, stop))
                 cursor = stop
-            self.flush()
+            if cursor < end:
+                holes.append((cursor, end - cursor))
+            if permissions and sum(r.size for r in ordered) + sum(n for _, n in holes) > self.max_memory:
+                raise ExecutionError("machine memory budget exceeded by mmap commit")
+            with self.batch_updates():
+                if permissions:
+                    for start, length in holes:
+                        self.map(start, length, permissions, reservation["label"])
+                    if mapped:
+                        self._protect_mapped(address, size, permissions)
+                else:
+                    for start, stop in mapped:
+                        self._protect_mapped(start, stop - start, 0)
+                self.flush()
             return
         if not self.contains(address, size):
             raise ExecutionError("protect range is not fully mapped")
