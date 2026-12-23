@@ -29,7 +29,7 @@ JNI = {"GetVersion": 4, "FindClass": 6, "Throw": 13, "ThrowNew": 14,
        "NewGlobalRef": 21, "DeleteGlobalRef": 22, "DeleteLocalRef": 23,
        "IsSameObject": 24, "NewLocalRef": 25, "EnsureLocalCapacity": 26,
        "AllocObject": 27, "NewObject": 28, "NewObjectV": 29, "NewObjectA": 30,
-       "GetObjectClass": 31, "IsInstanceOf": 32, "GetMethodID": 33,
+       "IsAssignableFrom": 11, "GetObjectClass": 31, "IsInstanceOf": 32, "GetMethodID": 33,
        "GetFieldID": 94, "GetStaticMethodID": 113,
        "GetStaticFieldID": 144, "NewString": 163, "GetStringLength": 164,
        "GetStringChars": 165, "ReleaseStringChars": 166, "NewStringUTF": 167,
@@ -414,7 +414,7 @@ class Jni(JavaBridge):
         m.substitute("JavaVM", method=name)
         if name == "GetEnv":
             version = m.reg(2)
-            if version not in (0x10002, 0x10004, 0x10006):
+            if version not in (0x10001, 0x10002, 0x10004, 0x10006):
                 m.wq(m.reg(1), 0)
                 return -3
             m.wq(m.reg(1), self.env)
@@ -528,6 +528,12 @@ class Jni(JavaBridge):
             if actual != cls and cls != "java/lang/Object":
                 raise Unsupported("JNI class hierarchy not supplied for " + actual + " vs " + cls)
             return 1
+        if name == "IsAssignableFrom":
+            first = self.get(m.reg(1), "java/lang/Class")["value"]
+            second = self.get(m.reg(2), "java/lang/Class")["value"]
+            if first == second or first == "java/lang/Object" or second == "java/lang/Object":
+                return 1
+            raise Unsupported("JNI class hierarchy not supplied for " + first + " vs " + second)
         if name in ("GetMethodID", "GetStaticMethodID"):
             cls_name = self.get(m.reg(1), "java/lang/Class")["value"]
             member = m.cstr(m.reg(2)).decode()

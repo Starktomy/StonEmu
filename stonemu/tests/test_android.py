@@ -763,11 +763,24 @@ class JniTests(unittest.TestCase):
         entry = self.m.rq(self.jni.vm_table + 6 * 8)
         self.assertEqual(self.m.call(entry, [self.jni.vm, output, 0x10006]), 0)
         self.assertEqual(self.m.rq(output), self.jni.env)
+        self.assertEqual(self.m.call(entry, [self.jni.vm, output, 0x10001]), 0)
+        self.assertEqual(self.m.rq(output), self.jni.env)
+        self.assertEqual(self.m.call(entry, [self.jni.vm, output, 0x10003]), MASK - 2)
+        self.assertEqual(self.m.rq(output), 0)
         cls = self.jni.class_handle("test/Class")
         target = self.m.stub("fixture.native", lambda m: 7)
         record = self.m.alloc(struct.pack("<QQQ", self.m.alloc(b"probe\0"), self.m.alloc(b"()I\0"), target))
         self.assertEqual(self.call("RegisterNatives", cls, record, 1), 0)
         self.assertEqual(self.jni.natives[("test/Class", "probe", "()I")], target)
+
+    def test_is_assignable_from(self):
+        first = self.jni.class_handle("test/A")
+        second = self.jni.class_handle("test/B")
+        root = self.jni.class_handle("java/lang/Object")
+        self.assertEqual(self.call("IsAssignableFrom", first, first), 1)
+        self.assertEqual(self.call("IsAssignableFrom", first, root), 1)
+        with self.assertRaisesRegex(ExecutionError, "class hierarchy"):
+            self.call("IsAssignableFrom", first, second)
 
     def test_jvalue_float_and_double_return_register(self):
         cls = self.jni.class_handle("test/Class")
