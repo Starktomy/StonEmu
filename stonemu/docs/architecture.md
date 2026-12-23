@@ -183,8 +183,8 @@ vreg 匹配/替换、来源说明）。hook 在计划调用显式给出 `activat
 `Dl_info` 并记录 `dladdr` 替代；这不是完整 Android linker 语义。
 环境可用 `model_libraries` 将 soname 映射到已建模符号列表，形成无真实 ELF 的模型库句柄；
 `dlsym` 对模型库句柄只返回该库声明的符号，未声明符号仍是 `dlsym-missing`。内建的
-`libandroid.so` 支持最小 `ALooper_*`、`ASensor*` 模型，绑定 APK 后提供 `AAsset*`。
-真实的 `libandroid.so` 需要[显式加载](android-platform.md)。环境的 `data_symbol_models`
+`libandroid.so` [按需加载](android-platform.md#libandroidso-与框架依赖)，保留 `ALooper_*`、`ASensor*`
+模型，绑定 APK 后提供 `AAsset*`。环境的 `data_symbol_models`
 可按符号名声明缺失强数据符号的大小和适用镜像。重定位时仅对未解析的对象符号分配
 零填充存储并记录 `data-symbol-model`。每项最多 1 MiB，总计最多 16 MiB。
 

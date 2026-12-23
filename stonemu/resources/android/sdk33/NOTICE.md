@@ -24,8 +24,8 @@ The following files were supplied from `/system/lib64` on an Android 13
 - `libactivitymanager_aidl.so`
 - `libutils.so`
 
-The bundled `libandroid.so` uses `libactivitymanager_aidl.so` and `libutils.so`
-during initialization. StonEMU supplies five zero-filled placeholders for
+The bundled `libandroid.so` loads on demand and uses `libactivitymanager_aidl.so`
+and `libutils.so` during initialization. StonEMU supplies five zero-filled placeholders for
 data symbols from other framework libraries. See
 [Android platform limitations](../../../docs/android-platform.md).
 

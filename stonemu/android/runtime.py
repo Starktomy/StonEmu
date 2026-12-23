@@ -75,29 +75,8 @@ class Android(SyscallHandler):
         self.offline_network = self.env.get("offline_network", False)
         if type(self.offline_network) is not bool:
             raise ArtifactError("offline_network must be boolean")
-        data_symbols = self.env.get("data_symbol_models", {})
-        if not isinstance(data_symbols, dict) or len(data_symbols) > 4096:
-            raise ArtifactError("data_symbol_models must be a bounded dictionary")
         self.data_symbol_models = {}
-        total_size = 0
-        for name, spec in data_symbols.items():
-            if not isinstance(name, str) or not name or "\0" in name or len(name) > 1024:
-                raise ArtifactError("data_symbol_models keys must be bounded NUL-free names")
-            if (not isinstance(spec, dict) or "size" not in spec or
-                    not set(spec) <= {"size", "image", "provider", "source"}):
-                raise ArtifactError("data symbol model needs size and optional image/provider/source: " + name)
-            size = integer(spec["size"], "data symbol model size", maximum=1 << 20)
-            if not 1 <= size <= 1 << 20:
-                raise ArtifactError("data symbol model size must be 1..1048576: " + name)
-            total_size += size
-            if total_size > 16 * 1024 * 1024:
-                raise ArtifactError("data symbol models exceed 16 MiB")
-            for key in ("image", "provider", "source"):
-                if key in spec and (not isinstance(spec[key], str) or not spec[key].strip() or len(spec[key]) > 1024):
-                    raise ArtifactError("data symbol model " + key + " must be a bounded nonempty string: " + name)
-            self.data_symbol_models[name] = {
-                "size": size, "image": spec.get("image"),
-                "provider": spec.get("provider"), "source": spec.get("source")}
+        self.install_data_symbol_models(self.env.get("data_symbol_models", {}))
         self._data_symbol_addresses = {}
         self.auxv = {integer(k, "auxv key"): integer(v, "auxv value") for k, v in self.env.get("auxv", {}).items()}
         self.clocks = {integer(k, "clock id"): integer(v, "clock nanoseconds", maximum=(1 << 63) - 1)
@@ -382,6 +361,32 @@ class Android(SyscallHandler):
         if name not in self.symbols:
             self.symbols[name] = self.m.stub(name, self.functions[name], provenance="explicit Android ABI model")
         return self.symbols[name]
+
+    def install_data_symbol_models(self, data_symbols):
+        """Validate initial and late-loaded models before publishing any new bindings."""
+        if not isinstance(data_symbols, dict) or len(self.data_symbol_models) + len(data_symbols) > 4096:
+            raise ArtifactError("data_symbol_models must be a bounded dictionary")
+        additions = {}
+        total_size = sum(row["size"] for row in self.data_symbol_models.values())
+        for name, spec in data_symbols.items():
+            if not isinstance(name, str) or not name or "\0" in name or len(name) > 1024:
+                raise ArtifactError("data_symbol_models keys must be bounded NUL-free names")
+            if (not isinstance(spec, dict) or "size" not in spec or
+                    not set(spec) <= {"size", "image", "provider", "source"}):
+                raise ArtifactError("data symbol model needs size and optional image/provider/source: " + name)
+            size = integer(spec["size"], "data symbol model size", maximum=1 << 20)
+            if not 1 <= size <= 1 << 20:
+                raise ArtifactError("data symbol model size must be 1..1048576: " + name)
+            total_size += size
+            if total_size > 16 * 1024 * 1024:
+                raise ArtifactError("data symbol models exceed 16 MiB")
+            for key in ("image", "provider", "source"):
+                if key in spec and (not isinstance(spec[key], str) or not spec[key].strip() or len(spec[key]) > 1024):
+                    raise ArtifactError("data symbol model " + key + " must be a bounded nonempty string: " + name)
+            additions[name] = {
+                "size": size, "image": spec.get("image"),
+                "provider": spec.get("provider"), "source": spec.get("source")}
+        self.data_symbol_models.update(additions)
 
     def data_symbol(self, name, image_key=None):
         spec = self.data_symbol_models[name]

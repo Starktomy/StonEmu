@@ -236,10 +236,11 @@ class Workspace:
         if self.packages:
             from .android.assets import Assets
             android.assets = Assets(android, self.packages)
-            android.assets.install()
+            catalog = (self.platform or {}).get("dynamic", {}).get("libraries", [])
+            android.assets.install(sdk_libandroid=any(
+                item["soname"] == "libandroid.so" and item.get("auto_load", True) for item in catalog))
             if self.platform and "libandroid.so" in self.platform["libraries"]:
-                android.runtime_import_overrides = android.runtime_import_overrides.union(
-                    android.model_libraries.get("libandroid.so", ()))
+                android.runtime_import_overrides = android.runtime_import_overrides.union(android.assets.symbols)
         loader = Loader(machine, android)
         android.loader = loader
         with machine.batch_updates():
@@ -262,7 +263,8 @@ class Workspace:
                              mode=row.get("mode", 0o100644))
             if self.packages and row["path"] in self.packages.archives:
                 android.files[row["path"]].update(readonly=True, mode=0o100444)
-        mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf)
+        mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf,
+                      sdk_data_models="data_symbol_models" not in settings)
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)

@@ -10,16 +10,19 @@ class Assets:
         self.manager = 0
         self.size = 0
 
-    def install(self):
+    def install(self, *, sdk_libandroid=False):
         a = self.android
         symbols = {"AAssetManager_fromJava": self.from_java, "AAssetManager_open": self.open,
                    "AAsset_close": self.close, "AAsset_read": self.read, "AAsset_getBuffer": self.buffer}
         for suffix in ("", "64"):
             symbols.update({"AAsset_getLength" + suffix: self.length, "AAsset_seek" + suffix: self.seek,
                             "AAsset_getRemainingLength" + suffix: self.remaining})
+        self.symbols = frozenset(symbols)
         for name, fn in symbols.items():
             a._sub(name, fn)
-        if "libandroid.so" not in self.apk.libraries:
+        # A synthetic library handle would shadow a later SDK dlopen.
+        if "libandroid.so" not in self.apk.libraries and (
+                not sdk_libandroid or "libandroid.so" in a.model_libraries):
             a.model_libraries["libandroid.so"] = a.model_libraries.get("libandroid.so", frozenset()).union(symbols)
 
     def from_java(self, m):

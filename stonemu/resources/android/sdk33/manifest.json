@@ -91,8 +91,7 @@
       "soname": "libandroid.so",
       "file": "lib64/libandroid.so",
       "sha256": "9739faf8d8d8bf1890e416c12568df81b97ed4d5f68147e9dac9e6539a433ba7",
-      "size": 186368,
-      "auto_load": false
+      "size": 186368
     },
     {
       "soname": "libactivitymanager_aidl.so",

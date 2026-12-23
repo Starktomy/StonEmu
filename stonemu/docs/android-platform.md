@@ -21,13 +21,34 @@ SDK `lib64/` 还提供 `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、
 以及 `sqlite3_libversion()` 返回 `3.32.2`。缺失的框架库会列在 `loader.missing_dependencies`
 中。调用未解析函数时执行停止。当前没有 GPU 驱动，也未验证完整的数据库读写。
 
-SDK 清单将 `libandroid.so` 标为 `auto_load: false`。未提供同名镜像时，静态导入和
-`dlopen` 默认使用 StonEMU 的 `ALooper_*`、`ASensor*` 模型，绑定 APK 后还提供 `AAsset*`。
-加载真实 `libandroid.so` 时，SDK 按需补齐 `libactivitymanager_aidl.so` 和 `libutils.so`，
+## libandroid.so 与框架依赖
+
+新工作区通过 `DT_NEEDED` 或首次 `dlopen` 按需加载真实 `libandroid.so`。
+没有依赖或调用时不会预载。StonEMU 继续提供 `ALooper_*`、`ASensor*` 模型，
+绑定 APK 后还提供 `AAsset*`。SDK 按需补齐 `libactivitymanager_aidl.so` 和 `libutils.so`，
 分别提供 `android::ActivityManager` 和 `android::String16` 的构造函数。
 平台仅为 SONAME 和 SHA256 匹配的 SDK 镜像启用数据模型。默认环境下，仍有 5 个缺失的
 强数据符号使用零填充存储，报告中会记录 `data-symbol-model`。读取这些值可能改变程序分支。
 构造函数执行成功不代表 Binder 服务、传感器或其他 Android 框架功能可用。
+
+| 符号 | 已验证的提供方 | 使用范围 |
+|---|---|---|
+| `xmlFree` | `libxml2.so` | 指向 XML 释放函数的全局变量。使用前需确认函数指针有效 |
+| `Region::INVALID_REGION` | `libui.so`，本次 Android 13 构建的 `libinput.so` 也有导出 | 图形区域对象，依赖对应构建的对象布局 |
+| `IThermalStatusListener::descriptor` | `libpowermanager.so` | 热状态监听的 Binder 接口描述符，本次构建还需要 `android.hardware.power-V3-cpp.so` |
+| `LayerMetadata` 虚表 | `libgui.so` | 需要匹配的图形依赖与可调用的虚函数 |
+| `gAssetManagerOffsets` | `libandroid_runtime.so` | 仍需 Android 运行时设置 JNI 字段，APK 资源读取优先使用 StonEMU 的 `AAsset*` 模型 |
+
+如需验证前三项，可使用同一系统构建的四个可选库。在 PowerShell 中将 `$libs` 指向本地库目录，
+下面的命令只影响新建的测试工作区。检查 `substitutions` 里的 `data-symbol-model` 记录，
+本次验证仅剩虚表和资源管理器偏移两项。新增的库也可能有未解析的函数，需按实际调用路径验证。
+
+```powershell
+py -3.10 -m stonemu init workspace/framework-check --so stonemu/resources/android/sdk33/lib64/libandroid.so `
+  --dependency "$libs/libxml2.so" --dependency "$libs/libinput.so" `
+  --dependency "$libs/libpowermanager.so" --dependency "$libs/android.hardware.power-V3-cpp.so"
+py -3.10 -m stonemu boot workspace/framework-check --constructors --timer-1ms
+```
 
 旧工作区仍使用创建时的库清单和哈希。包内保留上一版平台配置以支持重放。
 要使用新增库和属性，请从原始输入创建新工作区。

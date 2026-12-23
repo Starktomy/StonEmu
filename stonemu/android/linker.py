@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ..errors import ArtifactError, ExecutionError
 from ..runtime import ANDROID_API33_SDK, _platform
-from ..runtime.platform import platform_overrides, select_libraries
+from ..runtime.platform import platform_data_models, platform_overrides, select_libraries
 from ..runtime_patches import apply_library_patches
 
 # Keep 0xD1FF for global lookup and 0xD200 onward for modeled libraries.
@@ -12,9 +12,10 @@ IMAGE_INDEX = {handle: index for index, handle in enumerate(IMAGE_HANDLES)}
 
 
 class AndroidLinker:
-    def __init__(self, android, catalog, assets=None, *, strict_elf=False):
+    def __init__(self, android, catalog, assets=None, *, strict_elf=False, sdk_data_models=True):
         self.android = android
         self.strict_elf = strict_elf
+        self.sdk_data_models = sdk_data_models
         self.catalog = catalog
         self.packages = assets.apk if assets else None
         self.pending = []
@@ -68,8 +69,15 @@ class AndroidLinker:
         if not extra:
             raise ArtifactError("empty dynamic load")
         overrides = set(platform_overrides(profile, new, a.env.get("single_thread")))
+        if self.packages and "libandroid.so" in new:
+            overrides.update(a.assets.symbols)
         if not overrides.issubset(a.functions):
             raise ArtifactError("unmodeled SDK dynamic override")
+        if new and self.sdk_data_models:
+            # Late images are keyed by SONAME. Install their data before relocation.
+            models = platform_data_models(profile, {name: name for name in new}, matched)
+            if models:
+                a.install_data_symbol_models(models)
         a.runtime_import_overrides = loader.runtime_first = loader.runtime_first.union(overrides)
         items = []
         for key, source, elf in extra:

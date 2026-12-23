@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import struct
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import zipfile
 
 from stonemu.android.jni import Jni
+from stonemu.batch import timer_period
 from stonemu.cli import main
 from stonemu.errors import ArtifactError, ExecutionError
 from stonemu.snapshot import RuntimeCheckpoint
@@ -73,14 +75,31 @@ class ApkTests(unittest.TestCase):
         with zipfile.ZipFile(self.base, "a") as z:
             z.writestr("lib/arm64-v8a/libasset.so", raw)
         create(self.work, apk=self.base, library="libasset.so")
-        m, android, loader = Workspace(self.work).build()
-        loader.initialize("primary")
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work).build()
+            loader.initialize("primary")
+        self.assertTrue(loader.images["libandroid.so"].initialized)
         got = loader.images["primary"].base + at["got"]
         self.assertEqual(m.rq(got), android.resolve("AAssetManager_open"))
         handle = m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
         for symbol in ("AAssetManager_open", "ALooper_prepare"):
             self.assertEqual(m.call(android.resolve("dlsym"), [handle, m.alloc(symbol.encode() + b"\0")]),
                              android.resolve(symbol))
+
+    def test_apk_assets_do_not_shadow_cold_libandroid_dlopen(self):
+        create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work).build()
+            loader.initialize("primary")
+            self.assertNotIn("libandroid.so", loader.images)
+            handle = m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
+        self.assertTrue(loader.images["libandroid.so"].initialized)
+        android.jni = jni = Jni(m)
+        def lookup(name):
+            return m.call(android.resolve("dlsym"), [handle, m.alloc(name.encode() + b"\0")])
+        manager = m.call(lookup("AAssetManager_fromJava"), [jni.env, jni.object("android/content/res/AssetManager")])
+        asset = m.call(lookup("AAssetManager_open"), [manager, m.alloc(b"data/a\0"), 2])
+        self.assertEqual(m.call(lookup("AAsset_getLength64"), [asset]), 7)
 
     def test_jni_assets(self):
         create(self.work, apk=self.base, splits=[self.split], library="libmain.so")

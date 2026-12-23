@@ -22,6 +22,13 @@ def platform_overrides(profile, libraries, single_thread):
     return names
 
 
+def platform_data_models(profile, keys, matched):
+    """Bind SDK placeholders to verified image keys only when the provider is absent."""
+    return {name: dict(spec, image=keys[spec["image"]])
+            for name, spec in profile["environment"].get("data_symbol_models", {}).items()
+            if spec["image"] in keys and spec.get("provider") not in matched}
+
+
 def resolve_runtime(name, loaded, packages=None):
     """Return only missing DT_NEEDED libraries, in stable SDK manifest order."""
     pending = [dep for _, _, elf in loaded for dep in elf.needed]
@@ -50,9 +57,7 @@ def resolve_runtime(name, loaded, packages=None):
     # including an explicitly supplied copy under a different workspace key.
     keys = {elf.soname: key for key, _, elf in loaded + extra if matched.get(elf.soname) == elf.sha256}
     if "data_symbol_models" in env:
-        env["data_symbol_models"] = {
-            name: dict(spec, image=keys[spec["image"]])
-            for name, spec in env["data_symbol_models"].items() if spec["image"] in keys}
+        env["data_symbol_models"] = platform_data_models(platform, keys, matched)
     platform["overrides"] = {dep: symbols for dep, symbols in platform["overrides"].items() if dep in matched}
     platform["runtime_library_patches"] = [
         row for row in platform["runtime_library_patches"] if row["soname"] in matched]
@@ -157,7 +162,7 @@ def environment_for(profile, environment):
     return env
 
 
-def mount_runtime(profile, android, images, *, strict_elf=False):
+def mount_runtime(profile, android, images, *, strict_elf=False, sdk_data_models=True):
     if profile is None:
         return
     from ..android.resolver import AndroidResolver
@@ -166,7 +171,7 @@ def mount_runtime(profile, android, images, *, strict_elf=False):
     if "dynamic" in profile:
         from ..android.linker import AndroidLinker
         android.linker = AndroidLinker(android, profile["dynamic"], getattr(android, "assets", None),
-                                       strict_elf=strict_elf)
+                                       strict_elf=strict_elf, sdk_data_models=sdk_data_models)
     mount_properties(android)
     if "_tzbytes" in profile:
         for path in ("/" + TZDATA, "/system/usr/share/zoneinfo/tzdata"):

@@ -19,8 +19,7 @@ class RuntimeBundleTests(unittest.TestCase):
         self.assertEqual(document["api_level"], 33)
         self.assertEqual(document["abi"], "arm64-v8a")
         self.assertEqual({item["soname"] for item in document["libraries"]}, EXPECTED)
-        self.assertEqual([row["soname"] for row in document["libraries"] if not row.get("auto_load", True)],
-                         ["libandroid.so"])
+        self.assertTrue(all(row.get("auto_load", True) for row in document["libraries"]))
         paths = library_paths()
         self.assertEqual(set(paths), EXPECTED)
         for soname, path in paths.items():

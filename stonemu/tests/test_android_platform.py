@@ -75,14 +75,20 @@ class AndroidPlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
             Workspace(self.work)
 
-    def test_libandroid_defaults_to_models_for_startup_and_dlopen(self):
+    def test_libandroid_auto_loads_with_real_dependencies_and_platform_overrides(self):
         raw, at = elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])
         self.source.write_bytes(raw)
         doc = create(self.work, self.source)
-        self.assertEqual(doc["runtime"]["auto_dependencies"], [])
-        m, android, loader = Workspace(self.work).build()
-        loader.initialize("primary")
-        self.assertFalse(android.data_symbol_models)
+        auto = doc["runtime"]["auto_dependencies"]
+        self.assertTrue({"libandroid.so", "libutils.so", "libactivitymanager_aidl.so"} <= set(auto))
+        self.assertNotIn("libsqlite.so", auto)
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work, strict_elf=True).build()
+            loader.initialize("primary")
+        self.assertTrue(all(image.initialized for image in loader.images.values()))
+        self.assertEqual(sum(r["image"] == "libandroid.so" for r in loader.initialization_reports), 5)
+        self.assertEqual(len(android.data_symbol_models), 5)
+        self.assertNotIn("_ZN7android12IUidObserver10descriptorE", android.data_symbol_models)
         got = loader.images["primary"].base + at["got"]
         self.assertEqual(m.rq(got), android.resolve("ALooper_prepare"))
         self.assertTrue(m.call(m.rq(got), [1]))
@@ -90,7 +96,8 @@ class AndroidPlatformTests(unittest.TestCase):
         self.assertTrue(handle)
         addr = m.call(android.resolve("dlsym"), [handle, m.alloc(b"ALooper_prepare\0")])
         self.assertEqual(addr, m.rq(got))
-        self.assertNotIn("libandroid.so", loader.images)
+        self.assertEqual(loader.images["libandroid.so"].references, 1)
+        self.assertEqual(len(loader.images), len(auto) + 1)
 
     def test_libandroid_platform_models_do_not_apply_to_another_build(self):
         self.source.write_bytes(elf_image(needed=["libandroid.so"])[0])

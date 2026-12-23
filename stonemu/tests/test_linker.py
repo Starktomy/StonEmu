@@ -54,6 +54,37 @@ class DynamicLinkerTests(unittest.TestCase):
             self.assertNotIn("libz.so", loader._symbol_index)
             self.assertNotIn("/system/lib64/libz.so", self.a.files)
 
+    def test_cold_libandroid_load_and_checkpoint(self):
+        self.build()
+        m, loader = self.m, self.loader
+        path = m.alloc(b"libandroid.so\0")
+        self.assertEqual(m.call(self.open, [path, 6]), 0)
+        self.assertEqual(list(loader.images), ["primary"])
+        self.assertFalse(self.a.data_symbol_models)
+        before = RuntimeCheckpoint(loader)
+        handle = m.call(self.open, [path, 2])
+        self.assertTrue(handle)
+        for name in ("libandroid.so", "libutils.so", "libactivitymanager_aidl.so"):
+            self.assertTrue(loader.images[name].initialized)
+        self.assertEqual(len(self.a.data_symbol_models), 5)
+        self.assertEqual(sum(s["kind"] == "data-symbol-model" for s in m.substitutions), 5)
+        self.assertEqual(m.call(self.sym, [handle, m.alloc(b"ALooper_prepare\0")]),
+                         self.a.resolve("ALooper_prepare"))
+        count = len(loader.initialization_reports)
+        self.assertEqual(m.call(self.open, [path, 2]), handle)
+        self.assertEqual(len(loader.initialization_reports), count)
+        before.restore()
+        self.assertFalse(self.a.data_symbol_models)
+        self.assertNotIn("libandroid.so", loader.images)
+
+    def test_cold_libandroid_respects_explicit_data_model_opt_out(self):
+        self.so.write_bytes(elf_image()[0])
+        create(self.work, self.so)
+        m, android, _ = Workspace(self.work).build(environment={"data_symbol_models": {}})
+        with self.assertRaisesRegex(ExecutionError, "unresolved strong/data symbol"):
+            m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
+        self.assertFalse(android.data_symbol_models)
+
     def test_pthread_models_cover_libc_imports_and_can_be_disabled(self):
         names = ["pthread_create", "pthread_join", "pthread_detach"]
         raw, at = elf_image(needed=["libc.so"], imports=names)
