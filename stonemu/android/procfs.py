@@ -19,6 +19,9 @@ def _maps(android):
                 if -(seg.vaddr % 4096) <= delta < seg.memsz:
                     offset = max(0, seg.offset + delta)
                     break
+        elif label.startswith("ashmem:"):
+            shared = any(lo <= start < hi for lo, hi, _, _ in android.m.shared_views)
+            label = "/dev/ashmem/" + label[7:].rsplit("@", 1)[0]
         elif label.startswith("vfs-mmap:"):
             label = label[9:]
             for row in android.file_mmaps:

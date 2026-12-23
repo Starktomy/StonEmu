@@ -77,7 +77,7 @@ class RuntimeCheckpoint:
             vars(obj).clear()
             vars(obj).update(state)
         for region in m.regions:
-            m.backend.mem_map(region.address, region.size, region.permissions)
+            m.restore_region(region)
         for address, data in self._blocks:
             m.backend.mem_write(address, data)
         m.backend.context_restore(self._cpu)

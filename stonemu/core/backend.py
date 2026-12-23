@@ -24,6 +24,14 @@ class UnicornBackend(Backend):
     def mem_map(self, address, size, permissions):
         self.raw.mem_map(address, size, permissions)
 
+    def mem_map_shared(self, address, size, permissions, data, offset):
+        import ctypes
+        if not isinstance(data, bytearray) or offset < 0 or offset + size > len(data):
+            raise ValueError("shared mapping outside backing allocation")
+        # Machine keeps the fixed-size buffer alive until the last alias is unmapped.
+        ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(data, offset))
+        self.raw.mem_map_ptr(address, size, permissions, ptr)
+
     def mem_unmap(self, address, size):
         self.raw.mem_unmap(address, size)
 

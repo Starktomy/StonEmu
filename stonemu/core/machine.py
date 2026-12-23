@@ -72,6 +72,7 @@ class Machine:
         self.boundary_allocations = {}
         self.tail_target = None
         self.reservations = []
+        self.shared_views = []
         self.mmap_next = 0x500000000000
         self.mmap_limit = 0x600000000000
         self.tls_region = 0x730000000000
@@ -108,7 +109,7 @@ class Machine:
         self.write(self.thread + 0x10, struct.pack("<I", pid))
         self.write(self.thread + 0x14, struct.pack("<I", pid))
 
-    def map(self, address, size, permissions, label):
+    def map(self, address, size, permissions, label, *, shared=None, offset=0):
         if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or
                 address % PAGE or size % PAGE or address + size >= 1 << 64 or permissions & ~7):
             raise ArtifactError("invalid page mapping")
@@ -116,9 +117,33 @@ class Machine:
             raise ArtifactError("machine memory budget exceeded")
         if any(address < r.address + r.size and r.address < address + size for r in self.regions):
             raise ArtifactError(f"overlapping mapping: {label} @{address:#x}")
-        self.backend.mem_map(address, size, permissions)
+        if shared is None:
+            self.backend.mem_map(address, size, permissions)
+        else:
+            self.backend.mem_map_shared(address, size, permissions, shared, offset)
+            self.shared_views.append((address, address + size, shared, offset))
         self.regions.append(Region(address, size, permissions, label))
         self._region_index = None
+
+    def restore_region(self, region):
+        for start, end, data, offset in self.shared_views:
+            if start <= region.address and region.address + region.size <= end:
+                self.backend.mem_map_shared(region.address, region.size, region.permissions,
+                                            data, offset + region.address - start)
+                return
+        self.backend.mem_map(region.address, region.size, region.permissions)
+
+    def _remove_shared_views(self, address, end):
+        remaining = []
+        for start, stop, data, offset in self.shared_views:
+            if start >= end or stop <= address:
+                remaining.append((start, stop, data, offset))
+                continue
+            if start < address:
+                remaining.append((start, address, data, offset))
+            if stop > end:
+                remaining.append((end, stop, data, offset + end - start))
+        self.shared_views = remaining
 
     def _indexed_regions(self):
         if self._region_index is None:
@@ -231,6 +256,7 @@ class Machine:
             raise ExecutionError("machine memory budget exceeded by fixed mmap")
         for first, length in removed:
             self.backend.mem_unmap(first, length)
+        self._remove_shared_views(address, end)
         self.regions = sorted(updated, key=lambda r: r.address)
         self._region_index = None
         self.flush()
@@ -330,6 +356,7 @@ class Machine:
             unmapped.append((first, last - first))
         for first, length in unmapped:
             self.backend.mem_unmap(first, length)
+        self._remove_shared_views(address, end)
         self.regions = sorted(updated, key=lambda r: r.address)
         self._region_index = None
         self.flush()

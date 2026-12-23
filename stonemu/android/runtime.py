@@ -16,6 +16,8 @@ from ..io import integer
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
 from .vfs import MemoryVFS
+from .logcat import LOG_DEVICES, LOGD, Logcat
+from . import ashmem
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
@@ -163,6 +165,7 @@ class Android(SyscallHandler):
         self.jni = None
         self.loader = None
         self.linker = None
+        self.logcat = Logcat(self)
         self._real_free_address = 0
         self._alooper_handles = {}
         self._sensor_manager_handle = None
@@ -572,8 +575,8 @@ class Android(SyscallHandler):
             self._sub(name, lambda m: self._unlink(self._vfs_path(m, m.reg(0))))
         for name in ("sleep", "usleep"):
             self._sub(name, lambda m: 0)  # Explicit model: does not advance configured wall clock.
-        self._sub("__android_log_print", lambda m: 0)
-        self._sub("__android_log_write", lambda m: 0)
+        self._sub("__android_log_print", lambda m: self.logcat.native(m, formatted=True))
+        self._sub("__android_log_write", lambda m: self.logcat.native(m))
         # Explicit minimal libandroid.so ALooper/ASensor surface. Symbol resolution is
         # required by imported modules; behavior is a model, not a SensorService.
         self._sub("ALooper_prepare", self._alooper_prepare)
@@ -916,6 +919,8 @@ class Android(SyscallHandler):
                                 "inode": self.inodes.get(path, 0)}
         elif flags & 0x40 and flags & 0x80:
             return self.error(17)
+        if file.get("socket"):
+            return self.error(6)
         if file.get("readonly") and flags & (3 | 0x200):
             return self.error(13)
         if flags & 0x200 and not file.get("device"):
@@ -933,6 +938,8 @@ class Android(SyscallHandler):
         if size > 16 * 1024 * 1024:
             raise ExecutionError("VFS read budget")
         record = self.fds[fd]
+        if record.get("socket"):
+            return self.error(11)
         if "pipe" in record:
             if not record["read"]:
                 return self.error(9)
@@ -951,6 +958,17 @@ class Android(SyscallHandler):
             raise Unsupported("blocking pipe read would stall the single-thread harness")
         if record["flags"] & 3 == 1 or record.get("directory"):
             return self.error(21 if record.get("directory") else 9)
+        if "ashmem" in record["file"]:
+            area = record["file"]["ashmem"]
+            if not area["size"]:
+                return 0
+            if area["data"] is None:
+                return self.error(9)
+            n = min(size, max(0, area["size"] - record["position"]))
+            if n:
+                self.m.write(pointer, area["data"][record["position"]:record["position"] + n])
+                record["position"] += n
+            return n
         if record["file"].get("device"):
             data = self.vfs.resolver.read_device(self, record["file"]["device"], size)
             if data:
@@ -973,6 +991,10 @@ class Android(SyscallHandler):
         if fd not in self.fds:
             return self.error(9)
         record = self.fds[fd]
+        if record.get("socket"):
+            if not record.get("logd"):
+                return self.error(89)
+            return self.logcat.datagram(self.m.read(pointer, size))
         if "pipe" in record:
             if record["read"]:
                 return self.error(9)
@@ -990,6 +1012,10 @@ class Android(SyscallHandler):
         if not record["flags"] & 3:
             return self.error(9)
         if record["file"].get("device"):
+            if "ashmem" in record["file"]:
+                return self.error(22)
+            if record["file"]["device"] in LOG_DEVICES:
+                return self.logcat.append(LOG_DEVICES[record["path"]], self.m.read(pointer, size))
             return size
         content = record["file"]["content"]
         at = len(content) if record["flags"] & 0x400 else record["position"]
@@ -1459,6 +1485,14 @@ class Android(SyscallHandler):
         number = m.reg(0) if explicit else m.reg(8)
         args = [m.reg(i + (1 if explicit else 0)) for i in range(6)]
         m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
+        if number == 29:  # ioctl
+            record = self.fds.get(args[0])
+            if not record:
+                return -9
+            area = record.get("file", {}).get("ashmem")
+            if area is None:
+                return -25
+            return ashmem.ioctl(m, area, args[1] & 0xffffffff, args[2])
         if number == 48:  # AArch64 faccessat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
                 return -9  # Only AT_FDCWD is modeled.
@@ -1693,7 +1727,8 @@ class Android(SyscallHandler):
                 return -9
             if "pipe" in record:
                 return -29  # ESPIPE
-            if record.get("file", {}).get("device"):
+            area = record.get("file", {}).get("ashmem")
+            if area is None and record.get("file", {}).get("device"):
                 return 0
             if offset >= 1 << 63:
                 offset -= 1 << 64
@@ -1705,9 +1740,10 @@ class Android(SyscallHandler):
                 return -22
             if whence not in (0, 1, 2):
                 return -22
-            base = (0, record["position"], len(record["file"]["content"]))[whence]
+            length = area["size"] if area else len(record["file"]["content"])
+            base = (0, record["position"], length)[whence]
             position = base + offset
-            if not 0 <= position <= max(16 * 1024 * 1024, len(record["file"]["content"])):
+            if not 0 <= position <= max(16 * 1024 * 1024, length):
                 return -22
             record["position"], record["eof"] = position, False
             return position
@@ -1725,19 +1761,26 @@ class Android(SyscallHandler):
             return len(content)
         if number == 64:
             return self._write(*args[:3])
-        if number == 66:  # AArch64 writev, restricted to stdout/stderr diagnostics.
+        if number == 66:  # AArch64 writev
             fd, iov, count = args[:3]
-            if fd not in (1, 2):
+            record = self.fds.get(fd, {})
+            channel = LOG_DEVICES.get(record.get("file", {}).get("device"))
+            if fd not in (1, 2) and not record.get("logd") and channel is None:
                 return -9
             if count > 1024:
                 raise ExecutionError("writev iovec budget")
             total = 0
+            chunks = []
             for index in range(count):
                 base, size = struct.unpack("<QQ", m.read(iov + index * 16, 16))
                 if size > 16 * 1024 * 1024 - total:
                     raise ExecutionError("writev size budget")
-                m.read(base, size)
+                chunks.append(m.read(base, size))
                 total += size
+            if record.get("logd"):
+                return self.logcat.datagram(b"".join(chunks))
+            if channel is not None:
+                return self.logcat.append(channel, b"".join(chunks))
             m.event("target-output", fd=fd, bytes=total)
             return total
         if number == 57:
@@ -1818,18 +1861,32 @@ class Android(SyscallHandler):
                 self.sigmask = requested if how == 0 else self.sigmask | requested if how == 1 else self.sigmask & ~requested
             m.substitute("signal-mask", how=how, delivery="not modeled")
             return 0
-        if number == 198:  # AArch64 socket: no network, process IPC or logd transport is modeled.
+        if number == 198:  # Only an in-memory destination is available to logd sockets.
             domain, stype, protocol = args[0] & 0xFFFFFFFF, args[1], args[2] & 0xFFFFFFFF
-            if domain not in self.allowed_socket_domains:
+            local_log = bool(self.vfs.resolver and domain == 1 and stype & 15 == 2 and protocol == 0)
+            if not local_log and domain not in self.allowed_socket_domains:
                 m.substitute("socket-denied", domain=domain, type=hex(stype), result="-EACCES")
                 return -13
             fd = self.next_fd
             self.next_fd += 1
             self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
-                            "flags": 0, "position": 0, "eof": False, "error": 0}
+                            "flags": 2, "position": 0, "eof": False, "error": 0, "local_log": local_log,
+                            "file": {"content": b"", "mode": 0o140777, "mtime": self.now // 10**9}}
             m.substitute("socket-modeled", domain=domain, type=hex(stype), protocol=protocol, fd=fd,
-                         transport="no kernel delivery; explicit socket-domain model")
+                         transport="offline guest socket")
             return fd
+        if number == 203:  # connect(AF_UNIX, SOCK_DGRAM)
+            fd, address, size = args[:3]
+            record = self.fds.get(fd)
+            if not record or not record.get("socket"):
+                return -9
+            if not record.get("local_log") or not 3 <= size <= 110:
+                return -13
+            dest = m.read(address, size)
+            if dest[:2] != b"\x01\0" or dest[2:].partition(b"\0")[0] != LOGD.encode():
+                return -13
+            record["logd"] = True
+            return 0
         if number == 206:  # AArch64 sendto on explicitly modeled socket domains.
             fd, buffer, length, flags, address, address_length = args
             record = self.fds.get(fd)
@@ -1840,6 +1897,8 @@ class Android(SyscallHandler):
             m.read(buffer, length)
             if address != 0:
                 raise Unsupported("sendto with destination address is not modeled")
+            if record.get("local_log"):
+                return self._write(fd, buffer, length)
             m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
                          flags=flags, result=length)
             return length
@@ -1865,6 +1924,8 @@ class Android(SyscallHandler):
                 record = self.fds.get(fd)
                 if not record or record.get("directory") or record.get("socket") or "file" not in record:
                     return -9
+                if "ashmem" in record["file"]:
+                    return ashmem.mmap(self, record["file"]["ashmem"], length, prot, flags, offset)
                 if offset % 4096 or offset < 0 or flags & ~(0x1 | 0x2 | 0x10) or flags & 0x10:
                     raise Unsupported(f"VFS mmap flags {flags:#x} or non-page offset not modeled")
                 if prot & ~7:

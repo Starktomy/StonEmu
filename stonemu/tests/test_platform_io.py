@@ -1,9 +1,11 @@
 import struct
+import sys
 import tempfile
 from pathlib import Path
 import unittest
 
 from stonemu.workspace import create, Workspace
+from stonemu.batch import timer_period
 from stonemu.snapshot import RuntimeCheckpoint
 from .fixtures import elf_image
 
@@ -80,3 +82,63 @@ class PlatformIOTests(unittest.TestCase):
         start.restore()
         self.assertEqual(self.read("/dev/random"), data)
         self.assertIs(self.a.vfs.resolver.proc.android, self.a)
+
+    def test_ashmem_shared_writes_snapshot_close_and_unmap(self):
+        fd = self.a._open("/dev/ashmem", 2)
+        self.assertEqual(self.raw(29, fd, 0x41007701, self.m.alloc(b"demo\0")), 0)
+        self.assertEqual(self.raw(29, fd, 0x81007702, self.buf), 0)
+        self.assertEqual(self.m.cstr(self.buf), b"demo")
+        self.assertEqual(self.raw(29, fd, 0x40087703, 8192), 0)
+        self.assertEqual(self.raw(29, fd, 0x7704), 8192)
+        self.assertEqual(self.raw(29, fd, 0x40087705, 3), 0)
+        self.assertEqual(self.raw(29, fd, 0x40087705, 7), -22)
+        self.assertEqual(self.raw(222, 0, 4096, 5, 1, fd, 0), -13)
+        base = self.raw(222, 0, 8192, 3, 1, fd, 0)
+        other = self.raw(222, 0, 4096, 3, 1, fd, 4096)
+        self.assertGreater(base, 0)
+        self.assertGreater(other, base)
+        self.assertEqual(self.raw(29, fd, 0x40087703, 4096), -22)
+        pin = self.m.alloc(struct.pack("<II", 0, 4096))
+        self.assertEqual(self.raw(29, fd, 0x40087708, pin), 0)
+        self.assertEqual(self.raw(29, fd, 0x7709, pin), 0)
+        self.assertEqual(self.raw(29, fd, 0x40087707, pin), 0)
+        self.assertEqual(self.raw(29, fd, 0x7709, pin), 1)
+        self.m.map(0x100000, 4096, 5, "store-load")
+        self.m.write(0x100000, bytes.fromhex("010000f9400040f9c0035fd6"), force=True)
+        self.assertEqual(self.m.call(0x100000, [base + 4096, 123, other]), 123)
+        checkpoint = RuntimeCheckpoint(self.loader)
+        for n in (234, 345):
+            self.assertEqual(self.raw(57, fd), 0)
+            self.assertEqual(self.m.call(0x100000, [other, n, base + 4096]), n)
+            self.assertEqual(self.raw(215, base, 8192), 0)
+            self.assertEqual(self.m.rq(other), n)
+            checkpoint.restore()
+            self.assertEqual(self.m.rq(other), 123)
+            self.assertEqual(self.m.rq(base + 4096), 123)
+
+    def test_real_liblog_to_offline_logd(self):
+        so = self.work.root.parent / "demo.so"
+        raw, at = elf_image(needed=["liblog.so"], imports=["__android_log_write"])
+        so.write_bytes(raw)
+        work = so.parent / "log"
+        create(work, so)
+        with timer_period(sys.platform == "win32"):
+            m, a, loader = Workspace(work).build()
+            loader.initialize("primary")
+            self.assertEqual(loader.resolve("__android_log_write")[1], "liblog.so")
+            self.assertEqual(m.call(m.rq(loader.images["primary"].base + at["got"]),
+                                    [4, m.alloc(b"Test\0"), m.alloc(b"private-payload\0")]), 1)
+        row = a.logcat.records[-1]
+        self.assertEqual((row["priority"], row["tag"], row["message"]), (4, "Test", "private-payload"))
+        self.assertNotIn("private-payload", repr(m.events))
+
+    def test_log_device_and_socket_isolation(self):
+        fd = self.a._open("/dev/log/main", 1)
+        data = b"\x04demo\0record\0"
+        self.assertEqual(self.raw(64, fd, self.m.alloc(data), len(data)), len(data))
+        self.assertEqual(self.a.logcat.records[-1]["message"], "record")
+        self.assertEqual(self.raw(198, 2, 2, 0), -13)
+        sock = self.raw(198, 1, 2, 0)
+        dest = b"\1\0/dev/socket/other\0"
+        self.assertEqual(self.raw(203, sock, self.m.alloc(dest), len(dest)), -13)
+        self.assertEqual(self.raw(64, sock, self.m.alloc(data), len(data)), -89)

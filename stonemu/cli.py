@@ -95,6 +95,7 @@ def parser():
         run.add_argument("--java-model", type=Path, help="explicit declarative Java boundary spec for --jni")
         run.add_argument("--jni", action="store_true")
         run.add_argument("--trace", action="store_true", help="enable per-instruction Python hooks and recent-PC tracing (slower)")
+        run.add_argument("--logcat", action="store_true", help="include up to 256 guest log messages in the report")
         if name in ("native", "jni-call"):
             run.add_argument("--jobs", type=int, default=1, help="workers for independent --plan files")
             run.add_argument("--plan", type=Path, action="append", required=name == "jni-call",
@@ -210,6 +211,8 @@ def _prepare(args):
         report["report_schema"] = 2
     if "runtime" in work.doc:
         report["runtime"] = work.runtime
+    if args.logcat:
+        report["logcat"] = []
     java_model = None
     if args.java_model:
         from .android.javamodel import load_model
@@ -350,6 +353,8 @@ def _run_plan(args, session, plan_path):
 
 
 def _finish_report(report, machine, android, loader):
+    if "logcat" in report:
+        report["logcat"] = list(android.logcat.records)
     report["loader"] = loader.summary()
     report["constructors"] = loader.initialization_reports
     report["events"] = machine.events
