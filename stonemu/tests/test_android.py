@@ -920,6 +920,34 @@ class JniTests(unittest.TestCase):
         event = [row for row in self.m.events if row.get("kind") == "java-call"][-1]
         self.assertEqual(event["arguments"], [3, {"class": "java/lang/String", "text": "hello"}])
 
+    def test_java_model_stack_trace_configuration(self):
+        self.jni.load_model({
+            "schema": 1, "source": "custom stack frame",
+            "stack_trace": {"class": "test/Native", "method": "call", "file": "Native.java", "line": 42},
+            "objects": {}, "methods": [],
+        })
+        thread_cls = self.call("FindClass", self.m.alloc(b"java/lang/Thread\0"))
+        current = self.jni.method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", static=True)
+        thread = self.call("CallStaticObjectMethod", thread_cls, current)
+        stack_mid = self.jni.method("java/lang/Thread", "getStackTrace", "()[Ljava/lang/StackTraceElement;")
+        stack = self.call("CallObjectMethod", thread, stack_mid)
+        element = self.call("GetObjectArrayElement", stack, 0)
+        for method_name, desc, expected in (
+                ("getFileName", "()Ljava/lang/String;", "Native.java"),
+                ("getClassName", "()Ljava/lang/String;", "test/Native"),
+                ("getMethodName", "()Ljava/lang/String;", "call")):
+            mid = self.jni.method("java/lang/StackTraceElement", method_name, desc)
+            self.assertEqual(self.jni.text(self.call("CallObjectMethod", element, mid)), expected)
+        line_mid = self.jni.method("java/lang/StackTraceElement", "getLineNumber", "()I")
+        self.assertEqual(self.call("CallIntMethod", element, line_mid), 42)
+        for bad in (
+            {"schema": 1, "source": "bad", "stack_trace": {"class": "x", "method": "y"}, "methods": []},
+            {"schema": 1, "source": "bad", "stack_trace": {"class": "x", "method": "y", "file": "z", "line": True}, "methods": []},
+            {"schema": 1, "source": "bad", "stack_trace": {"class": "x", "method": "y", "file": "z", "extra": 1}, "methods": []},
+        ):
+            with self.assertRaises(ArtifactError):
+                self.jni.load_model(bad)
+
     def test_java_model_actions_fields_and_store(self):
         doc = {
             "schema": 1, "source": "synthetic actions",

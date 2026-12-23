@@ -47,8 +47,9 @@ def parser():
     extract = sub.add_parser("extract", help="extract discovered compact VM images to a new hash-indexed directory")
     extract.add_argument("artifact", type=Path)
     extract.add_argument("directory", type=Path)
-    verify = sub.add_parser("verify-artifacts", help="original-handler differential regression with exact known artifact identities")
+    verify = sub.add_parser("verify-artifacts", help="run an external artifact-regression plugin against a hash-bound workspace")
     verify.add_argument("workspace", type=Path)
+    verify.add_argument("--regression", type=Path, required=True, help="external Python plugin defining verify(workspace)")
     verify.add_argument("--report", type=Path)
     for name in ("native", "boot", "vm", "jni-call"):
         run = sub.add_parser(name, help={
@@ -375,8 +376,8 @@ def main(argv=None):
             emit({"ok": True, "modules": len(modules), "unsupported_candidates": len(rejected), "index": str(args.directory / "index.json")})
         elif args.command == "verify-artifacts":
             from .workspace import Workspace
-            from .verify_artifacts import verify
-            emit(verify(Workspace(args.workspace)), args.report)
+            from .verify import run_regression_plugin
+            emit(run_regression_plugin(Workspace(args.workspace), args.regression), args.report)
         elif args.command in ("native", "boot", "vm", "jni-call"):
             return run(args)
         elif args.command == "snapshot-import":

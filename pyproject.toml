@@ -17,4 +17,4 @@ stonemu = "stonemu.cli:main"
 packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.vm", "stonemu.tests"]
 
 [tool.setuptools.package-data]
-stonemu = ["adapters/*.json", "examples/*.json", "docs/*.md"]
+stonemu = ["examples/*.json", "docs/*.md"]

@@ -42,6 +42,9 @@ StonEMU 不执行 DEX/ART 字节码，也不把 App 的 Java 方法硬编码进�
   `java-classloader` 替代，不初始化 DEX。
 - 对象字段值支持 64 位整数/布尔、`{"type":"string","value":"..."}` 以及
   `{"type":"object","object":"..."}` 引用。
+- 顶层可选 `stack_trace` 对象设置 `{"class":"...","method":"...","file":"...","line":-2}`，
+  用于配置 `Thread.getStackTrace` 返回的合成单帧；未提供时使用通用默认帧
+  `synthetic/NativeEntry` / `invoke` / `NativeEntry.java` / `-2`。
 - 方法键是 `(class, name, signature, static)`，签名必须是合法 JNI 描述符。同一方法键
   只允许一条无条件方法，或若干带 `when` 条件的方法；多条无条件重复仍拒绝。动作类型：
   - `return_object`：返回命名对象（首次使用时创建并缓存）。

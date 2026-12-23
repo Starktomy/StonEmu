@@ -1,8 +1,9 @@
-"""Run the complete offline self-check; optionally require real artifact regression."""
+"""Run the complete offline self-check; optionally require an external artifact regression plugin."""
 from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 from pathlib import Path
 import unittest
 
@@ -11,11 +12,33 @@ from .errors import ResearchError
 from .io import write_json
 
 
+def load_regression_plugin(path):
+    path = Path(path)
+    if not path.is_file():
+        raise ResearchError("regression plugin not found: " + str(path))
+    spec = importlib.util.spec_from_file_location("stonemu_external_regression", path)
+    if spec is None or spec.loader is None:
+        raise ResearchError("cannot load regression plugin: " + str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    verify = getattr(module, "verify", None)
+    if not callable(verify):
+        raise ResearchError("regression plugin must define verify(workspace): " + str(path))
+    return verify
+
+
+def run_regression_plugin(workspace, regression_path):
+    return load_regression_plugin(regression_path)(workspace)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", type=Path, help="if supplied, matching known-artifact regression is required, never skipped")
+    parser.add_argument("--workspace", type=Path, help="workspace passed to an external regression plugin")
+    parser.add_argument("--regression", type=Path, help="external Python plugin defining verify(workspace)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
+    if bool(args.workspace) != bool(args.regression):
+        parser.error("--workspace and --regression must be supplied together")
     if args.report and args.report.exists():
         parser.error("report destination already exists")
     root = Path(__file__).resolve().parent
@@ -34,9 +57,9 @@ def main(argv=None):
     if args.workspace:
         try:
             from .workspace import Workspace
-            from .verify_artifacts import verify
-            result["artifact_regression"] = verify(Workspace(args.workspace))
-        except (ResearchError, OSError, ValueError) as error:
+            result["artifact_regression"] = run_regression_plugin(Workspace(args.workspace), args.regression)
+            result["regression_plugin"] = str(args.regression)
+        except Exception as error:
             result["ok"] = False
             result["artifact_regression"] = {"ok": False, "error": str(error)}
     emit(result, args.report)

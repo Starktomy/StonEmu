@@ -26,14 +26,14 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；不按�
 | `vm/module.py` | 已知格式 VM 容器、提取、符号/hash 关联和 expanded 候选 |
 | `vm/handlers.py` | 分发表候选、已确认表解码、字节签名及步长元数据 |
 | `vm/runner.py` | 在真实原生 handlers 间运行 VM；不克隆 Python opcode 语义 |
-| `profile.py` / `adapters/*.json` | 绑定 ELF 哈希的构建约定与来源 |
+| `profile.py` | 加载并校验外部提供的、绑定 ELF 哈希的构建适配文件 |
 | `snapshot.py` | 快照准备、恢复、capture API 和旧 manifest 转换 |
 | `workspace.py` | 便携工件 bundle、配置、哈希绑定 VFS 文件、独立构建机器 |
 | `probes.py` | 有界 PC 探针、输入 buffer、显式 VM 边界提供者 |
 | `runtime_hooks.py` | adapter 声明式冷启动边界：handler 字节签名、vreg 改写、分支归一、VFS 视图切换 |
 | `runtime_patches.py` | adapter 声明的按库 SHA256/精确字节校验的内存代码补丁与替代审计 |
 | `reversing.py` | 通用 ELF/AArch64 逆向：字符串、原生反汇编、xref、wildcard 扫描、构建差分、报告摘要 |
-| `verify_artifacts.py` | 按工作区回归数据执行原始 handler 整数/状态差分验证 |
+| `verify.py` | 通用离线自检与外部回归插件加载 |
 
 ## 四条运行路径
 

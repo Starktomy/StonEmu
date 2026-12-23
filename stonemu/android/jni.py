@@ -14,6 +14,8 @@ from ..errors import ArtifactError, ExecutionError, Unsupported
 from .formatting import Arguments
 
 MASK = (1 << 64) - 1
+DEFAULT_STACK_TRACE = {"class": "synthetic/NativeEntry", "method": "invoke",
+                       "file": "NativeEntry.java", "line": -2}
 BOXED_PRIMITIVES = {"Z": "java/lang/Boolean", "B": "java/lang/Byte", "C": "java/lang/Character",
                     "S": "java/lang/Short", "I": "java/lang/Integer", "J": "java/lang/Long",
                     "F": "java/lang/Float", "D": "java/lang/Double"}
@@ -117,6 +119,8 @@ class Jni:
         self.named_objects = {}
         self.object_specs = {}
         self.model_meta = None
+        self.stack_trace_spec = dict(DEFAULT_STACK_TRACE)
+        self.stack_trace = None
         self.pending_exception = 0
         self.table = machine.alloc(233 * 8)
         self.env = machine.alloc(struct.pack("<Q", self.table))
@@ -197,6 +201,13 @@ class Jni:
         """Install a validated declarative Java method boundary model."""
         from .javamodel import validate_model
         validate_model(document)
+        frame = document.get("stack_trace")
+        self.stack_trace_spec = (
+            {"class": frame["class"], "method": frame["method"],
+             "file": frame["file"], "line": frame.get("line", -2)}
+            if frame else dict(DEFAULT_STACK_TRACE)
+        )
+        self.stack_trace = None
         self.object_specs = dict(document.get("objects", {}))
         for item in document.get("static_fields", []):
             raw = item["value"]
@@ -331,12 +342,13 @@ class Jni:
 
         def thread_stack_trace(obj, args):
             if getattr(self, "stack_trace", None) is None:
+                spec = getattr(self, "stack_trace_spec", DEFAULT_STACK_TRACE)
                 element = self.object("java/lang/StackTraceElement")
                 self.objects[element]["fields"] = {
-                    "class_name": self.string("synthetic/NativeEntry"),
-                    "method_name": self.string("invoke"),
-                    "file_name": self.string("NativeEntry.java"),
-                    "line_number": -2,
+                    "class_name": self.string(spec["class"]),
+                    "method_name": self.string(spec["method"]),
+                    "file_name": self.string(spec["file"]),
+                    "line_number": spec["line"],
                 }
                 self.stack_trace = self.object_array([element])
             return self.stack_trace

@@ -67,7 +67,7 @@ Capstone 5.0.9。构建后端固定为本机已确认的 setuptools 82.0.1。
 py -3.10 -m pip install .
 py -3.10 -B -X utf8 -m stonemu doctor
 py -3.10 -B -X utf8 -m unittest discover -s stonemu/tests -t . -v
-py -3.10 -B -X utf8 -m stonemu.verify --workspace 'workspace/demo' --report 'verify-001.json'
+py -3.10 -B -X utf8 -m stonemu.verify --report 'verify-001.json'
 ```
 
 安装后也可以在任意目录使用 `stonemu doctor` / `python -m stonemu doctor`。
@@ -82,7 +82,8 @@ py -3.14 -B -X utf8 -m pip wheel . --no-deps --no-build-isolation --wheel-dir di
 上述无隔离构建命令要求该解释器已有 setuptools 82.0.1；没有时用普通
 `python -m pip wheel . --no-deps --wheel-dir dist` 建立隔离构建环境。
 运行 Unicorn 使用具备运行依赖的解释器，不代表 Python 3.14 已有这些依赖。
-`stonemu.verify` 的 `--workspace` 是可选的；提供时必须完成工件回归，不会把缺失工件记为跳过。
+`stonemu.verify` 默认运行通用单测和源码解析；`--workspace` 必须与 `--regression <plugin.py>`
+一起提供，外部插件需定义 `verify(workspace)` 并返回 JSON 可序列化结果。
 
 ## 1. 建立工件工作区
 
@@ -137,7 +138,8 @@ Java 层是显式声明式符号边界，不是 ART/DEX 执行器。`--java-mode
 `init` 时复制进新工作区并按 SHA256 校验；核心不内嵌应用类名。模型对象可声明
 `class`、`model: class_loader` 和字段（整数/布尔、字符串、引用其他命名对象）；方法按
 `class/name/signature/static` 绑定动作：`return_object`、`constant`、`string`、
-`field`、`store_fields`。未提供的方法不会返回猜测值，而是停止执行。
+`field`、`store_fields`。未提供的方法不会返回猜测值，而是停止执行。模型顶层可选
+`stack_trace` 对象用于配置 `Thread.getStackTrace` 的合成单帧，未提供时使用通用默认值。
 
 已注册的 JNI native 可通过 Python API `Jni.call_native(...)` 或 CLI `jni-call` 调用。
 `jni-call` 先执行构造函数和 `JNI_OnLoad`，再按计划逐项调用：
@@ -271,9 +273,9 @@ py -3.10 -m stonemu native 'workspace/build-a' --symbol exported_function `
 
 ## 验证边界
 
-`verify-artifacts` 对已绑定工作区运行确定性工件回归（检查项来自对应回归数据和适配）；
-执行的是目标 ELF 原始 ARM64 handlers 和显式输入边界，不是真机重新采集，也不是完整
-请求签名流程。
+`verify-artifacts <workspace> --regression <plugin.py>` 运行外部回归插件；插件可读取
+工作区和外部适配数据执行目标 ELF 原始 ARM64 handlers 的确定性验证。核心不内置目标特定
+回归，插件结果仍是显式输入边界，不是真机重新采集，也不是完整请求签名流程。
 
 通用测试覆盖 ELF 布局/基址、多库、APS2/RELR、TLS/IFUNC、非法访问、TB 刷新、
 printf FP、VFS 目录/目录类 syscall、JNI 字段/异常/声明式模型/`call_native`、延迟线程、
@@ -291,7 +293,7 @@ printf FP、VFS 目录/目录类 syscall、JNI 字段/异常/声明式模型/`ca
 而不重写核心”的架构能力。但**当前没有经过验证的跨版本能力**：
 
 - 只有一套真实目标 ELF 和一套设备依赖经过实测；没有第二套不同版本工件、配套 dump 或真实设备状态。
-- `adapters/` 下绑定哈希的 profile、函数字节签名和回归数据只对应各自 ELF；不能直接证明
+- 外部 profile/adapter 中绑定哈希的函数字节签名和回归数据只对应各自 ELF；不能直接证明
   对另一个版本有效。
 - 新版若改变分发表、VM 寄存器/调用约定、模块格式、依赖 ABI、JNI 行为或环境状态，
   必须按 [新版工件接入流程](stonemu/docs/new-build.md) 提供新适配、证据和回归，不能称为自动兼容。

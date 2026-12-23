@@ -131,6 +131,19 @@ class CliTests(unittest.TestCase):
             source.write_bytes(b"\x7fELF")
             self.command(["inspect", source], expected=1)
 
+    def test_external_regression_plugin_loader(self):
+        from stonemu.errors import ResearchError
+        from stonemu.verify import load_regression_plugin, run_regression_plugin
+        with tempfile.TemporaryDirectory(prefix="stonemu-reg-") as temp:
+            root = Path(temp)
+            plugin = root / "plugin.py"
+            plugin.write_text("def verify(workspace):\n    return {'ok': True, 'seen': workspace}\n", encoding="utf-8")
+            self.assertEqual(run_regression_plugin("demo", plugin), {"ok": True, "seen": "demo"})
+            bad = root / "bad.py"
+            bad.write_text("value = 1\n", encoding="utf-8")
+            with self.assertRaises(ResearchError):
+                load_regression_plugin(bad)
+
     def test_doctor(self):
         result = self.command(["doctor"])
         self.assertTrue(result["arm64_add"])

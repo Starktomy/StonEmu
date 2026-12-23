@@ -47,6 +47,20 @@ def validate_model(document):
         raise ArtifactError("Java model schema must be 1")
     if not isinstance(document.get("source"), str) or not document["source"].strip():
         raise ArtifactError("Java model needs a provenance source")
+    stack_trace = document.get("stack_trace")
+    if stack_trace is not None:
+        if not isinstance(stack_trace, dict):
+            raise ArtifactError("Java model stack_trace must be an object")
+        if not set(stack_trace) <= {"class", "method", "file", "line"}:
+            raise ArtifactError("invalid Java model stack_trace field")
+        for key in ("class", "method", "file"):
+            value = stack_trace.get(key)
+            if (not isinstance(value, str) or not value or len(value) > 1024 or
+                    any(c.isspace() for c in value)):
+                raise ArtifactError("Java model stack_trace needs bounded " + key)
+        line = stack_trace.get("line", -2)
+        if type(line) is not int or not -(1 << 31) <= line < (1 << 31):
+            raise ArtifactError("Java model stack_trace line out of range")
     # Local import avoids a module cycle with jni.py, which owns signature().
     from .jni import signature
 
