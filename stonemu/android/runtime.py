@@ -541,6 +541,7 @@ class Android(SyscallHandler):
         self._sub("__system_property_get", self._property)
         self._sub("__system_property_find", self._property_find)
         self._sub("__system_property_read", self._property_read)
+        self._sub("__system_property_read_callback", self._property_callback)
         self._sub("getenv", self._getenv)
         self._sub("secure_getenv", self._getenv)
         self._sub("open", lambda m: self._open(self._vfs_path(m, m.reg(0)), m.reg(1)))
@@ -726,6 +727,15 @@ class Android(SyscallHandler):
             m.write(value_out, value + b"\0")
         m.substitute("property-read", key=key, length=len(value))
         return len(value)
+
+    def _property_callback(self, m):
+        pi, callback, cookie = m.reg(0), m.reg(1), m.reg(2)
+        if pi not in self.prop_handles:
+            raise ExecutionError("property callback on unknown handle")
+        serial, = struct.unpack("<I", m.read(pi, 4))
+        for i, value in enumerate((cookie, pi + 96, pi + 4, serial)):
+            m.set_reg(i, value)
+        m.tail_call(callback)
 
     def _getenv(self, m):
         key = m.cstr(m.reg(0)).decode()
@@ -1038,7 +1048,7 @@ class Android(SyscallHandler):
         inode = file.get("inode", self.inodes.get(path, 0) if path is not None else 0)
         struct.pack_into("<Q", data, 8, inode)
         struct.pack_into("<II", data, 16, file["mode"], 1)
-        struct.pack_into("<II", data, 24, self.uid, self.uid)
+        struct.pack_into("<II", data, 24, file.get("uid", self.uid), file.get("gid", self.uid))
         struct.pack_into("<Q", data, 32, file.get("rdev", 0))
         struct.pack_into("<q", data, 48, len(file["content"]))
         struct.pack_into("<i", data, 56, 4096)
@@ -1680,6 +1690,18 @@ class Android(SyscallHandler):
                 return -22
             record["position"], record["eof"] = position, False
             return position
+        if number == 67:  # pread64 leaves the open description offset unchanged
+            fd, pointer, size, offset = args[:4]
+            entry = self.fds.get(fd)
+            if not entry or entry["flags"] & 3 == 1:
+                return -9
+            if "pipe" in entry or "file" not in entry:
+                return -29
+            if offset >= 1 << 63 or size > 16 * 1024 * 1024:
+                return -22
+            content = entry["file"]["content"][offset:offset + size]
+            m.write(pointer, content)
+            return len(content)
         if number == 64:
             return self._write(*args[:3])
         if number == 66:  # AArch64 writev, restricted to stdout/stderr diagnostics.
@@ -1827,6 +1849,8 @@ class Android(SyscallHandler):
                 if prot & ~7:
                     return -22
                 path = record.get("path")
+                if flags & 1 and prot & 2 and record["file"].get("readonly"):
+                    return -13
                 content = record["file"]["content"]
                 if offset + length > len(content):
                     return -22

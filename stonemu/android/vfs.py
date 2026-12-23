@@ -26,6 +26,11 @@ class MemoryVFS(VFSProvider):
         if self.resolver and path not in self.files:
             return self.resolver.link(path)
 
+    def add_system_file(self, path, data):
+        if path not in self.files:
+            self.add_file(path, data, mode=0o100444)
+            self.files[path].update(uid=0, gid=0, readonly=True)
+
     def add_file(self, path, content, *, mtime=None, mode=0o100644, inode=None):
         if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
             raise ArtifactError("VFS file path must be a bounded absolute string")

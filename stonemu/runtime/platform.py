@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..errors import ArtifactError
 from ..io import child_path, checked_bytes, digest, integer, parse_json, read_bytes, write_json
-from . import ANDROID_API33_MANIFEST, _platform, _validate_platform, _verified_elf, load_manifest
+from . import ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _validate_platform, _verified_elf, load_manifest
 
 DEFAULT_RUNTIME = "api33"
 RUNTIMES = (DEFAULT_RUNTIME, "none")
@@ -20,6 +20,8 @@ def resolve_runtime(name, loaded):
     path = ANDROID_API33_MANIFEST
     bundle = load_manifest(path)
     platform = _platform(path.parent, bundle)
+    platform["_tzbytes"] = _resource(path.parent, bundle.get("tzdata"), TZDATA)
+    platform["tzdata"] = bundle["tzdata"]
     available = {row["soname"]: row for row in bundle["libraries"]}
     provided = {elf.soname for _, _, elf in loaded}
     keys = {key for key, _, _ in loaded}
@@ -52,6 +54,10 @@ def save_runtime(root, profile):
     if profile is None:
         return {"name": "none"}
     path = Path(root) / "runtime.json"
+    target = path.parent / TZDATA
+    target.parent.mkdir(parents=True)
+    with target.open("xb") as stream:
+        stream.write(profile.pop("_tzbytes"))
     write_json(path, profile)
     data = read_bytes(path)
     return {"name": DEFAULT_RUNTIME, "api_level": profile["api_level"], "abi": profile["abi"],
@@ -73,6 +79,8 @@ def load_runtime(root, record, images):
             or record.get("auto_dependencies") != profile["auto_dependencies"]):
         raise ArtifactError("invalid workspace Android platform profile")
     _validate_platform(profile, profile["libraries"])
+    if "tzdata" in profile:
+        profile["_tzbytes"] = _resource(root, profile["tzdata"], TZDATA)
     actual = {(elf.soname, elf.sha256) for _, elf, _ in images}
     for soname, sha in profile["libraries"].items():
         if not isinstance(sha, str) or (soname, sha) not in actual:
@@ -109,17 +117,22 @@ def mount_runtime(profile, android, images):
     if profile is None:
         return
     from ..android.resolver import AndroidResolver
+    from ..android.properties import mount_properties
     android.vfs.resolver = AndroidResolver(android)
+    mount_properties(android)
+    if "_tzbytes" in profile:
+        for path in ("/" + TZDATA, "/system/usr/share/zoneinfo/tzdata"):
+            android.vfs.add_system_file(path, profile["_tzbytes"])
     # Explicit VFS files (including workspace artifacts) always win.
     if "/system/build.prop" not in android.files:
         data = "".join(f"{key}={android.props[key]}\n" for key in profile["build_properties"])
-        android.add_file("/system/build.prop", data.encode(), mode=0o100444)
+        android.vfs.add_system_file("/system/build.prop", data.encode())
     for key, elf, _ in images:
         if profile["libraries"].get(elf.soname) == elf.sha256:
             path = "/system/lib64/" + elf.soname
             android.loader.images[key].guest_path = path
             if path not in android.files:
-                android.add_file(path, elf.data, mode=0o100444)
+                android.vfs.add_system_file(path, elf.data)
 
 
 def combined_patches(profile, adapter):

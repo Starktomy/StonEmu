@@ -18,6 +18,15 @@ The libraries are the original StonEMU API 33 artifacts. StonEMU supplies
 `manifest.json` records paths, byte sizes, SHA256 digests and ELF SONAMEs.
 Workspace creation verifies selected resources. Run `stonemu doctor` to check the entire bundle.
 
+The IANA 2022a compiled time zone database is from
+[AOSP android-13.0.0_r1](https://android.googlesource.com/platform/system/timezone/+/android-13.0.0_r1/output_data/iana/tzdata).
+The accompanying [IANA notice](https://android.googlesource.com/platform/system/timezone/+/android-13.0.0_r1/output_data/iana/NOTICE) reads
+
+> With a few exceptions, all files in the tz code and data (including
+> this one) are in the public domain.  The exceptions are date.c,
+> newstrftime.3, and strftime.c, which contain material derived from BSD
+> and which use the BSD 3-clause license.
+
 These binaries originate from API 33 arm64-v8a runtime artifacts supplied for
 target emulation research. They remain subject to their upstream AOSP and
 third-party license/notice terms. Verify redistribution terms before publishing

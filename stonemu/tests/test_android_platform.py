@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -50,6 +51,27 @@ class AndroidPlatformTests(unittest.TestCase):
             self.assertEqual(machine.call(machine.rq(got + 32)), 33)
         for name, path in library_paths().items():
             self.assertEqual(android.files["/system/lib64/" + name]["content"], path.read_bytes())
+
+    def test_bionic_property_area_and_iana_timezone(self):
+        raw, at = elf_image(needed=["libc.so"], imports=["localtime_r"])
+        self.source.write_bytes(raw)
+        create(self.work, self.source)
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work).build(
+                environment={"properties": {"persist.sys.timezone": "Asia/Shanghai"}})
+            loader.initialize("primary")
+            out = m.alloc(128)
+            # Enter the actual bionic export to exercise the serialized property context.
+            get = loader.images["libc.so"].address("__system_property_get")
+            self.assertEqual(m.call(get, [m.alloc(b"persist.sys.timezone\0"), out]), 13)
+            self.assertEqual(m.cstr(out), b"Asia/Shanghai")
+            t = m.alloc(struct.pack("<q", 1704067200))
+            self.assertEqual(m.call(m.rq(loader.images["primary"].base + at["got"]), [t, out]), out)
+            self.assertEqual(struct.unpack("<6i", m.read(out, 24)), (0, 0, 8, 1, 0, 124))
+            self.assertEqual(android._open("/system/usr/share/zoneinfo/tzdata", 2), -1)
+        (self.work / "apex/com.android.tzdata/etc/tz/tzdata").write_bytes(b"bad")
+        with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+            Workspace(self.work)
 
     def test_explicit_soname_precedes_sdk_and_its_dependencies_are_resolved(self):
         self.source.write_bytes(elf_image(needed=["libc.so"], imports=["custom"])[0])

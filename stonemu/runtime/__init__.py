@@ -11,6 +11,7 @@ RUNTIME_ROOT = Path(__file__).resolve().parent.parent / "resources" / "android"
 ANDROID_API33_SDK = RUNTIME_ROOT / "sdk33"
 ANDROID_API33_DIR = ANDROID_API33_SDK / "lib64"
 ANDROID_API33_MANIFEST = ANDROID_API33_SDK / "manifest.json"
+TZDATA = "apex/com.android.tzdata/etc/tz/tzdata"
 
 
 def load_manifest(path=ANDROID_API33_MANIFEST):
@@ -116,6 +117,8 @@ def verify_bundle(path=ANDROID_API33_MANIFEST):
     if "platform" in document or "build_properties" in document or any(
             item["file"].startswith("lib64/") for item in document["libraries"]):
         _platform(root, document)
+        if "tzdata" in document:
+            _resource(root, document["tzdata"], TZDATA)
     for item in document["libraries"]:
         _verified_elf(root, item)
     return document

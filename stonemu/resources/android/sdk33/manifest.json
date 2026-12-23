@@ -4,8 +4,8 @@
   "abi": "arm64-v8a",
   "platform": {
     "file": "platform.json",
-    "sha256": "c471e86decc191839e943570ee9fa9fc9bcb9c83c2c4387ed8039723ef7e2b72",
-    "size": 4883
+    "sha256": "0b1ae74cc301a64e93d9d7477e96210064eae1b08c62c05ffc7f2394f03bcffc",
+    "size": 4920
   },
   "source": "API 33 arm64-v8a workspace artifacts; exact hashes are part of the runtime bundle contract",
   "libraries": [
@@ -56,5 +56,10 @@
     "file": "system/build.prop",
     "sha256": "65b9f5b7dfcff7d0347af3d5e0c8cb79c7f0c8b8d5fa47b286935914f0429c74",
     "size": 81
+  },
+  "tzdata": {
+    "file": "apex/com.android.tzdata/etc/tz/tzdata",
+    "sha256": "e59a68844f61767bf36d8ddadf9286f1f73306ed8db0eff1253968ebbd45854c",
+    "size": 481827
   }
 }

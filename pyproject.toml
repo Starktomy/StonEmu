@@ -18,4 +18,5 @@ packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.vm", "stonemu
 
 [tool.setuptools.package-data]
 stonemu = ["examples/*.json", "docs/*.md", "resources/android/sdk*/*.json", "resources/android/sdk*/*.md",
-           "resources/android/sdk*/lib64/*.so", "resources/android/sdk*/system/build.prop"]
+           "resources/android/sdk*/lib64/*.so", "resources/android/sdk*/system/build.prop",
+           "resources/android/sdk*/apex/com.android.tzdata/etc/tz/tzdata"]

@@ -19,6 +19,7 @@
       "7": 0
     },
     "properties": {
+      "persist.sys.timezone": "UTC",
       "libc.debug.malloc.options": "",
       "libc.debug.hooks.enable": "",
       "heapprofd.enable": ""
