@@ -14,6 +14,17 @@ class MemoryVFS(VFSProvider):
         self.files = {}
         self.directories = {"/"}
         self.inodes = {}
+        self.resolver = None
+
+    def lookup(self, path):
+        if path in self.files:
+            return self.files[path]
+        if self.resolver and path not in self.directories:
+            return self.resolver.resolve(path)
+
+    def readlink(self, path):
+        if self.resolver and path not in self.files:
+            return self.resolver.link(path)
 
     def add_file(self, path, content, *, mtime=None, mode=0o100644, inode=None):
         if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
@@ -54,17 +65,17 @@ class MemoryVFS(VFSProvider):
         return data
 
     def exists(self, path):
-        return path in self.files or path in self.directories
+        return self.is_dir(path) or self.is_file(path)
 
     def is_file(self, path):
-        return path in self.files
+        return self.lookup(path) is not None
 
     def is_dir(self, path):
         return path in self.directories
 
     def stat_info(self, path):
-        if path in self.files:
-            record = self.files[path]
+        record = self.lookup(path)
+        if record is not None:
             return {"kind": "file", "size": len(record["content"]), "mode": record["mode"],
                     "mtime": record["mtime"], "inode": record.get("inode", self.inodes.get(path, 0))}
         if path in self.directories:
@@ -77,6 +88,8 @@ class MemoryVFS(VFSProvider):
             return []
         children = {name for name in self.files if posixpath.dirname(name) == path} | {
             name for name in self.directories if name != "/" and posixpath.dirname(name) == path}
+        if self.resolver:
+            children.update(posixpath.join(path, name) for name in self.resolver.children(path))
         return [(posixpath.basename(name), name in self.directories) for name in sorted(children)]
 
     def mkdir(self, path):

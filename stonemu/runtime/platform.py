@@ -108,13 +108,16 @@ def environment_for(profile, environment):
 def mount_runtime(profile, android, images):
     if profile is None:
         return
+    from ..android.resolver import AndroidResolver
+    android.vfs.resolver = AndroidResolver(android)
     # Explicit VFS files (including workspace artifacts) always win.
     if "/system/build.prop" not in android.files:
         data = "".join(f"{key}={android.props[key]}\n" for key in profile["build_properties"])
         android.add_file("/system/build.prop", data.encode(), mode=0o100444)
-    for _, elf, _ in images:
+    for key, elf, _ in images:
         if profile["libraries"].get(elf.soname) == elf.sha256:
             path = "/system/lib64/" + elf.soname
+            android.loader.images[key].guest_path = path
             if path not in android.files:
                 android.add_file(path, elf.data, mode=0o100444)
 

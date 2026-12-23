@@ -553,7 +553,8 @@ class Android(SyscallHandler):
         self._sub("__read_chk", read_chk)
         self._sub("write", lambda m: self._write(m.reg(0), m.reg(1), m.reg(2)))
         self._sub("close", lambda m: self._close(m.reg(0)))
-        self._sub("access", lambda m: 0 if self._vfs_path(m, m.reg(0)) in self.files or self._vfs_path(m, m.reg(0)) in self.directories else self.error(2))
+        self._sub("access", lambda m: 0 if self.vfs.exists(self._vfs_path(m, m.reg(0))) else self.error(2))
+        self._sub("readlink", lambda m: self._readlink(self._vfs_path(m, m.reg(0)), m.reg(1), m.reg(2)))
         self._sub("stat", lambda m: self._stat(m.cstr(m.reg(0)).decode(), m.reg(1)))
         self._sub("fstat", lambda m: self._stat_record(self.fds[m.reg(0)]["file"], m.reg(1)) if m.reg(0) in self.fds else self.error(9))
         self._sub("fopen", self._fopen)
@@ -806,9 +807,26 @@ class Android(SyscallHandler):
             raise ExecutionError("invalid VFS path")
         return normalized
 
+    def _readlink(self, path, pointer, size):
+        if not size:
+            return self.error(22)
+        target = self.vfs.readlink(path)
+        if target is None:
+            return self.error(22 if self.vfs.exists(path) else 2)
+        data = target.encode()[:size]
+        self.m.write(pointer, data)
+        return len(data)
+
     def _directory_entries(self, path):
         result = [(".", 4), ("..", 4)]
-        result += [(name, 4 if is_dir else 8) for name, is_dir in self.vfs.list_children(path)]
+        for name, is_dir in self.vfs.list_children(path):
+            full = posixpath.join(path, name)
+            kind = 4 if is_dir else 8
+            if self.vfs.readlink(full) is not None:
+                kind = 10
+            elif self.vfs.resolver and full in self.vfs.resolver.devices and full not in self.files:
+                kind = 2
+            result.append((name, kind))
         return result
 
     def _getdents64(self, fd, pointer, size):
@@ -839,20 +857,17 @@ class Android(SyscallHandler):
         return len(output)
 
     def _stat_path(self, path, pointer):
-        if path in self.files:
-            return self._stat_record(self.files[path], pointer, path)
-        if path in self.directories:
-            return self._stat_record({"content": bytearray(), "mtime": self.now // 10**9,
-                                      "mode": 0o040755, "inode": self.inodes.get(path, 0)}, pointer, path)
-        return self.error(2)
+        return 0 if self._stat_raw(path, pointer) == 0 else self.error(2)
 
-    def _stat_raw(self, path, pointer):
-        if path in self.files:
-            record = self.files[path]
+    def _stat_raw(self, path, pointer, nofollow=False):
+        record = self.vfs.lookup(path)
+        target = self.vfs.readlink(path) if nofollow else None
+        if target is not None:
+            record = {"content": target.encode(), "mtime": self.now // 10**9, "mode": 0o120777}
         elif path in self.directories:
             record = {"content": bytearray(), "mtime": self.now // 10**9,
                       "mode": 0o040755, "inode": self.inodes.get(path, 0)}
-        else:
+        elif record is None:
             return -2
         self._stat_record(record, pointer, path)
         return 0
@@ -860,15 +875,17 @@ class Android(SyscallHandler):
     def _open(self, raw_path, flags):
         path = raw_path
         self._sync_file_mmaps(path=path)
-        if flags & ~(3 | 0x40 | 0x80 | 0x4000 | 0x8000 | 0x200 | 0x400 | 0x80000 | 0x20000) or flags & 3 == 3:
+        if flags & ~(3 | 0x40 | 0x80 | 0x4000 | 0x8000 | 0x200 | 0x400 | 0x800 | 0x80000 | 0x20000) or flags & 3 == 3:
             raise Unsupported(f"VFS open flags {flags:#x}")
+        if flags & 0x20000 and self.vfs.readlink(path) is not None:
+            return self.error(40)
         if flags & 0x4000:
             if flags & (0x40 | 0x80 | 0x200 | 0x400):
                 return self.error(22)
             if flags & 3:
                 return self.error(21)
             if path not in self.directories:
-                return self.error(20 if path in self.files else 2)
+                return self.error(20 if self.vfs.is_file(path) else 2)
             fd = self.next_fd
             self.next_fd += 1
             pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755,
@@ -878,22 +895,25 @@ class Android(SyscallHandler):
             return fd
         if path in self.directories:
             return self.error(21)  # EISDIR for a regular open.
-        if path not in self.files:
+        file = self.vfs.lookup(path)
+        if file is None:
             if not flags & 0x40:
                 return self.error(2)
             if posixpath.dirname(path) not in self.directories:
                 return self.error(2)
-            self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600,
+            file = self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600,
                                 "inode": self.inodes.get(path, 0)}
         elif flags & 0x40 and flags & 0x80:
             return self.error(17)
-        if flags & 0x200:
+        if file.get("readonly") and flags & (3 | 0x200):
+            return self.error(13)
+        if flags & 0x200 and not file.get("device"):
             if not flags & 3:
                 return self.error(22)
-            self.files[path]["content"] = b""
+            file["content"] = b""
         fd = self.next_fd
         self.next_fd += 1
-        self.fds[fd] = {"path": path, "file": self.files[path], "flags": flags, "position": 0, "eof": False, "error": 0}
+        self.fds[fd] = {"path": path, "file": file, "flags": flags, "position": 0, "eof": False, "error": 0}
         return fd
 
     def _read(self, fd, pointer, size):
@@ -920,6 +940,11 @@ class Android(SyscallHandler):
             raise Unsupported("blocking pipe read would stall the single-thread harness")
         if record["flags"] & 3 == 1 or record.get("directory"):
             return self.error(21 if record.get("directory") else 9)
+        if record["file"].get("device"):
+            data = self.vfs.resolver.read_device(self, record["file"]["device"], size)
+            if data:
+                self.m.write(pointer, data)
+            return len(data)
         content = record["file"]["content"]
         data = content[record["position"]:record["position"] + size]
         self.m.write(pointer, data)
@@ -953,6 +978,8 @@ class Android(SyscallHandler):
             return self.error(21)
         if not record["flags"] & 3:
             return self.error(9)
+        if record["file"].get("device"):
+            return size
         content = record["file"]["content"]
         at = len(content) if record["flags"] & 0x400 else record["position"]
         if at + size > 16 * 1024 * 1024:
@@ -1012,6 +1039,7 @@ class Android(SyscallHandler):
         struct.pack_into("<Q", data, 8, inode)
         struct.pack_into("<II", data, 16, file["mode"], 1)
         struct.pack_into("<II", data, 24, self.uid, self.uid)
+        struct.pack_into("<Q", data, 32, file.get("rdev", 0))
         struct.pack_into("<q", data, 48, len(file["content"]))
         struct.pack_into("<i", data, 56, 4096)
         struct.pack_into("<q", data, 64, (len(file["content"]) + 511) // 512)
@@ -1409,7 +1437,11 @@ class Android(SyscallHandler):
                 path = self._vfs_path(m, args[1])
             except ExecutionError:
                 return -14
-            return 0 if path in self.files or path in self.directories else -2
+            return 0 if self.vfs.exists(path) else -2
+        if number == 78:  # readlinkat
+            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
+                return -9
+            return self._readlink(self._vfs_path(m, args[1]), args[2], args[3])
         if number == 34:  # AArch64 mkdirat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
                 return -9
@@ -1452,7 +1484,7 @@ class Android(SyscallHandler):
                 path = self._vfs_path(m, args[1])
             except ExecutionError:
                 return -14
-            return self._stat_raw(path, args[2])
+            return self._stat_raw(path, args[2], bool(args[3] & 0x100))
         if number == 80:  # AArch64 fstat.
             if args[0] not in self.fds:
                 return -9
@@ -1630,6 +1662,8 @@ class Android(SyscallHandler):
                 return -9
             if "pipe" in record:
                 return -29  # ESPIPE
+            if record.get("file", {}).get("device"):
+                return 0
             if offset >= 1 << 63:
                 offset -= 1 << 64
             if record.get("directory"):
