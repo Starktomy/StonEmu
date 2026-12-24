@@ -236,6 +236,16 @@ namespace.vendor_only.visible = true
         self.assertEqual(work.packages.dex_paths(), ["/data/app/demo.art/base.apk", "/data/app/demo.art/feature.apk"])
         self.assertEqual(work.apk_metadata["package"], "demo.art")
         self.assertEqual(work.doc["environment"]["process_name"], "demo.art")
+        files = work.apk_metadata["data_dir"] + "/files"
+        self.assertIn(files, work.doc["environment"]["directories"])
+        m, _, _ = work.build(environment={"directories": []})
+        svc = 0x100000
+        m.map(svc, 4096, 5, "app-directory-svc")
+        m.write(svc, bytes.fromhex("010000d4c0035fd6"), force=True)
+        path = m.alloc((files + "/probe\0").encode())
+        fd = m.call(svc, (-100, path, 0x41, 0o600), registers={UC_ARM64_REG_X8: 56})
+        self.assertLess(fd, 100)
+        self.assertEqual(m.call(svc, (fd,), registers={UC_ARM64_REG_X8: 57}), 0)
         result = probe(self.work, query_only=True)
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["vm_options"][-1],

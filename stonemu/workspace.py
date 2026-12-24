@@ -62,6 +62,13 @@ def _validate_apk_metadata(raw):
     return raw
 
 
+def _apk_directories(metadata):
+    data = metadata["data_dir"]
+    native = metadata["native_library_dir"]
+    return [data, data + "/files", data + "/cache", data + "/shared_prefs",
+            posixpath.dirname(metadata["source_dir"]), posixpath.dirname(native), native, "/data/local/tmp"]
+
+
 def create(directory, so=None, *, dependencies=(), modules=(), handler_source=None, adapter=None,
            java_model=None, vfs_files=(), runtime=DEFAULT_RUNTIME, apk=None, library=None,
            splits=(), package_name="stonemu", environment=None, system_files=None, art_bundle=None):
@@ -157,16 +164,6 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
         manifest["apk_paths"] = list(packages.archives)
         manifest["environment"].update(package_code_path=manifest["apk_paths"][0], process_name=package_name,
                                        package_name=package_name)
-        manifest["environment"]["directories"] = [
-            f"/data/data/{package_name}",
-            f"/data/data/{package_name}/files",
-            f"/data/data/{package_name}/cache",
-            f"/data/data/{package_name}/shared_prefs",
-            f"/data/app/{package_name}",
-            f"/data/app/{package_name}/lib",
-            f"/data/app/{package_name}/lib/arm64",
-            "/data/local/tmp",
-        ]
         parsed = packages.manifest()
         app_meta = {
             "package": parsed.get("package") or package_name,
@@ -182,9 +179,13 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
             "metadata": parsed.get("metadata", {}),
         }
         manifest["apk_metadata"] = _validate_apk_metadata(app_meta)
+        manifest["environment"]["directories"] = _apk_directories(app_meta)
     if environment is not None:
         if not isinstance(environment, dict):
             raise ArtifactError("workspace environment must be an object")
+        if art_bundle is not None and packages and isinstance(environment.get("directories"), list):
+            environment = {**environment,
+                           "directories": manifest["environment"]["directories"] + environment["directories"]}
         manifest["environment"].update(environment)
     if art_bundle is not None:
         manifest["art_bundle"] = art_bundle
@@ -350,6 +351,11 @@ class Workspace:
             settings.setdefault("package_code_path", self.doc["apk_paths"][0])
         if self.apk_metadata is not None:
             settings = {**settings, "apk_metadata": self.apk_metadata}
+            directories = settings.get("directories", [])
+            if self.art is not None and self.packages and isinstance(directories, list) and all(
+                    self.apk_metadata[field] for field in ("data_dir", "native_library_dir", "source_dir")):
+                settings["directories"] = directories + [value for value in _apk_directories(self.apk_metadata)
+                                                          if value not in directories]
         machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports,
                           stack_size=settings.get("main_stack_size", 4 * 1024 * 1024),
                           max_memory=(1024 if self.art else 512) * 1024 * 1024)
