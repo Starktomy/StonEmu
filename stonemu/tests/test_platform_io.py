@@ -262,3 +262,35 @@ class PlatformIOTests(unittest.TestCase):
         dest = b"\1\0/dev/socket/other\0"
         self.assertEqual(self.raw(203, sock, self.m.alloc(dest), len(dest)), -13)
         self.assertEqual(self.raw(64, sock, self.m.alloc(data), len(data)), -89)
+
+    def test_socket_options_via_aarch64_syscall(self):
+        m = self.m
+        svc = 0x100000
+        m.map(svc, 4096, 5, "svc")
+        m.write(svc, bytes.fromhex("010000d4c0035fd6"), force=True)
+
+        def syscall(number, *args):
+            return m.call(svc, args, registers={UC_ARM64_REG_X8: number})
+
+        sock = syscall(198, 1, 2 | 0x80000, 0)
+        self.assertLess(sock, 100)
+        file = syscall(56, -100, m.alloc(b"/dev/null\0"), 0)
+        self.assertLess(file, 100)
+        length = m.alloc(4)
+        for option, value in ((3, 2), (4, 0), (38, 0), (39, 1)):
+            m.write(length, struct.pack("<i", 8))
+            m.write(self.buf, b"\xff" * 8)
+            self.assertEqual(syscall(209, sock, 1, option, self.buf, length), 0)
+            self.assertEqual(m.read(self.buf, 8), struct.pack("<I", value) + b"\xff" * 4)
+            self.assertEqual(m.read(length, 4), struct.pack("<i", 4))
+        m.write(length, struct.pack("<i", 2))
+        m.write(self.buf, b"\xff" * 4)
+        self.assertEqual(syscall(209, sock, 1, 3, self.buf, length), 0)
+        self.assertEqual(m.read(self.buf, 4), b"\x02\0\xff\xff")
+        self.assertEqual(syscall(209, file, 1, 3, self.buf, length), (-88) & MASK64)
+        self.assertEqual(syscall(209, -1, 1, 3, self.buf, length), (-9) & MASK64)
+        self.assertEqual(syscall(209, sock, 1, 99, self.buf, length), (-92) & MASK64)
+        self.assertEqual(syscall(209, sock, 1, 3, 0, length), (-14) & MASK64)
+        self.assertEqual(syscall(209, sock, 1, 3, self.buf, 0), (-14) & MASK64)
+        m.write(length, struct.pack("<i", -1))
+        self.assertEqual(syscall(209, sock, 1, 3, self.buf, length), (-22) & MASK64)

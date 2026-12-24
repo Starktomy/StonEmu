@@ -1929,6 +1929,29 @@ class Android(SyscallHandler):
             return 0
         return address
 
+    def _getsockopt(self, fd, level, option, output, length):
+        record = self.fds.get(fd)
+        if record is None or record["flags"] & O_PATH:
+            return -9  # EBADF
+        if not record.get("socket"):
+            return -88  # ENOTSOCK
+        m = self.m
+        if not m.contains(length, 4, 3):
+            return -14  # EFAULT
+        count, = struct.unpack("<i", m.read(length, 4))
+        if count < 0:
+            return -22  # EINVAL
+        options = {3: record["type"] & 15, 4: 0, 38: record["protocol"], 39: record["domain"]}
+        if level != 1 or option not in options:
+            return -92  # ENOPROTOOPT
+        count = min(4, count)
+        if count:
+            if not m.contains(output, count, 2):
+                return -14
+            m.write(output, struct.pack("<I", options[option])[:count])
+        m.write(length, struct.pack("<I", count))
+        return 0
+
     def handle(self, m, explicit=False):
         return self.syscall(m, explicit)
 
@@ -2510,6 +2533,10 @@ class Android(SyscallHandler):
             m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
                          flags=flags, result=length)
             return length
+        if number == 209:  # getsockopt on offline guest descriptors.
+            fd, level, option, output, length = args[:5]
+            result = self._getsockopt(fd & 0xFFFFFFFF, level & 0xFFFFFFFF, option & 0xFFFFFFFF, output, length)
+            return self.error(-result) if explicit and result < 0 else result
         if number == 220:  # AArch64 clone: this harness has no guest thread scheduler.
             if not self.env.get("single_thread", False):
                 raise Unsupported("clone requires an explicit thread scheduler model")
