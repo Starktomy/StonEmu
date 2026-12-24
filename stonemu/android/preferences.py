@@ -87,7 +87,7 @@ def _serialize(values):
     return data
 
 
-def install_preferences(android, jni, register, data_dir):
+def install_preferences(android, jni, register, data_dir, on_main, target_sdk):
     def open_prefs(obj, args):
         name = jni.text(args[0]) if args[0] else "null"
         if not name or "/" in name or name in (".", "..") or "\0" in name or len(name) > 128:
@@ -147,8 +147,13 @@ def install_preferences(android, jni, register, data_dir):
                 record and (record.get("device") or not record["mode"] & 0o222)):
             android.m.substitute("shared-preferences-write-denied", path=path)
             return 0
+        cleared = edits["clear"] and bool(prefs["value"])
+        changed = [None] if cleared and target_sdk >= 30 else []
         values = {} if edits["clear"] else prefs["value"].copy()
         for key, item in edits["pending"].items():
+            if values.get(key) == item:
+                continue
+            changed.append(key)
             if item is None:
                 values.pop(key, None)
             else:
@@ -163,7 +168,24 @@ def install_preferences(android, jni, register, data_dir):
         prefs["value"] = values
         edits["pending"].clear()
         edits["clear"] = False
+        listeners = tuple(prefs.get("listeners", ()))
+        if listeners:
+            for key in changed:
+                args = (edits["prefs"], jni.string(key) if key is not None else 0)
+                for listener in listeners:
+                    on_main(listener, ("onSharedPreferenceChanged", f"(L{PREF};Ljava/lang/String;)V", args))
+                    if jni.pending_exception:
+                        return 1
         return 1
+
+    def listen(obj, args, add):
+        listener = args[0]
+        jni.get(listener)
+        listeners = jni.get(obj, PREF).setdefault("listeners", {})
+        if add:
+            listeners[listener] = None
+        else:
+            listeners.pop(listener, None)
 
     register("android/content/Context", "getSharedPreferences", f"(Ljava/lang/String;I)L{PREF};", open_prefs)
     register(PREF, "contains", "(Ljava/lang/String;)Z",
@@ -183,5 +205,4 @@ def install_preferences(android, jni, register, data_dir):
     for op in ("register", "unregister"):
         register(PREF, op + "OnSharedPreferenceChangeListener",
                  f"(L{PREF}$OnSharedPreferenceChangeListener;)V",
-                 lambda obj, args, op=op: android.m.substitute("shared-preferences-listener", action=op,
-                                                                delivery=False))
+                 lambda obj, args, op=op: listen(obj, args, op == "register"))

@@ -78,3 +78,31 @@ class PreferencesTests(JavaCalls):
         self.assertEqual(self.call(self.edit(p), "commit", "()Z"), 1)
         self.assertEqual(self.m.read(view, 5), b"<?xml")
         self.assertIs(self.a.fds[fd]["file"], self.a.files[PATH])
+
+    def test_notifications_follow_successful_changes_on_main(self):
+        prefs = self.prefs()
+        editor = self.edit(prefs)
+        listener = self.j.object("Listener")
+        desc = "(Landroid/content/SharedPreferences$OnSharedPreferenceChangeListener;)V"
+        seen = []
+        self.j.register("Listener", "onSharedPreferenceChanged", f"({PREF}{STRING})V",
+                        lambda obj, args: seen.append((self.a._active_tid, args[0],
+                                                       self.j.text(args[1]) if args[1] else None)))
+        for _ in range(2):
+            self.call(prefs, "registerOnSharedPreferenceChangeListener", desc, listener)
+        for _ in range(2):
+            self.call(editor, "putInt", f"({STRING}I){EDITOR}", self.s("n"), 4)
+            self.call(editor, "commit", "()Z")
+        self.call(editor, "clear", "()" + EDITOR)
+        def worker(m):
+            self.j._invoke(self.j.method("android/content/SharedPreferences$Editor", "apply", "()V"), editor, [])
+            return 0
+        self.m.call(self.a.resolve("pthread_create"), [0, 0, self.m.stub("commit", worker), 0])
+        self.a.run_deferred_threads()
+        self.assertEqual(seen, [(self.a.pid, prefs, "n")])
+        self.static("android/os/Looper", "loop", "()V")
+        self.assertEqual(seen[-1], (self.a.pid, prefs, None))
+        self.call(prefs, "unregisterOnSharedPreferenceChangeListener", desc, listener)
+        self.call(editor, "putInt", f"({STRING}I){EDITOR}", self.s("n"), 4)
+        self.call(editor, "commit", "()Z")
+        self.assertEqual(len(seen), 2)
