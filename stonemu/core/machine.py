@@ -69,6 +69,7 @@ class Machine:
         self.backend.hook_add(u.UC_HOOK_MEM_INVALID, self._invalid)
         self.backend.hook_add(u.UC_HOOK_INTR, self._interrupt)
         self.syscall = None
+        self.scheduler = None
         # Harness addresses, not game offsets. Individual mappings may be moved.
         self.stack = 0x700000000000
         self.stack_size = stack_size
@@ -899,8 +900,11 @@ class Machine:
         self._commit_flush()
         self._running += 1
         try:
-            self.backend.emu_start(address, self.sentinel, timeout=max(1, int(timeout * 1_000_000)),
-                                   count=max_instructions)
+            if self.scheduler:
+                self.scheduler.run(address, timeout, max_instructions)
+            else:
+                self.backend.emu_start(address, self.sentinel, timeout=max(1, int(timeout * 1_000_000)),
+                                       count=max_instructions)
         finally:
             self._running -= 1
 
@@ -1019,6 +1023,8 @@ class Machine:
         if stack_pointer is None or not self.contains(stack_pointer, 16, 2) or stack_pointer % 16:
             raise ArtifactError("nested callback stack pointer is not aligned writable memory")
         if self._running:
+            if self.scheduler:
+                raise ExecutionError("nested host-driven calls are unavailable during native task scheduling")
             return self._call_nested_isolated(address, placed, stack, stack_pointer, timeout,
                                               max_instructions, checked_registers,
                                               reset_registers)

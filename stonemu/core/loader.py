@@ -63,6 +63,7 @@ class Loader:
         self.tls_next = machine.tls_static_start
         self.tls_modules = {}
         self.tls_threads = {machine.tls: {}}
+        self.native_tls_threads = set()
         self.tls_descriptors = {}
         self.tls_resolver = None
         self.runtime_first = frozenset(getattr(runtime, "runtime_import_overrides", ()))
@@ -140,6 +141,10 @@ class Loader:
             self._publish_tls(tp, image, segment)
 
     def _publish_tls(self, tp, image, segment):
+        if tp in self.native_tls_threads:
+            if image.tls_offset is not None:
+                self._copy_tls(tp + image.tls_offset, image, segment)
+            return
         # bionic TlsDtv: TP[0] points at generation, then one slot per module.
         dtv = tp + 0x7000
         self.machine.write(dtv - 16, struct.pack("<QQQ", len(self.tls_modules), 0, len(self.tls_modules)))
@@ -155,14 +160,17 @@ class Loader:
         if segment.memsz > segment.filesz:
             self.machine.write(address + segment.filesz, bytes(segment.memsz - segment.filesz))
 
-    def attach_tls(self, tp):
+    def attach_tls(self, tp, *, native=False):
         if tp in self.tls_threads:
             raise ExecutionError("thread already attached to TLS")
         self.tls_threads[tp] = {}
+        if native:
+            self.native_tls_threads.add(tp)
         for image, segment in self.tls_modules.values():
             self._publish_tls(tp, image, segment)
 
     def detach_tls(self, tp):
+        self.native_tls_threads.discard(tp)
         for raw, address in self.tls_threads.pop(tp, {}).values():
             self.machine.free(raw)
 
@@ -183,7 +191,8 @@ class Loader:
             address = raw + ((segment.vaddr - raw) % align)
             try:
                 self._copy_tls(address, image, segment)
-                m.wq(tp + 0x7000 + module * 8, address)
+                if tp not in self.native_tls_threads:
+                    m.wq(tp + 0x7000 + module * 8, address)
             except Exception:
                 m.free(raw)
                 raise

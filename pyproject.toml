@@ -17,7 +17,7 @@ jca = ["cryptography>=42"]
 stonemu = "stonemu.cli:main"
 
 [tool.setuptools]
-packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.vm", "stonemu.runtime", "stonemu.tests"]
+packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.kernel", "stonemu.vm", "stonemu.runtime", "stonemu.tests"]
 
 [tool.setuptools.package-data]
 stonemu = ["examples/*.json", "docs/*.md", "resources/android/sdk*/*.json", "resources/android/sdk*/*.md",

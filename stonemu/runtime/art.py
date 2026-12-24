@@ -18,6 +18,9 @@ ART_ELF = ART_ROOT + "/lib64/libart.so"
 LINKER_CONFIG = "/linkerconfig/ld.config.txt"
 ROOTS = ("ANDROID_ART_ROOT", "ANDROID_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT")
 CLASSPATHS = ("BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH")
+DEFAULT_VM_OPTIONS = ("-Xint", "-Xms16m", "-Xmx64m")
+ART_TIMEOUT = 150
+ART_INSTRUCTIONS = 1_800_000_000
 GUEST_PATH = re.compile(r"/(?:system|apex|linkerconfig)/[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*")
 SONAME = re.compile(r"[A-Za-z0-9._@+-]+\.so")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -142,6 +145,8 @@ def _environment(manifest, files):
         "clocks_ns": {"2": 0, "3": 0},
         "rlimits": rlimits,
         "main_stack_size": stack_size,
+        "single_thread": False,
+        "native_threads": True,
         "directories": ["/data/dalvik-cache/arm64", "/data/misc/apexdata/com.android.art/dalvik-cache/arm64"],
     }
 

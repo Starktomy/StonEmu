@@ -27,9 +27,14 @@ class RuntimeCheckpoint:
         runtime = loader.runtime
         owners = [m, loader, *loader.images.values()]
         if runtime is not None:
+            scheduler = getattr(runtime, "scheduler", None)
+            if scheduler and (len(scheduler.tasks) > 1 or scheduler.failed):
+                raise ArtifactError("checkpoint requires all native worker tasks to have exited")
             if getattr(runtime, "_thread_calls", None):
                 raise ArtifactError("cannot checkpoint an incomplete deferred thread")
             owners.extend([runtime, runtime.vfs, runtime.jni, getattr(runtime, "runtime_hooks", None)])
+            if scheduler:
+                owners.append(scheduler)
             if getattr(runtime, "binder", None):
                 owners.append(runtime.binder)
             if getattr(runtime, "event_loop", None):

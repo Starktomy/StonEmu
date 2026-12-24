@@ -58,6 +58,9 @@ class Android(SyscallHandler):
             raise ArtifactError("apk_metadata must be an object")
         if type(self.env.get("single_thread", False)) is not bool:
             raise ArtifactError("single_thread must be boolean")
+        native_threads = self.env.get("native_threads", False)
+        if type(native_threads) is not bool or native_threads and self.env.get("single_thread", False):
+            raise ArtifactError("native_threads requires single_thread=false")
         self.mode = resolve_mode(self.env)
         self.seed = self.env.get("seed", 0)
         self.rng = random.Random(self.seed)
@@ -271,6 +274,11 @@ class Android(SyscallHandler):
         self.runtime_import_overrides = frozenset(
             list(dict.fromkeys(list(overrides) + entropy_imports + model_symbols)))
         machine.syscall = self.handle
+        self.scheduler = None
+        if native_threads:
+            from ..kernel.tasks import TaskScheduler
+            self.clocks.setdefault(1, 0)
+            self.scheduler = machine.scheduler = TaskScheduler(self)
 
     def _parse_entropy(self, raw):
         if raw is None:
@@ -1720,7 +1728,8 @@ class Android(SyscallHandler):
             # Android 13 bionic StaticTlsLayout (linker_shared_globals+0x450):
             # offset_=0x3050 (0x3000 bionic_tls + 0x48 TCB + 8 libc TLS),
             # alignment_=8, offset_bionic_tcb_=0, offset_bionic_tls_=0x48.
-            m.wq(self.shared_globals + 0x450, 0x3050)
+            layout_size = 0x3050 if self.scheduler is None else m.tls_static_end + 0x20
+            m.wq(self.shared_globals + 0x450, layout_size)
             m.wq(self.shared_globals + 0x458, 8)
             m.wq(self.shared_globals + 0x468, 0)
             m.wq(self.shared_globals + 0x470, 0x48)
@@ -1934,6 +1943,51 @@ class Android(SyscallHandler):
         number = m.reg(0) if explicit else m.reg(8)
         args = [m.reg(i + (1 if explicit else 0)) for i in range(6)]
         m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
+        if self.scheduler:
+            if number == 220:
+                result = self.scheduler.clone(*args[:5])
+                return self.error(-result) if explicit and result < 0 else result
+            if number == 98:
+                result = self.scheduler.futex(*args, explicit=explicit)
+                return self.error(-result) if explicit and result < 0 else result
+            if number == 137:  # rt_sigtimedwait.
+                result = self.scheduler.wait_signal(*args[:4], explicit=explicit)
+                return self.error(-result) if explicit and result < 0 else result
+            if number in (129, 130, 131):  # kill, tkill, tgkill within the guest.
+                if number == 129:
+                    if args[0] not in (0, self.pid):
+                        return -3
+                    result = self.scheduler.send_process_signal(args[1])
+                    return self.error(-result) if explicit and result < 0 else result
+                elif number == 130:
+                    tid, signal = args[0], args[1]
+                else:
+                    if args[0] != self.pid:
+                        return -3
+                    tid, signal = args[1:3]
+                result = self.scheduler.send_signal(tid, signal, code=-6)
+                return self.error(-result) if explicit and result < 0 else result
+            if number == 136:  # rt_sigpending.
+                if args[1] != 8:
+                    return -22
+                if not m.contains(args[0], 8, 2):
+                    return -14
+                pending = {signal for signal, _ in self.scheduler.current.signals}
+                m.wq(args[0], sum(1 << (signal - 1) for signal in pending))
+                return 0
+            if number in (101, 115):  # nanosleep / clock_nanosleep.
+                result = self.scheduler.sleep(1, 0, args[0], explicit=explicit) if number == 101 else (
+                    self.scheduler.sleep(*args[:3], explicit=explicit))
+                return self.error(-result) if explicit and result < 0 else result
+            if number == 124:
+                return self.scheduler.yield_current()
+            if number == 96:  # set_tid_address.
+                self.scheduler.current.clear_tid = args[0]
+                return self._active_tid
+            if number == 93:  # exit, one thread.
+                return self.scheduler.exit_current(args[0] & 0xFF)
+            if number == 94:  # exit_group.
+                raise ExecutionError(f"guest process exited with status {args[0] & 0xFF}")
         if number == 124 and self.env.get("single_thread"):
             return self._yield_thread(m)
         if number == 17:  # AArch64 getcwd. The guest process has a fixed cwd of /.
@@ -2403,7 +2457,8 @@ class Android(SyscallHandler):
                 m.wq(oldset, self.sigmask)
             if set_ptr:
                 requested = m.rq(set_ptr)
-                self.sigmask = requested if how == 0 else self.sigmask | requested if how == 1 else self.sigmask & ~requested
+                requested &= ~((1 << (9 - 1)) | (1 << (19 - 1)))
+                self.sigmask = self.sigmask | requested if how == 0 else self.sigmask & ~requested if how == 1 else requested
             m.substitute("signal-mask", how=how, delivery="not modeled")
             return 0
         if number == 198:  # Only an in-memory destination is available to logd sockets.
