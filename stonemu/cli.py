@@ -83,6 +83,10 @@ def parser():
         run.add_argument("workspace", type=Path)
         run.add_argument("--timeout", type=float, default=30)
         run.add_argument("--instructions", type=int, default=1_000_000)
+        run.add_argument("--constructor-timeout", type=float, help="seconds per startup constructor")
+        run.add_argument("--constructor-instructions", type=int, help="instructions per startup constructor")
+        run.add_argument("--initialization-timeout", type=float, help="total seconds for startup constructors")
+        run.add_argument("--profile-constructors", action="store_true", help="include wall times in reports")
         run.add_argument("--report", type=Path)
         run.add_argument("--report-format", choices=("compact", "legacy"), default="compact",
                          help="store substitution history once, or repeat it for legacy consumers")
@@ -230,7 +234,12 @@ def _prepare(args):
             from .snapshot import restore
             restore(args.snapshot, loader, allow_unverified=args.accept_unverified_snapshot)
         if args.constructors or args.command in ("boot", "jni-call"):
-            loader.initialize(work.target, timeout=args.timeout, max_instructions=args.instructions)
+            timeout = getattr(args, "constructor_timeout", None)
+            count = getattr(args, "constructor_instructions", None)
+            loader.initialize(work.target, timeout=args.timeout if timeout is None else timeout,
+                              max_instructions=args.instructions if count is None else count,
+                              total_timeout=getattr(args, "initialization_timeout", None),
+                              profile=getattr(args, "profile_constructors", False))
         if args.jni or args.command == "jni-call":
             from .android.jni import Jni
             jni = Jni(machine, single_thread=android.env.get("single_thread", False), mode=android.mode)

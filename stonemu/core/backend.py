@@ -47,6 +47,9 @@ class UnicornBackend(Backend):
     def emu_start(self, begin, until, *, timeout, count):
         self.raw.emu_start(begin, until, timeout=timeout, count=count)
 
+    def timed_out(self):
+        return bool(self.raw.query(u.UC_QUERY_TIMEOUT))
+
     def emu_stop(self):
         self.raw.emu_stop()
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import struct
+import time
 
 from .elf import DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, MAX_IMAGES, PT_TLS, Elf
 from .machine import PAGE, MASK64
@@ -384,13 +385,38 @@ class Loader:
             self.bindings.append(summary)
         self.machine.flush()
 
-    def initialize(self, key, *, timeout=10, max_instructions=1_000_000):
-        for entry, owner in self.initializers(key):
+    def initialize(self, key, *, timeout=10, max_instructions=1_000_000, total_timeout=None,
+                   profile=False):
+        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
+            raise ArtifactError("invalid constructor execution budget")
+        if total_timeout is not None and not 0 < total_timeout <= 86400:
+            raise ArtifactError("invalid initialization timeout")
+        deadline = time.perf_counter() + total_timeout if total_timeout is not None else None
+        for index, (entry, owner) in enumerate(self.initializers(key)):
+            started = time.perf_counter()
+            limit = timeout if deadline is None else min(timeout, deadline - started)
+            context = dict(image=owner, entry=hex(entry), constructor_index=index,
+                           rva=hex(entry - self.images[owner].base))
+            if limit <= 0:
+                message = "initialization timeout reached before constructor"
+                row = dict(context, ok=False, returned=False, error=message,
+                           stop_reason="initialization_timeout", total_timeout=total_timeout)
+                self.initialization_reports.append(row)
+                raise ExecutionError(message, row)
+            previous = self.machine.last_report
             try:
-                self.machine.call(entry, timeout=timeout, max_instructions=max_instructions)
+                self.machine.call(entry, timeout=limit, max_instructions=max_instructions)
             finally:
-                if self.machine.last_report is not None:
-                    self.initialization_reports.append(dict(self.machine.last_report, image=owner))
+                report = self.machine.last_report
+                if report is not previous and report is not None:
+                    report.update(context)
+                    if deadline is not None:
+                        report["total_timeout"] = total_timeout
+                        if limit < timeout and report["stop_reason"] == "timeout":
+                            report["stop_reason"] = "initialization_timeout"
+                    if profile:
+                        report["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
+                    self.initialization_reports.append(report.copy())
 
     def initializers(self, key):
         image = self.images[key]

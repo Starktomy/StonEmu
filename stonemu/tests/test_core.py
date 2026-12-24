@@ -34,6 +34,32 @@ class ElfTests(unittest.TestCase):
                 with self.assertRaises(ArtifactError):
                     loader.relocate()
 
+    def test_constructor_budgets_and_diagnostics(self):
+        raw, at = elf_image(constructors=True, code=bytes.fromhex("00000014"))  # b .
+        m = Machine()
+        loader = Loader(m)
+        image = loader.add("spin", Elf(raw), 0x10000000)
+        loader.relocate()
+        for reason, opts in (("instruction_budget", dict(max_instructions=64)),
+                             ("timeout", dict(timeout=0.005, max_instructions=500_000_000)),
+                             ("initialization_timeout", dict(total_timeout=1e-10))):
+            with self.assertRaises(ExecutionError) as caught:
+                loader.initialize("spin", **opts)
+            report = loader.initialization_reports[-1]
+            self.assertEqual(report, caught.exception.report)
+            self.assertEqual(report["stop_reason"], reason)
+            self.assertEqual(report["image"], "spin")
+            self.assertEqual(report["rva"], hex(at["entry"]))
+            self.assertFalse(image.initializing or image.initialized)
+            self.assertNotIn("elapsed_ms", report)
+        m.write(image.base + at["entry"], bytes.fromhex("c0035fd6"), force=True)
+        m.flush()
+        loader.initialize("spin", profile=True)
+        report = loader.initialization_reports[-1]
+        self.assertEqual(report["stop_reason"], "return")
+        self.assertGreaterEqual(report["elapsed_ms"], 0)
+        self.assertEqual(len(loader.initialization_reports), 4)
+
     def test_multi_library_resolution(self):
         main, ma = elf_image(imports=["provider"], needed=["dep.so"])
         dep, da = elf_image(layout=1, export="provider", soname="dep.so", gnu_hash=True)

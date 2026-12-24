@@ -100,8 +100,12 @@ class AndroidLinker:
     def open_image(self, key):
         loader = self.android.loader
         for entry, owner in loader.initializers(key):
-            yield entry, ()
-            loader.initialization_reports.append({"ok": True, "image": owner, "entry": hex(entry),
-                                                  "dynamic": True})
+            active = loader.machine.dynamic_constructors
+            active.append({"image": owner, "entry": hex(entry), "dynamic": True})
+            try:
+                yield entry, ()
+                loader.initialization_reports.append(dict(active[-1], ok=True, stop_reason="return"))
+            finally:
+                active.pop()
         loader.images[key].references += 1
         return IMAGE_HANDLES[list(loader.images).index(key)]

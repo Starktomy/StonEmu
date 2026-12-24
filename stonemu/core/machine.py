@@ -56,6 +56,7 @@ class Machine:
         self.failure = None
         self.instructions = 0
         self.last_report = None
+        self.dynamic_constructors = []
         self.last_nested_report = None
         self.nested_reports = deque(maxlen=64)
         self.event_policy = {"mute_kinds": frozenset(), "aggregate_kinds": frozenset(),
@@ -818,6 +819,22 @@ class Machine:
             if not self._flush_depth:
                 self._commit_flush()
 
+    def _call_outcome(self, pc, timeout, max_instructions):
+        returned = pc == self.sentinel and self.failure is None
+        if returned:
+            reason = "return"
+        elif self.failure is not None:
+            reason = "event_budget" if "event budget exceeded" in self.failure else "error"
+        else:
+            query = getattr(self.backend, "timed_out", None)
+            reason = ("timeout" if query() else "instruction_budget") if query else "execution_budget"
+            self.failure = f"{reason.replace('_', ' ')} reached before return at pc={pc:#x}"
+        details = {"ok": returned, "returned": returned, "stop_reason": reason,
+                   "budget": {"timeout": timeout, "max_instructions": max_instructions}}
+        if not returned and self.dynamic_constructors:
+            details["dynamic_constructor"] = self.dynamic_constructors[-1].copy()
+        return details
+
     def _execute(self, address, timeout, max_instructions):
         self._commit_flush()
         self._running += 1
@@ -946,11 +963,10 @@ class Machine:
                     self.failure = (f"{type(error).__name__}: {error} at pc="
                                     f"{self.backend.reg_read(a.UC_ARM64_REG_PC):#x}")
             pc = self.backend.reg_read(a.UC_ARM64_REG_PC)
-            returned = pc == self.sentinel and self.failure is None
-            if not returned and self.failure is None:
-                self.failure = "instruction budget or timeout reached before return"
+            outcome = self._call_outcome(pc, timeout, max_instructions)
+            returned = outcome["returned"]
             result = self.reg(0)
-            report = {"ok": returned, "returned": returned, "return_value": hex(result),
+            report = {**outcome, "return_value": hex(result),
                       "entry": hex(address), "pc": hex(pc),
                       "instructions": self.instructions if self.trace else None,
                       "trace_enabled": self.trace,
@@ -1067,11 +1083,10 @@ class Machine:
                     self.failure = (f"{type(error).__name__}: {error} at pc="
                                     f"{clone.reg_read(a.UC_ARM64_REG_PC):#x}")
             pc = clone.reg_read(a.UC_ARM64_REG_PC)
-            returned = pc == self.sentinel and self.failure is None
-            if not returned and self.failure is None:
-                self.failure = "instruction budget or timeout reached before return"
+            outcome = self._call_outcome(pc, timeout, max_instructions)
+            returned = outcome["returned"]
             result = self.reg(0)
-            report = {"ok": returned, "returned": returned, "return_value": hex(result),
+            report = {**outcome, "return_value": hex(result),
                       "entry": hex(address), "pc": hex(pc),
                       "instructions": self.instructions if self.trace else None,
                       "trace_enabled": self.trace,
@@ -1197,10 +1212,9 @@ class Machine:
         finally:
             self._event_budget = old_budget
         pc = self.backend.reg_read(a.UC_ARM64_REG_PC)
-        returned = pc == self.sentinel and self.failure is None
-        if not returned and self.failure is None:
-            self.failure = "instruction budget or timeout reached before return"
-        report = {"ok": returned, "returned": returned, "return_value": hex(self.reg(0)),
+        outcome = self._call_outcome(pc, timeout, max_instructions)
+        returned = outcome["returned"]
+        report = {**outcome, "return_value": hex(self.reg(0)),
                   "entry": hex(address), "pc": hex(pc),
                   "instructions": self.instructions if self.trace else None,
                   "trace_enabled": self.trace,
