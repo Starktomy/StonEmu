@@ -80,6 +80,23 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 | 设置时区、进程、时钟或虚拟文件 | 运行时加 `--environment env.json`，参见[合成环境示例](stonemu/examples/environment.synthetic.json) |
 | 查看进程映射、系统属性、Ashmem 和资源访问的具体行为 | 阅读 [Android 平台说明](stonemu/docs/android-platform.md) |
 
+### 验证真实 ART
+
+从可通过 ADB 读取的 Android 13 ARM64 设备采集活动 ART APEX、启动类路径、启动镜像和递归依赖。
+采集命令需要设备序列号。采集完成后，`art-init` 和 `art-probe` 使用本地文件。
+
+```powershell
+py -3.10 -m stonemu.runtime.collect_art reports/art-api33 --serial <device-serial>
+py -3.10 -m stonemu art-init workspace/art --bundle reports/art-api33
+py -3.10 -m stonemu art-probe workspace/art --query-only --report reports/art-query.json --quiet
+py -3.10 -m stonemu art-probe workspace/art --vm-option=-Xint --vm-option=-Xms16m --vm-option=-Xmx64m `
+  --timeout 60 --instructions 600000000 --report reports/art-create.json --quiet
+```
+
+`--query-only` 初始化 ELF 后调用真实的 `JNI_GetCreatedJavaVMs`。创建测试接着调用
+`JNI_CreateJavaVM`，成功后通过 ART 返回的 JNI 函数表查找 `java/lang/String`。
+报告记录首次失败的阶段、客体日志、加载的镜像和系统调用。每次运行请使用新的报告路径。
+
 ## 调用函数
 
 ### 原生函数与缓冲区

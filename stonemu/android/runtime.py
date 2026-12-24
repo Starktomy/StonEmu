@@ -64,10 +64,16 @@ class Android(SyscallHandler):
         self.now = self.env.get("wall_time_ns", 0)
         self.pid = self.env.get("pid", 1000)
         self.uid = self.env.get("uid", 1000)
+        nice = self.env.get("nice", 0)
+        if type(nice) is not int or not -20 <= nice <= 19:
+            raise ArtifactError("guest nice value must be between -20 and 19")
         if any(type(v) is not int or v < 0 or v >= 1 << 63 for v in (self.seed, self.now, self.pid, self.uid)):
             raise ArtifactError("invalid explicit environment integers")
         if self.pid >= 1 << 31:
             raise ArtifactError("explicit pid must fit the bionic signed cached-pid field")
+        self._priorities = {self.pid: nice}
+        self._schedulers = {self.pid: 0}
+        self._worker_scheduling = {}
         self.thread_stack_size = integer(self.env.get("thread_stack_size", 256 * 1024),
                                          "thread_stack_size", maximum=16 * 1024 * 1024)
         if self.thread_stack_size < 0x4000 or self.thread_stack_size % 4096:
@@ -730,11 +736,12 @@ class Android(SyscallHandler):
         self._sub("__loader_dlerror", self._dlerror)
         self._sub("__loader_dlclose", self._dlclose)
         self._sub("__loader_dladdr", self._dladdr)
+        self._sub("__loader_android_dlopen_ext", self._android_dlopen_ext)
+        self._sub("__loader_android_get_exported_namespace", self._exported_namespace)
         for name in (
                 "__loader_cfi_fail",
                 "__loader_android_get_LD_LIBRARY_PATH", "__loader_android_get_application_target_sdk_version",
-                "__loader_android_dlopen_ext", "__loader_android_create_namespace",
-                "__loader_android_dlwarning", "__loader_android_get_exported_namespace",
+                "__loader_android_create_namespace", "__loader_android_dlwarning",
                 "__loader_android_init_anonymous_namespace", "__loader_android_link_namespaces",
                 "__loader_android_set_application_target_sdk_version",
                 "__loader_android_update_LD_LIBRARY_PATH",
@@ -1437,6 +1444,7 @@ class Android(SyscallHandler):
         if thread_out:
             m.wq(thread_out, handle)
         entry = {"handle": handle, "start_routine": start, "arg": arg, "attr": attr, "executed": False}
+        self._worker_scheduling[handle] = (self._priorities[self._active_tid], self._schedulers[self._active_tid])
         self.deferred_threads.append(entry)
         self._threads[handle] = entry
         self._ready_threads[handle] = entry
@@ -1465,6 +1473,9 @@ class Android(SyscallHandler):
             tid = self._next_tid
         m.write(context["thread"] + 0x10, struct.pack("<I", self.pid))
         m.write(context["thread"] + 0x14, struct.pack("<I", tid))
+        scheduling = self._worker_scheduling.get(handle, (self._priorities[self._active_tid],
+                                                           self._schedulers[self._active_tid]))
+        self._priorities[tid], self._schedulers[tid] = scheduling
         saved = {
             "active_stack": m.active_stack,
             "tls": m.tls, "dtv": m.dtv, "bionic_tls": m.bionic_tls, "thread": m.thread,
@@ -1520,6 +1531,10 @@ class Android(SyscallHandler):
                                                     saved["bionic_tls"], saved["thread"])
             self.errno = saved["errno"]
             self._active_tid = saved["active_tid"]
+            scheduling = self._priorities.pop(tid), self._schedulers.pop(tid)
+            self._worker_scheduling.pop(handle, None)
+            if completed and "looper_tid" in entry:
+                self._worker_scheduling[handle] = scheduling
             self.thread_name = saved["thread_name"]
             self.tls_keys = saved["tls_keys"]
             if env_cell is not None:
@@ -1716,6 +1731,10 @@ class Android(SyscallHandler):
         pointer = m.reg(0)
         name = "" if pointer == 0 else m.cstr(pointer).decode()
         leaf = name.rsplit("/", 1)[-1]
+        platform = self.linker.platform_libraries if self.linker else None
+        if platform and leaf in platform.libraries and not platform.accepts(name, leaf):
+            self._set_dlerror_text(name + ": path is absent from the workspace")
+            return 0
         if name == "":
             return 0xD1FF  # RTLD_DEFAULT-like handle for the manifest's global scope.
         for i, image in enumerate(self.loader.images.values()):
@@ -1731,6 +1750,41 @@ class Android(SyscallHandler):
         self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
         m.substitute("dlopen-missing", name=name, result="NULL")
         return 0
+
+    def _exported_namespace(self, m):
+        platform = self.linker.platform_libraries if self.linker else None
+        if platform is None:
+            raise Unsupported("Android exported namespaces require a platform linker configuration")
+        name = m.cstr(m.reg(0), 256).decode()
+        handle = platform.namespaces.handles.get(name, 0)
+        m.substitute("android-exported-namespace", name=name, found=bool(handle))
+        return handle
+
+    def _android_dlopen_ext(self, m):
+        ext = m.reg(2)
+        if not ext or not m.rq(ext):
+            return self._dlopen(m)
+        flags = m.rq(ext)
+        platform = self.linker.platform_libraries if self.linker else None
+        if platform is None or flags & ~0x243:
+            raise Unsupported(f"Android dlopen extension flags {flags:#x} not modeled")
+        path = m.cstr(m.reg(0), 4096).decode()
+        if flags & 0x43:  # RESERVED_ADDRESS, RESERVED_ADDRESS_HINT or FORCE_LOAD.
+            # The workspace linker has one mapping per SONAME at its own
+            # load bias. ART can retry OAT files through its own ELF loader.
+            reason = "workspace linker cannot provide the requested load address or a second image"
+            self._set_dlerror_text(path + ": " + reason)
+            m.substitute("android-dlopen-ext-unavailable", name=path, flags=hex(flags), reason=reason)
+            return 0
+        handle = m.rq(ext + 40)
+        namespace = platform.namespaces.names.get(handle)
+        if namespace is None or not platform.namespaces.allows(
+                namespace, path, path.rsplit("/", 1)[-1], platform.aliases):
+            self._set_dlerror_text(path + ": library is not visible in the requested namespace")
+            m.substitute("android-namespace-denied", name=path, namespace=namespace)
+            return 0
+        m.substitute("android-namespace-load", name=path, namespace=namespace)
+        return self._dlopen(m)
 
     def _dlerror(self, m):
         if self.dlerror_text is None:
@@ -2000,6 +2054,29 @@ class Android(SyscallHandler):
             return 0
         if number in (172, 178):
             return self.pid if number == 172 else self._active_tid
+        if number in (140, 141):  # AArch64 setpriority / getpriority.
+            which, who = (value & 0xffffffff for value in args[:2])
+            if which > 2:
+                return -22
+            if which == 0:
+                tids = (who or self._active_tid,)
+                if tids[0] not in self._priorities:
+                    return -3
+            else:
+                if who not in (0, self.pid if which == 1 else self.uid):
+                    return -3
+                tids = tuple(self._priorities)
+            if number == 141:
+                return 20 - min(self._priorities[tid] for tid in tids)
+            nice = args[2] & 0xffffffff
+            if nice >= 1 << 31:
+                nice -= 1 << 32
+            requested = min(19, max(-20, nice))
+            if self.uid and any(requested < self._priorities[tid] for tid in tids):
+                return -13  # EACCES for priority elevation in an unprivileged guest.
+            for tid in tids:
+                self._priorities[tid] = requested
+            return 0
         if number == 32:  # AArch64 flock: uncontended single-process advisory lock.
             fd, operation = args[0], args[1]
             if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
@@ -2207,6 +2284,32 @@ class Android(SyscallHandler):
                     return -11  # EAGAIN, matching the kernel compare.
                 raise Unsupported("futex wait would block the single-thread harness")
             raise Unsupported(f"futex operation {opcode:#x} not modeled")
+        if number in (118, 119, 120, 121):  # Non-realtime policies for modeled guest tasks.
+            tid = args[0] & 0xffffffff
+            if tid & (1 << 31):
+                return -22
+            tid = tid or self._active_tid
+            if tid not in self._schedulers:
+                return -3
+            if number == 120:
+                return self._schedulers[tid]
+            params = args[2] if number == 119 else args[1]
+            if not params:
+                return -22
+            if number == 121:
+                if not m.contains(params, 4, 2):
+                    return -14
+                m.write(params, bytes(4))
+                return 0
+            if not m.contains(params, 4, 1):
+                return -14
+            policy = (args[1] & 0xffffffff) if number == 119 else self._schedulers[tid]
+            if policy in (1, 2) and self.uid:
+                return -1  # EPERM, no CAP_SYS_NICE.
+            if policy not in (0, 3, 5) or m.read(params, 4) != bytes(4):
+                return -22
+            self._schedulers[tid] = policy
+            return 0
         if number == 123:  # AArch64 sched_getaffinity.
             pid, size, mask = args[:3]
             if pid not in (0, self.pid):

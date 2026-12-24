@@ -18,6 +18,7 @@ class AndroidLinker:
         self.sdk_data_models = sdk_data_models
         self.catalog = catalog
         self.packages = assets.apk if assets else None
+        self.platform_libraries = None
         self.pending = []
         self.resume_stub = None
 
@@ -52,6 +53,8 @@ class AndroidLinker:
         m.tail_call(entry)
 
     def can_load(self, path, name):
+        if self.platform_libraries and name in self.platform_libraries.libraries:
+            return self.platform_libraries.accepts(path, name)
         if self.packages and name in self.packages.libraries:
             return path in (name, self.packages.libraries[name] + "!/lib/arm64-v8a/" + name)
         return (path in (name, "/system/lib64/" + name, "/apex/com.android.runtime/lib64/bionic/" + name)
@@ -61,7 +64,9 @@ class AndroidLinker:
         a = self.android
         loader = a.loader
         loaded = [(key, None, image.elf) for key, image in loader.images.items()]
-        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], self.packages,
+        packages = (self.platform_libraries if self.platform_libraries and name in self.platform_libraries.libraries
+                    else self.packages)
+        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], packages,
                                          strict_elf=self.strict_elf)
         new = {key for key, _, _ in extra if key in matched}
         profile = (_platform(ANDROID_API33_SDK, self.catalog, replay=True) if new
@@ -82,7 +87,7 @@ class AndroidLinker:
         items = []
         for key, source, elf in extra:
             guest_path = source.as_posix()
-            if key in new:
+            if key in new and (self.platform_libraries is None or key not in self.platform_libraries.libraries):
                 guest_path = "/system/lib64/" + key
                 a.vfs.add_system_file(guest_path, elf.data)
             items.append((key, elf, guest_path))

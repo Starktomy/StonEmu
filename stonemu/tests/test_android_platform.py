@@ -94,6 +94,29 @@ class AndroidPlatformTests(unittest.TestCase):
                 self.assertEqual(m.rq(envp + len(pairs) * 8), 0)
                 self.assertEqual(m.call(libc.address("getenv"), [m.alloc(b"MISSING\0")]), 0)
 
+    def test_bionic_getpriority_converts_kernel_range_and_errno(self):
+        self.source.write_bytes(elf_image(needed=["libc.so"])[0])
+        create(self.work, self.source)
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work).build()
+            loader.initialize("primary")
+            libc = loader.images["libc.so"]
+            get, set_ = libc.address("getpriority"), libc.address("setpriority")
+            self.assertEqual(m.call(get, [0, 0]), 0)
+            self.assertEqual(m.call(set_, [0, 0, 12]), 0)
+            self.assertEqual(m.call(get, [0, android.pid]), 12)
+            self.assertEqual(m.call(set_, [0, 0, -10]) & 0xFFFFFFFF, 0xFFFFFFFF)
+            self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 13)
+            self.assertEqual(m.call(get, [0, 0]), 12)
+            param = m.alloc(b"\x01" * 4)
+            self.assertEqual(m.call(libc.address("sched_getscheduler"), [0]), 0)
+            self.assertEqual(m.call(libc.address("sched_getparam"), [android.pid, param]), 0)
+            self.assertEqual(m.read(param, 4), bytes(4))
+            self.assertEqual(m.call(libc.address("sched_setscheduler"), [0, 3, param]), 0)
+            self.assertEqual(m.call(libc.address("sched_getscheduler"), [android.pid]), 3)
+            self.assertEqual(m.call(libc.address("sched_getscheduler"), [-1]) & 0xffffffff, 0xffffffff)
+            self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 22)
+
     def test_libandroid_auto_loads_with_real_dependencies_and_platform_overrides(self):
         raw, at = elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])
         self.source.write_bytes(raw)

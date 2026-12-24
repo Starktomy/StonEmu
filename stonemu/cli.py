@@ -51,6 +51,19 @@ def parser():
     init.add_argument("--java-model", type=Path, help="hash-bound declarative JNI/Java boundary spec")
     init.add_argument("--vfs-file", action="append", default=[], metavar="VFS_PATH=HOST_PATH",
                       help="repeatable hash-bound workspace VFS file mapping")
+    art_init = sub.add_parser("art-init", help="prepare an offline Android 13 ARM64 ART workspace")
+    art_init.add_argument("directory", type=Path)
+    art_init.add_argument("--bundle", required=True, type=Path, help="directory with manifest.json and rootfs")
+    art_init.add_argument("--framework-cache", type=Path, help="matching platform library cache, when required by the bundle")
+    art_probe = sub.add_parser("art-probe", help="call the guest ART VM APIs and check the real JNI function table")
+    art_probe.add_argument("workspace", type=Path)
+    art_probe.add_argument("--query-only", action="store_true", help="initialize ELF and query existing VM count")
+    art_probe.add_argument("--vm-option", action="append", default=[], help="repeat a JNI VM option, e.g. --vm-option=-Xint")
+    art_probe.add_argument("--timeout", type=float, default=30.0)
+    art_probe.add_argument("--instructions", type=int, default=40_000_000)
+    art_probe.add_argument("--report", type=Path)
+    art_probe.add_argument("--environment", type=Path, help="override ART workspace environment fields")
+    art_probe.add_argument("--quiet", action="store_true", help="print a summary when writing a report")
     handler = sub.add_parser("handlers", help="validate/import original handler disassembly against an ELF")
     handler.add_argument("--so", type=Path, required=True)
     handler.add_argument("--source", type=Path, required=True)
@@ -427,6 +440,27 @@ def main(argv=None):
                   "apk_paths": result.get("apk_paths", []),
                   "modules": len(result["modules"]), "vfs_files": len(result.get("vfs_files", [])),
                   "has_adapter": "adapter" in result, "has_handlers": "handlers" in result})
+        elif args.command == "art-init":
+            from .runtime.art import prepare
+            result = prepare(args.directory, args.bundle, args.framework_cache)
+            emit({"ok": True, "manifest": str(args.directory / "workspace.json"),
+                  "initial_images": len(result["images"]),
+                  "catalog_libraries": len(result["art_bundle"]["libraries"]),
+                  "platform_files": len(result["vfs_files"]),
+                  "art_apex_version": result["art_bundle"]["art_apex_version"]})
+        elif args.command == "art-probe":
+            from .runtime.art import probe
+            if args.report is not None and args.report.exists():
+                raise ArtifactError("report must be a new file")
+            result = probe(args.workspace, query_only=args.query_only, timeout=args.timeout,
+                           instructions=args.instructions, vm_options=args.vm_option,
+                           environment=load_json(args.environment) if args.environment else None)
+            if args.report is not None and args.quiet:
+                write_json(args.report, result)
+                emit({key: result[key] for key in ("ok", "stage", "vm_created", "error") if key in result})
+            else:
+                emit(result, args.report)
+            return 0 if result["ok"] else 1
         elif args.command == "handlers":
             from .core.elf import Elf
             from .vm.handlers import import_table

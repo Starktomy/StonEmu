@@ -33,7 +33,9 @@ class Region:
 
 class Machine:
     def __init__(self, *, max_memory=512 * 1024 * 1024, max_events=200000, trace=False,
-                 backend=None, compact_reports=False):
+                 backend=None, compact_reports=False, stack_size=4 * 1024 * 1024):
+        if type(stack_size) is not int or stack_size % PAGE or not 0x20000 <= stack_size <= 64 * 1024 * 1024:
+            raise ArtifactError("main stack size must be page aligned and between 128 KiB and 64 MiB")
         self.backend = UnicornBackend() if backend is None else backend
         self.compact_reports = compact_reports
         self._flush_depth = 0
@@ -69,7 +71,7 @@ class Machine:
         self.syscall = None
         # Harness addresses, not game offsets. Individual mappings may be moved.
         self.stack = 0x700000000000
-        self.stack_size = 4 * 1024 * 1024
+        self.stack_size = stack_size
         self.active_stack = (self.stack, self.stack + self.stack_size)
         self.stub_base = 0x710000000000
         self.stub_size = 1024 * 1024
@@ -158,7 +160,7 @@ class Machine:
         self._region_index = None
 
     def _map_private(self, address, size, permissions, views=()):
-        if views or (self.mmap_base <= address < self.mmap_limit and size >= 8 << 20
+        if views or (self.mmap_min <= address < self.mmap_limit and size >= 8 << 20
                      and hasattr(self.backend, "mem_map_private")):
             try:
                 self.backend.mem_map_private(address, size, permissions, views)

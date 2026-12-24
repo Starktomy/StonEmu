@@ -63,7 +63,7 @@ def _validate_apk_metadata(raw):
 
 def create(directory, so=None, *, dependencies=(), modules=(), handler_source=None, adapter=None,
            java_model=None, vfs_files=(), runtime=DEFAULT_RUNTIME, apk=None, library=None,
-           splits=(), package_name="stonemu"):
+           splits=(), package_name="stonemu", environment=None, system_files=None, art_bundle=None):
     directory = Path(directory)
     if directory.exists():
         raise ArtifactError("workspace must be a new directory")
@@ -133,7 +133,16 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
         data = read_bytes(host_path, limit=512 * 1024 * 1024)
         mtime = integer(item[2], "VFS file mtime", maximum=(1 << 63) - 1) if len(item) == 3 else None
         prepared_vfs.append((vfs_path, host_path, data, digest(data), mtime))
-    if len(prepared_vfs) > 256:
+    system_files = system_files or {}
+    for vfs_path, (host_path, sha, size) in system_files.items():
+        if (not isinstance(vfs_path, str) or not vfs_path.startswith("/") or "\0" in vfs_path or
+                vfs_path.startswith("//")
+                or posixpath.normpath(vfs_path) != vfs_path or vfs_path == "/" or vfs_path in seen_vfs):
+            raise ArtifactError("invalid or duplicate platform VFS file path: " + repr(vfs_path))
+        seen_vfs.add(vfs_path)
+        data = checked_bytes(host_path, sha, size=size)
+        prepared_vfs.append((vfs_path, Path(host_path), data, sha, None))
+    if len(prepared_vfs) > (512 if art_bundle is not None else 256):
         raise ArtifactError("too many workspace files")
     manifest = {"schema": 1, "format": "stonemu-workspace", "target": "primary", "images": [],
                 "modules": {}, "vfs_files": [],
@@ -170,6 +179,12 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
             "metadata": parsed.get("metadata", {}),
         }
         manifest["apk_metadata"] = _validate_apk_metadata(app_meta)
+    if environment is not None:
+        if not isinstance(environment, dict):
+            raise ArtifactError("workspace environment must be an object")
+        manifest["environment"].update(environment)
+    if art_bundle is not None:
+        manifest["art_bundle"] = art_bundle
     directory.mkdir(parents=True)
     (directory / "artifacts").mkdir()
     manifest["runtime"] = save_runtime(directory, platform)
@@ -209,6 +224,8 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
                 stream.write(data)
         row = {"path": vfs_path, "file": filename, "sha256": sha,
                "size": len(data), "source_name": host_path.name, "mode": 0o100644}
+        if vfs_path in system_files:
+            row.update(mode=0o100555 if "/bin/" in vfs_path else 0o100444, readonly=True)
         if mtime is not None:
             row["mtime"] = mtime
         manifest["vfs_files"].append(row)
@@ -254,7 +271,7 @@ class Workspace:
         self.vfs_files = []
         self._vfs_data = {}
         vfs_rows = self.doc.get("vfs_files", [])
-        if not isinstance(vfs_rows, list) or len(vfs_rows) > 256:
+        if not isinstance(vfs_rows, list) or len(vfs_rows) > (512 if "art_bundle" in self.doc else 256):
             raise ArtifactError("invalid workspace VFS file list")
         seen_vfs = set()
         for row in vfs_rows:
@@ -265,12 +282,18 @@ class Workspace:
                 raise ArtifactError("duplicate or incomplete workspace VFS file record")
             if type(row.get("mode", 0o100644)) is not int or not 0 <= row.get("mode", 0o100644) <= 0o177777:
                 raise ArtifactError("invalid workspace VFS file mode")
+            if type(row.get("readonly", False)) is not bool:
+                raise ArtifactError("invalid workspace VFS readonly flag")
             if "mtime" in row and (type(row["mtime"]) is not int or not 0 <= row["mtime"] < 1 << 63):
                 raise ArtifactError("invalid workspace VFS file mtime")
             data = checked_bytes(child_path(self.root, row["file"]), row["sha256"], size=row.get("size"))
             self._vfs_data[row["path"]] = data
             seen_vfs.add(row["path"])
             self.vfs_files.append(row)
+        self.art = None
+        if "art_bundle" in self.doc:
+            from .runtime.art import ArtLibraries
+            self.art = ArtLibraries(self)
         self.apk_metadata = None
         if "apk_metadata" in self.doc:
             self.apk_metadata = _validate_apk_metadata(self.doc["apk_metadata"])
@@ -318,13 +341,15 @@ class Workspace:
         from .core.machine import Machine
         from .core.loader import Loader
         from .android.runtime import Android
-        machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports)
         settings = self.doc.get("environment", {}) if environment is None else environment
         if self.packages:
             settings = {**self.doc["environment"], **settings}
             settings.setdefault("package_code_path", self.doc["apk_paths"][0])
         if self.apk_metadata is not None:
             settings = {**settings, "apk_metadata": self.apk_metadata}
+        machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports,
+                          stack_size=settings.get("main_stack_size", 4 * 1024 * 1024),
+                          max_memory=(1024 if self.art else 512) * 1024 * 1024)
         android = Android(machine, environment_for(self.platform, settings))
         if self.packages:
             from .android.assets import Assets
@@ -354,10 +379,16 @@ class Workspace:
                 raise ArtifactError("VFS file defined in both environment and workspace: " + row["path"])
             android.add_file(row["path"], self._vfs_data[row["path"]], mtime=row.get("mtime"),
                              mode=row.get("mode", 0o100644))
+            if row.get("readonly"):
+                android.files[row["path"]].update(uid=0, gid=0, readonly=True)
             if self.packages and row["path"] in self.packages.archives:
                 android.files[row["path"]].update(readonly=True, mode=0o100444)
         mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf,
                       sdk_data_models="data_symbol_models" not in settings)
+        if self.art is not None:
+            android.linker.platform_libraries = self.art
+            for image in loader.images.values():
+                image.guest_path = self.art.libraries[image.elf.soname]
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
             from .runtime_hooks import install_runtime_hooks
             android.runtime_hooks = install_runtime_hooks(machine, android, loader.images[self.target], self.adapter)
