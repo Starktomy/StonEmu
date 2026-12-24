@@ -18,6 +18,29 @@ from .fixtures import elf_image, sleb
 
 
 class ElfTests(unittest.TestCase):
+    def test_libdl_publishes_guest_shadow_on_late_load(self):
+        # AArch64 __cfi_init stores the table address in its writable page and returns the slot.
+        code = struct.pack("<IIII", 0xB0000028, 0xF9000100, 0xAA0803E0, 0xD65F03C0)
+        raw, at = elf_image(export="__cfi_init", soname="libdl.so", code=code)
+        m = Machine()
+        loader = Loader(m)
+        libdl = loader.add("libdl.so", Elf(raw), 0x40000000)
+        loader.relocate()
+        self.assertIsNone(loader.cfi_shadow)
+        raw, at = elf_image(export="__cfi_check", soname="late.so")
+        raw = bytearray(raw)
+        struct.pack_into("<Q", raw, 0x1A00 + 24 + 8, 0x2000)
+        loader._drive(loader.load_more([("late", Elf(bytes(raw)), "/system/lib64/late.so")]))
+        shadow = loader.cfi_shadow
+        self.assertEqual(m.rq(libdl.base + at["data"]), shadow)
+        self.assertFalse(m.contains(libdl.base + at["data"], 8, 2))
+        late = loader.images["late"]
+        slot = shadow + (late.base >> 18) * 2
+        value = struct.unpack("<H", m.read(slot, 2))[0]
+        self.assertEqual(late.base + (1 << 18) - ((value - 2) << 12), late.address("__cfi_check"))
+        self.assertEqual(m.read(slot + 2, 2), b"\0\0")
+        self.assertFalse(m.contains(slot, 2, 2))
+
     def test_different_layouts_and_biases(self):
         for layout, bias in ((0, 0x1000000), (1, 0x60000000), (2, 0x123400000)):
             with self.subTest(layout=layout):

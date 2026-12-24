@@ -66,6 +66,7 @@ class Loader:
         self.tls_descriptors = {}
         self.tls_resolver = None
         self.runtime_first = frozenset(getattr(runtime, "runtime_import_overrides", ()))
+        self.cfi_shadow = None
         self._symbol_index = {}
         self._provider_cache = {}
 
@@ -507,6 +508,49 @@ class Loader:
                 summary["ifunc_value"] = hex(value)
             self.bindings.append(summary)
         self.machine.flush()
+        yield from self._publish_cfi(images)
+
+    def _publish_cfi(self, images):
+        # Android 13 bionic linker/linker_cfi.cpp, for the 48-bit ARM64 ABI.
+        # Each 256 KiB of an image uses one uint16_t. Publish only populated
+        # pages of the 2 GiB shadow, before the first constructor can call out.
+        m = self.machine
+        if self.cfi_shadow is None:
+            libdl = next((i for i in self.images.values() if i.elf.soname == "libdl.so"), None)
+            if (not libdl or not libdl.symbol("__cfi_init") or
+                    not any(i.symbol("__cfi_check") for i in self.images.values())):
+                return
+            shadow = m.reserve(1 << 31, "linker.cfi", backing="linker")
+            init = libdl.address("__cfi_init")
+            if not m.contains(init, 4, 4) or init % 4:
+                raise ArtifactError("libdl __cfi_init is not executable")
+            slot = yield init, (shadow,)
+            if (not slot or not libdl.elf.contains(slot - libdl.base, 8, 2)
+                    or m.rq(slot) != shadow):
+                raise ExecutionError("libdl did not publish the CFI shadow")
+            m.protect(slot & -PAGE, PAGE, 1)
+            self.cfi_shadow = shadow
+            images = self.images.values()
+        for image in images:
+            first = min(s.vaddr for s in image.elf.loads) + image.base
+            last = max(s.vaddr + s.memsz for s in image.elf.loads) + image.base
+            if last > 1 << 48 or last - first > 1 << 30:
+                raise Unsupported("CFI shadow requires 48-bit image addresses")
+            symbol = image.symbol("__cfi_check")
+            check = image.symbol_address(symbol) if symbol else 0
+            if check and (check % PAGE or not m.contains(check, 4, 4)):
+                raise ArtifactError("invalid ARM64 __cfi_check entry in " + image.key)
+            first = max(first, check) & -(1 << 18)
+            for base in range(first, last, 1 << 18):
+                address = self.cfi_shadow + (base >> 18) * 2
+                page = address & -PAGE
+                if not m.contains(page, PAGE):
+                    m.map(page, PAGE, 1, "linker.cfi")
+                value = ((base + (1 << 18) - check) >> 12) + 2 if check else 1
+                if value > 0xffff or m.read(address, 2) != b"\0\0":
+                    raise Unsupported("overlapping or oversized Android CFI mapping for " + image.key)
+                m.write(address, struct.pack("<H", value), force=True)
+        m.substitute("linker-cfi", shadow=hex(self.cfi_shadow), images=len(self.images))
 
     def initialize(self, key, *, timeout=10, max_instructions=1_000_000, total_timeout=None,
                    profile=False):
