@@ -48,6 +48,7 @@ TYPES = ("Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "
 for i, typ in enumerate(TYPES):
     for j, suffix in enumerate(("", "V", "A")):
         JNI["Call" + typ + "Method" + suffix] = 34 + i * 3 + j
+        JNI["CallNonvirtual" + typ + "Method" + suffix] = 64 + i * 3 + j
         JNI["CallStatic" + typ + "Method" + suffix] = 114 + i * 3 + j
 for i, typ in enumerate(TYPES[:-1]):
     JNI["Get" + typ + "Field"] = 95 + i
@@ -593,10 +594,10 @@ class Jni(JavaBridge):
             return 0
         raise Unsupported("JavaVM lifecycle not modeled: " + name)
 
-    def _args(self, descriptor, mode):
+    def _args(self, descriptor, mode, *, first=3):
         params, _ = signature(descriptor)
         if mode == "A":
-            pointer = self.m.reg(3)
+            pointer = self.m.reg(first)
             result = []
             for i, param in enumerate(params):
                 bits = self.m.rq(pointer + i * 8)
@@ -608,7 +609,7 @@ class Jni(JavaBridge):
                     result.append(bits)
             return result
         # C varargs promote jfloat to double. Only the jvalue[] form uses a float slot.
-        source = Arguments(self.m, first=3, va_list=self.m.reg(3) if mode == "V" else None)
+        source = Arguments(self.m, first=first, va_list=self.m.reg(first) if mode == "V" else None)
         result = []
         for param in params:
             value = source.take(param in ("F", "D"))
@@ -786,20 +787,32 @@ class Jni(JavaBridge):
                 self.get(m.reg(1))["fields"][member] = value
             return None
         if name.startswith("Call"):
-            method = m.reg(2)
+            nonvirtual = name.startswith("CallNonvirtual")
+            if name.startswith("CallStatic"):
+                static, prefix = True, "CallStatic"
+            elif nonvirtual:
+                static, prefix = False, "CallNonvirtual"
+            else:
+                static, prefix = False, "Call"
+            method = m.reg(3 if nonvirtual else 2)
             if method not in self.methods:
                 raise ExecutionError("unknown JNI methodID")
             key = self.methods[method]
-            static = name.startswith("CallStatic")
             if static != key[3]:
                 raise ExecutionError("JNI static/instance mismatch")
             descriptor = signature(key[2])[1]
             expected_type = "Object" if descriptor.startswith(("L", "[")) else {
                 "Z": "Boolean", "B": "Byte", "C": "Char", "S": "Short", "I": "Int", "J": "Long", "F": "Float", "D": "Double", "V": "Void"}[descriptor]
-            call_type = name[len("CallStatic") if static else len("Call"):].split("Method", 1)[0]
+            call_type = name[len(prefix):].split("Method", 1)[0]
             if call_type != expected_type:
                 raise ExecutionError("JNI call return type does not match method descriptor")
-            result = self._invoke(method, m.reg(1), self._args(key[2], name[-1] if name[-1] in "VA" else ""))
+            if nonvirtual:
+                owner = self.get(m.reg(2), "java/lang/Class")["value"]
+                if owner != key[0] or not self.is_assignable(self.get(m.reg(1))["class"], owner):
+                    raise ExecutionError("JNI nonvirtual declaring class mismatch")
+            first = 4 if nonvirtual else 3
+            result = self._invoke(method, m.reg(1),
+                                  self._args(key[2], name[-1] if name[-1] in "VA" else "", first=first))
             if descriptor in ("F", "D"):
                 encoded = struct.pack("<f" if descriptor == "F" else "<d", float(result))
                 m.backend.reg_write(a.UC_ARM64_REG_S0 if descriptor == "F" else a.UC_ARM64_REG_D0, int.from_bytes(encoded, "little"))

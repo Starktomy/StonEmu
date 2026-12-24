@@ -13,7 +13,7 @@ from stonemu.android.jni import Jni
 from stonemu.android.runtime import Android
 from stonemu.cli import parser
 from stonemu.core.machine import Machine, PAGE
-from stonemu.errors import ArtifactError
+from stonemu.errors import ArtifactError, ExecutionError
 from stonemu.workspace import Workspace, create
 from .fixtures import elf_image
 
@@ -270,6 +270,22 @@ class BuiltinModelTests(unittest.TestCase):
     def test_cli_accepts_builtin_models_flag(self):
         args = parser().parse_args(["boot", "work", "--jni", "--builtin-models"])
         self.assertTrue(args.builtin_models)
+
+    def test_builder_and_nonvirtual_utf16_calls(self):
+        j = self.jni
+        builder = "java/lang/StringBuilder"
+        obj = j.object(builder)
+        self.handler(builder, "<init>", "(I)V", [20], obj=obj)
+        text = j.string("a\U0001f600z")
+        self.handler(builder, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", [text], obj=obj)
+        self.assertEqual(self.handler(builder, "length", "()I", obj=obj), 4)
+        cls = j.class_handle("java/lang/String")
+        method = j.method("java/lang/String", "substring", "(II)Ljava/lang/String;")
+        entry = self.m.rq(j.table + 66 * 8)
+        args = self.m.alloc(struct.pack("<QQ", 1, 3))
+        self.assertEqual(j.text(self.m.call(entry, [j.env, text, cls, method, args])), "\U0001f600")
+        with self.assertRaisesRegex(ExecutionError, "declaring class"):
+            self.m.call(entry, [j.env, text, j.class_handle(builder), method, args])
 
     def test_bounded_operations_and_digest_reset(self):
         value = self.jni.object("java/math/BigInteger", value=42)

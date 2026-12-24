@@ -217,6 +217,14 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
     register("android/os/Bundle", "getBoolean", "(Ljava/lang/String;)Z",
                  lambda obj, args: int(bool(bundle_value(obj).get(jni.text(args[0]), False))))
 
+    # ---- Object basics ----
+    register("java/lang/Object", "<init>", "()V", lambda obj, args: None)
+    register("java/lang/Object", "getClass", "()Ljava/lang/Class;",
+             lambda obj, args: jni.class_handle(jni.get(obj)["class"]))
+    register("java/lang/Object", "equals", "(Ljava/lang/Object;)Z",
+             lambda obj, args: int(bool(args[0]) and jni._canonical(obj) == jni._canonical(args[0])))
+    register("java/lang/Object", "hashCode", "()I", lambda obj, args: int(obj) & 0x7FFFFFFF)
+
     # ---- String/Class/ClassLoader ----
     def decode_charset(raw, charset):
         name = (charset or "UTF-8").strip().lower().replace("_", "-")
@@ -302,8 +310,125 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
     register("java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z",
                  lambda obj, args: int(jni.text(args[0]) in jni.text(obj)))
     register("java/lang/String", "toString", "()Ljava/lang/String;", lambda obj, args: obj)
+    def substring(obj, args):
+        raw = jni.text(obj).encode("utf-16-le", "surrogatepass")
+        lo, hi = args[0], args[1] if len(args) > 1 else len(raw) // 2
+        if not 0 <= lo <= hi <= len(raw) // 2:
+            raise ArtifactError("String substring outside UTF-16 range")
+        return jni.string(raw[lo * 2:hi * 2].decode("utf-16-le", "surrogatepass"))
+
+    def signed(value, width):
+        sign = 1 << (width - 1)
+        return (int(value) + sign) % (2 * sign) - sign
+
+    register("java/lang/String", "intern", "()Ljava/lang/String;",
+             lambda obj, args: jni.builtin_state.setdefault("intern", {}).setdefault(jni.text(obj), obj))
+    register("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;",
+             lambda obj, args: jni.string(jni.text(obj) + jni.text(args[0])))
     register("java/lang/String", "<init>", "(Ljava/lang/String;)V",
                  lambda obj, args: jni.get(obj).__setitem__("value", jni.text(args[0])))
+    register("java/lang/String", "substring", "(I)Ljava/lang/String;",
+             substring)
+    register("java/lang/String", "substring", "(II)Ljava/lang/String;",
+             substring)
+
+    def object_text(handle):
+        record = jni.objects.get(handle)
+        if record is None:
+            return "" if handle == 0 else str(handle)
+        if record["class"] == "java/lang/String":
+            return str(record.get("value", ""))
+        if record["class"] in ("java/lang/Integer", "java/lang/Long", "java/lang/Short",
+                               "java/lang/Byte", "java/lang/Boolean"):
+            return str(record.get("value", 0))
+        if record["class"] == "java/lang/Character":
+            return chr(int(record.get("value", 0)))
+        if "value" in record and isinstance(record["value"], str):
+            return record["value"]
+        return str(handle)
+
+    register("java/lang/String", "valueOf", "(I)Ljava/lang/String;",
+             lambda obj, args: jni.string(str(signed(args[0], 32))), static=True)
+    register("java/lang/String", "valueOf", "(J)Ljava/lang/String;",
+             lambda obj, args: jni.string(str(args[0])), static=True)
+    register("java/lang/String", "valueOf", "(Z)Ljava/lang/String;",
+             lambda obj, args: jni.string("true" if args[0] else "false"), static=True)
+    register("java/lang/String", "valueOf", "(C)Ljava/lang/String;",
+             lambda obj, args: jni.string(chr(int(args[0]) & 0xFFFF)), static=True)
+    register("java/lang/String", "valueOf", "(F)Ljava/lang/String;",
+             lambda obj, args: jni.string(str(args[0])), static=True)
+    register("java/lang/String", "valueOf", "(D)Ljava/lang/String;",
+             lambda obj, args: jni.string(str(args[0])), static=True)
+
+    for _cls, _desc, _parse_name in (("java/lang/Integer", "I", "parseInt"),
+                                     ("java/lang/Long", "J", "parseLong"),
+                                     ("java/lang/Short", "S", "parseShort"),
+                                     ("java/lang/Byte", "B", "parseByte"),
+                                     ("java/lang/Boolean", "Z", "parseBoolean")):
+        register(_cls, _parse_name, "(Ljava/lang/String;)" + _desc,
+                 lambda obj, args, _desc=_desc: (int(jni.text(args[0])) if _desc != "Z"
+                                                 else int(jni.text(args[0]).lower() == "true")),
+                 static=True)
+        register(_cls, "toString", "(" + _desc + ")Ljava/lang/String;",
+                 lambda obj, args, _desc=_desc: jni.string(
+                     ("true" if args[0] else "false") if _desc == "Z" else str(args[0])),
+                 static=True)
+    register("java/lang/Integer", "toHexString", "(I)Ljava/lang/String;",
+             lambda obj, args: jni.string(format(int(args[0]) & 0xFFFFFFFF, "x")), static=True)
+
+    def string_builder_init(obj, args):
+        jni.get(obj)["value"] = jni.text(args[0]) if args else ""
+        return None
+
+    def string_builder_append(obj, args, descriptor="Ljava/lang/String;"):
+        record = jni.get(obj)
+        if descriptor == "Ljava/lang/String;":
+            text = jni.text(args[0]) if args[0] else "null"
+        elif descriptor == "Ljava/lang/Object;":
+            text = object_text(args[0]) if args[0] else "null"
+        elif descriptor == "C":
+            text = chr(int(args[0]) & 0xFFFF)
+        elif descriptor == "Z":
+            text = "true" if args[0] else "false"
+        elif descriptor in ("I", "J", "S", "B"):
+            width = {"I": 32, "J": 64, "S": 16, "B": 8}[descriptor]
+            value = int(args[0]) & ((1 << width) - 1)
+            if value & (1 << (width - 1)):
+                value -= 1 << width
+            text = str(value)
+        else:
+            text = str(args[0])
+        if len(str(record.get("value", ""))) + len(text) > 1 << 20:
+            raise ArtifactError("StringBuilder exceeds model budget")
+        record["value"] = str(record.get("value", "")) + text
+        return obj
+
+    register("java/lang/StringBuilder", "<init>", "()V", string_builder_init)
+    def capacity_init(obj, args):
+        if not 0 <= args[0] <= 1 << 20:
+            raise ArtifactError("StringBuilder capacity outside model budget")
+        return string_builder_init(obj, [])
+
+    register("java/lang/StringBuilder", "<init>", "(I)V", capacity_init)
+    register("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V", string_builder_init)
+    for _desc in ("Ljava/lang/String;", "Ljava/lang/Object;", "I", "J", "Z", "C", "S", "B", "F", "D"):
+        register("java/lang/StringBuilder", "append",
+                 "(" + _desc + ")Ljava/lang/StringBuilder;",
+                 lambda obj, args, _desc=_desc: string_builder_append(obj, args, _desc))
+    register("java/lang/StringBuilder", "toString", "()Ljava/lang/String;",
+             lambda obj, args: jni.string(str(jni.get(obj).get("value", ""))))
+    register("java/lang/StringBuilder", "length", "()I",
+             lambda obj, args: len(jni.get(obj)["value"].encode("utf-16-le", "surrogatepass")) // 2)
+
+    def delete_char(obj, args):
+        raw = jni.get(obj)["value"].encode("utf-16-le", "surrogatepass")
+        pos = int(args[0]) * 2
+        if not 0 <= pos < len(raw):
+            raise ArtifactError("StringBuilder index outside UTF-16 range")
+        jni.get(obj)["value"] = (raw[:pos] + raw[pos+2:]).decode("utf-16-le", "surrogatepass")
+        return obj
+
+    register("java/lang/StringBuilder", "deleteCharAt", "(I)Ljava/lang/StringBuilder;", delete_char)
     register("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;",
                  lambda obj, args: jni.string(jni.text(args[0]) if args and args[0] and
                                               args[0] in jni.objects and
