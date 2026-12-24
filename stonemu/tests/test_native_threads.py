@@ -113,6 +113,62 @@ class NativeThreadTests(unittest.TestCase):
         self.assertEqual(self.android.clocks[1], 200)
         self.assertFalse(self.android.scheduler.waiters)
 
+    def test_bionic_epoll_wakes_on_eventfd_from_another_thread(self):
+        m = self.m
+        counter = self.call("eventfd", 0, 0x80800)
+        epoll = self.call("epoll_create1", 0x80000)
+        self.assertLess(counter, 100)
+        self.assertLess(epoll, 100)
+        output = m.alloc(16)
+        cookie = 0x123456789ABCDEF0
+        self.assertEqual(self.call("epoll_ctl", epoll, 1, counter, m.alloc(struct.pack("<I4xQ", 1, cookie))), 0)
+        worker = self.code + 0x100
+        code = (
+            0xA9410C02,  # ldp x2,x3,[x0,#16]
+            0xA9400400,  # ldp x0,x1,[x0]
+            0xAA1F03E4,  # mov x4,xzr (no signal mask)
+            0xAA1F03E5,  # mov x5,xzr
+            0xD28002C8,  # mov x8,#22 (epoll_pwait)
+            0xD4000001,  # svc #0
+            0xD65F03C0,  # ret
+        )
+        m.write(worker, struct.pack("<7I", *code), force=True)
+        handle = self.start(worker, m.alloc(struct.pack("<3Qq", epoll, output, 1, -1)))
+        self.raw(124)
+        self.assertTrue(any(e.get("wait") == "epoll" for e in m.events))
+        self.assertEqual(self.raw(64, counter, m.alloc(struct.pack("<Q", 3)), 8), 8)
+        result = m.alloc(8)
+        self.assertEqual(self.call("pthread_join", handle, result), 0)
+        self.assertEqual(m.rq(result), 1)
+        self.assertEqual(struct.unpack("<I4xQ", m.read(output, 16)), (1, cookie))
+        self.assertEqual(self.raw(63, counter, result, 8), 8)
+        self.assertEqual(m.rq(result), 3)
+        before = self.android.clocks[1]
+        self.assertEqual(self.call("epoll_wait", epoll, output, 1, 5), 0)
+        self.assertEqual(self.android.clocks[1] - before, 5_000_000)
+
+    def test_eventfd_alias_lifetime_and_epoll_oneshot(self):
+        m = self.m
+        counter = self.raw(19, 2, 0x80801)
+        duplicate = self.raw(23, counter)
+        epoll = self.raw(20, 0)
+        interest = m.alloc(struct.pack("<I4xQ", (1 << 30) | 1, 71))
+        output = m.alloc(16)
+        self.assertEqual(self.raw(21, epoll, 1, counter, interest), 0)
+        self.assertEqual(self.raw(21, epoll, 1, counter, interest), (-17) & MASK64)
+        self.assertEqual(self.raw(22, epoll, output, 1, 0, 0, 0), 1)
+        self.assertEqual(self.raw(22, epoll, output, 1, 0, 0, 0), 0)
+        self.assertEqual(self.raw(21, epoll, 3, counter, interest), 0)
+        self.assertEqual(self.raw(57, counter), 0)
+        self.assertEqual(self.raw(22, epoll, output, 1, 0, 0, 0), 1)
+        self.assertEqual(m.rq(output + 8), 71)
+        for _ in range(2):
+            self.assertEqual(self.raw(63, duplicate, output, 8), 8)
+            self.assertEqual(m.rq(output), 1)
+        self.assertEqual(self.raw(63, duplicate, output, 8), (-11) & MASK64)
+        self.assertEqual(self.raw(57, duplicate), 0)
+        self.assertEqual(self.raw(22, epoll, output, 1, 0, 0, 0), 0)
+
     def test_native_sigwait_receives_a_thread_directed_signal(self):
         m, android = self.m, self.android
         mask = m.alloc(struct.pack("<Q", 1 << 9))  # SIGUSR1

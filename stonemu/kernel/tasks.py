@@ -8,6 +8,7 @@ from unicorn import arm64_const as arm64
 
 from ..core.machine import PAGE
 from ..errors import ExecutionError, Unsupported
+from . import eventpoll
 
 
 CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND = 0x100, 0x200, 0x400, 0x800
@@ -40,6 +41,7 @@ class Task:
     signals: list = field(default_factory=list)
     wait: dict | None = None
     resume: tuple | None = None
+    poll_file: dict | None = None
 
 
 class TaskScheduler:
@@ -140,6 +142,7 @@ class TaskScheduler:
                     task.context = m.backend.context_save()
                     if self.action != "block":
                         self.ready.append(task.tid)
+                self._poll_waiters()
                 self._expire()
                 if not self.ready:
                     self._advance_time()
@@ -316,6 +319,21 @@ class TaskScheduler:
             return 0
         return self._block({"kind": "sleep", "deadline": deadline, "clock": clock, "explicit": explicit})
 
+    def wait_epoll(self, file, output, count, timeout, *, explicit):
+        deadline = self._now(1) + timeout * 1_000_000 if timeout > 0 else None
+        result = self._block({"kind": "epoll", "output": output, "count": count, "deadline": deadline,
+                              "clock": 1, "explicit": explicit})
+        self.current.poll_file = file
+        return result
+
+    def _poll_waiters(self):
+        for task in self.tasks.values():
+            if task.poll_file is not None:
+                wait = task.wait
+                result = eventpoll.collect(self.android, task.poll_file, wait["output"], wait["count"])
+                if result:
+                    self._resume(task, result)
+
     def _timespec(self, address):
         if not self.machine.contains(address, 16, 1):
             return -14
@@ -408,6 +426,7 @@ class TaskScheduler:
             if not queue:
                 del self.waiters[wait["address"]]
         task.wait = None
+        task.poll_file = None
         task.resume = (result, wait["explicit"])
         self.ready.append(task.tid)
 
@@ -418,7 +437,7 @@ class TaskScheduler:
         for task in self.tasks.values():
             wait = task.wait
             if wait and wait["deadline"] is not None and wait["deadline"] <= self._now(wait["clock"]):
-                result = {"futex": -110, "signal": -11, "sleep": 0}[wait["kind"]]
+                result = {"futex": -110, "signal": -11, "sleep": 0, "epoll": 0}[wait["kind"]]
                 self._resume(task, result)
 
     def _advance_time(self):

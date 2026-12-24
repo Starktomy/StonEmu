@@ -13,6 +13,7 @@ import zlib
 from ..errors import ArtifactError, ExecutionError, Unsupported
 from ..interfaces import SyscallHandler
 from ..io import integer
+from ..kernel import eventpoll
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
@@ -1111,6 +1112,11 @@ class Android(SyscallHandler):
         if size > 16 * 1024 * 1024:
             raise ExecutionError("VFS read budget")
         record = self.fds[fd]
+        if "eventfd" in record:
+            result = eventpoll.read_counter(self, record, pointer, size)
+            return self.error(-result) if result < 0 else result
+        if "epoll" in record:
+            return self.error(22)
         if record.get("socket"):
             return self.error(11)
         if "pipe" in record:
@@ -1165,6 +1171,11 @@ class Android(SyscallHandler):
             return size
         if record is None:
             return self.error(9)
+        if "eventfd" in record:
+            result = eventpoll.write_counter(self, record, pointer, size)
+            return self.error(-result) if result < 0 else result
+        if "epoll" in record:
+            return self.error(22)
         if record.get("socket"):
             if not record.get("logd"):
                 return self.error(89)
@@ -1237,8 +1248,10 @@ class Android(SyscallHandler):
         self._sync_file_mmaps(fd=fd)
         del self.fds[fd]
         self.fd_flags.pop(fd, None)
-        if "pipe" in record and not any(r is record for r in self.fds.values()):
-            record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
+        if ("pipe" in record or "eventfd" in record) and not any(r is record for r in self.fds.values()):
+            record["poll_closed"] = True
+            if "pipe" in record:
+                record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
         return 0
 
     def _sync_file_mmaps(self, *, path=None, fd=None, start=0, end=1 << 64):
@@ -2007,6 +2020,19 @@ class Android(SyscallHandler):
         number = m.reg(0) if explicit else m.reg(8)
         args = [m.reg(i + (1 if explicit else 0)) for i in range(6)]
         m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
+        if 19 <= number <= 22:
+            if number == 19:  # eventfd2
+                result = eventpoll.eventfd(self, *args[:2])
+            elif number == 20:  # epoll_create1
+                result = eventpoll.create(self, args[0])
+            elif number == 21:  # epoll_ctl
+                result = eventpoll.control(self, *args[:4])
+            else:  # epoll_pwait
+                timeout = args[3] & 0xFFFFFFFF
+                if timeout >= 1 << 31:
+                    timeout -= 1 << 32
+                result = eventpoll.wait(self, *args[:3], timeout, args[4], explicit=explicit)
+            return self.error(-result) if result == -1 or explicit and result < 0 else result
         if self.scheduler:
             if number == 220:
                 result = self.scheduler.clone(*args[:5])
@@ -2348,7 +2374,7 @@ class Android(SyscallHandler):
             record = self.fds.get(fd)
             if record is None or record["flags"] & O_PATH:
                 return -9
-            if "pipe" in record:
+            if "pipe" in record or "eventfd" in record or "epoll" in record:
                 return -29  # ESPIPE
             area = record.get("file", {}).get("ashmem")
             if area is None and record.get("file", {}).get("device"):
@@ -2375,7 +2401,7 @@ class Android(SyscallHandler):
             entry = self.fds.get(fd)
             if not entry or entry["flags"] & O_PATH or entry["flags"] & 3 == 1:
                 return -9
-            if "pipe" in entry or "file" not in entry:
+            if "pipe" in entry or "eventfd" in entry or "epoll" in entry or "file" not in entry:
                 return -29
             if offset >= 1 << 63 or size > 16 * 1024 * 1024:
                 return -22
