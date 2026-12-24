@@ -1423,8 +1423,10 @@ class Android(SyscallHandler):
             self._thread_states.pop(handle, None)
             raise
         state.update(stack=stack, tls_base=context["base"])
-        self._next_tid += 1
-        tid = self._next_tid
+        tid = entry.get("looper_tid")
+        if tid is None:
+            self._next_tid += 1
+            tid = self._next_tid
         m.write(context["thread"] + 0x10, struct.pack("<I", self.pid))
         m.write(context["thread"] + 0x14, struct.pack("<I", tid))
         saved = {
@@ -1468,7 +1470,12 @@ class Android(SyscallHandler):
         finally:
             if self.loader is not None:
                 self.loader.detach_tls(context["tls"])
-            self.event_loop.retire(tid)
+            # HandlerThread keeps its logical TID and Looper between cooperative turns.
+            # Each turn still owns a fresh native stack, TLS and JNIEnv.
+            if "looper_tid" in entry:
+                self._ready_threads.pop(handle, None)
+            else:
+                self.event_loop.retire(tid)
             self._thread_calls.pop()
             state.pop("running", None)
             m.active_stack = saved["active_stack"]
@@ -1485,12 +1492,14 @@ class Android(SyscallHandler):
                 self.jni.pending_exception = saved["pending"]
                 self.jni.main_thread = saved["java_thread"]
                 m.free(env_cell)
-            if not completed:
+            if not completed or "looper_tid" in entry:
                 self._release_worker(handle)
             resolver = getattr(self.vfs, "resolver", None)
             if resolver is not None and getattr(resolver, "proc", None) is not None:
                 resolver.proc.remove_thread(tid)
         self._ready_threads.pop(handle, None)
+        if "looper_tid" in entry:
+            return result
         entry.update(executed=True, trigger=trigger, return_value=hex(result))
         self._thread_results[handle] = result
         m.event("deferred-thread-run", handle=hex(handle), start=hex(entry["start_routine"]),
@@ -1506,6 +1515,7 @@ class Android(SyscallHandler):
     def _yield_thread(self, m):
         # Cooperative scheduling only. Limit nested clones when workers yield recursively.
         if len(self._thread_calls) < 2:
+            self.event_loop.ready_workers()
             for handle, entry in self._ready_threads.items():
                 if not self._thread_states.get(handle, {}).get("running"):
                     self._execute_deferred_thread(m, entry, "sched_yield")
@@ -1520,6 +1530,7 @@ class Android(SyscallHandler):
         if m is not self.m:
             raise ArtifactError("thread belongs to a different machine")
         results = []
+        self.event_loop.ready_workers()
         for handle, entry in tuple(self._ready_threads.items()):
             if handle not in self._ready_threads or self._thread_states.get(handle, {}).get("running"):
                 continue

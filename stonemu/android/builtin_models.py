@@ -1088,4 +1088,6 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
 
     from .preferences import install_preferences
     install_preferences(android, jni, register, data_dir)
+    from .java_looper import install_looper
+    on_main = install_looper(android, jni, register)
     return state

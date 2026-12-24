@@ -46,6 +46,9 @@ class EventLoop:
         self.manager = self.array = self.time = 0
         self.serial = 0
         self.active_frames = {}
+        self.java_serial = 0
+        self.java_workers = {}
+        self.java_dispatch = None
         self.interval = integer(android.env.get("frame_interval_ns", 16_666_667),
                                 "frame interval", maximum=1_000_000_000)
         rows = android.env.get("sensors", [])
@@ -102,15 +105,30 @@ class EventLoop:
         return self.threads.get(self.a._active_tid, 0)
 
     def prepare(self, m):
-        if not self.current(m):
-            handle = m.alloc(16)
-            self.threads[self.a._active_tid] = handle
-            self.loopers[handle] = dict(refs=1, awake=False, choreographer=0, frames=[], refresh=set())
-        return self.current(m)
+        return self.prepare_for(self.a._active_tid)
+
+    def prepare_for(self, tid):
+        if tid not in self.threads:
+            handle = self.a.m.alloc(16)
+            self.threads[tid] = handle
+            self.loopers[handle] = dict(refs=1, awake=False, choreographer=0, frames=[], refresh=set(),
+                                        messages=[], java=0, quitting=False)
+        return self.threads[tid]
+
+    def ready_workers(self):
+        for handle, entry in self.java_workers.items():
+            messages = self.loopers[handle]["messages"]
+            if messages and messages[0][0] <= self.now():
+                self.a._ready_threads.setdefault(handle, entry)
+            else:
+                self.a._ready_threads.pop(handle, None)
 
     def retire(self, tid):
         handle = self.threads.pop(tid, None)
         if handle:
+            self.java_workers.pop(handle, None)
+            self.a._ready_threads.pop(handle, None)
+            self.loopers[handle].update(quitting=True, messages=[])
             self.drop(handle)
 
     def drop(self, handle):
@@ -309,11 +327,15 @@ class EventLoop:
                 due = self.now() + max(0, first[0] - self.boot_time())
                 if ready is None or due < ready[0]:
                     ready = due, q
-        next_time = min((t for t in (frame, ready and ready[0]) if t is not None), default=None)
+        message = loop["messages"][0][0] if loop["messages"] else None
+        next_time = min((t for t in (frame, message, ready and ready[0]) if t is not None), default=None)
         if next_time is None or (timeout >= 0 and next_time > self.now() + timeout * 1_000_000):
             self.advance(self.now() + max(0, timeout) * 1_000_000)
             return -3
         self.advance(next_time)
+        if message == next_time:
+            self.java_dispatch(loop)
+            return -2
         if frame == next_time:
             # Snapshot this turn. Posts by the callback belong to a future frame.
             pending, later = [], []
