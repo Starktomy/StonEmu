@@ -27,6 +27,8 @@ class RuntimeCheckpoint:
         runtime = loader.runtime
         owners = [m, loader, *loader.images.values()]
         if runtime is not None:
+            if getattr(runtime, "binder_domain", None) is not None and runtime.binder_domain.shared:
+                raise ArtifactError("checkpoint requires an independent Binder domain")
             scheduler = getattr(runtime, "scheduler", None)
             if scheduler and (len(scheduler.tasks) > 1 or scheduler.failed):
                 raise ArtifactError("checkpoint requires all native worker tasks to have exited")

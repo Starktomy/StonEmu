@@ -239,6 +239,7 @@ class Android(SyscallHandler):
         self.jni = None
         self.loader = None
         self.linker = None
+        self.binder_domain = None
         self.application_target_sdk = 33
         self.logcat = Logcat(self)
         self._real_free_address = 0
@@ -1090,7 +1091,7 @@ class Android(SyscallHandler):
             self.next_fd += 1
         entry = {"path": path, "file": file, "flags": flags, "position": 0, "eof": False, "error": 0}
         if file.get("binder") and not flags & O_PATH:
-            entry["binder"] = BinderProcess(self)
+            entry["binder"] = BinderProcess(self, self.binder_domain)
         if directory:
             entry.update(directory=True, dir_index=0)
         self.fds[fd] = entry
@@ -1242,6 +1243,8 @@ class Android(SyscallHandler):
         self._sync_file_mmaps(fd=fd)
         del self.fds[fd]
         self.fd_flags.pop(fd, None)
+        if "binder" in record and not any(r is record for r in self.fds.values()):
+            record["binder"].close()
         if ("pipe" in record or "eventfd" in record) and not any(r is record for r in self.fds.values()):
             record["poll_closed"] = True
             if "pipe" in record:
@@ -2105,7 +2108,8 @@ class Android(SyscallHandler):
             if not record or record.get("flags", 0) & O_PATH:
                 return -9
             if "binder" in record:
-                result = record["binder"].ioctl(args[1] & 0xFFFFFFFF, args[2])
+                result = record["binder"].ioctl(args[1] & 0xFFFFFFFF, args[2], explicit=explicit,
+                                               nonblocking=bool(record["flags"] & 0x800))
                 return self.error(-result) if result == -1 or explicit and result < 0 else result
             area = record.get("file", {}).get("ashmem")
             if area is None:

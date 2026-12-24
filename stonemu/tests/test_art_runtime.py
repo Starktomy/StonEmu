@@ -230,7 +230,11 @@ namespace.vendor_only.visible = true
         self.assertEqual(m.read(data, size), struct.pack("<iIIQQi", 0, 0x73622A85, 0, 0, 0, 0))
         self.assertEqual(send(struct.pack("<IQ", 0x40086303, data)), b"")
         unknown = struct.pack("<I", 0x40406300) + transaction.pack(0, 0, 8, 0, 0, 0, 0, 0, 0, 0)
-        self.assertEqual(send(unknown), struct.pack("<II", 0x7206, 0x7211))
+        result = send(unknown)
+        self.assertEqual(struct.unpack_from("<II", result), (0x7206, 0x80407203))
+        reply = transaction.unpack_from(result, 8)
+        self.assertEqual(reply[3] & 8, 8)  # TF_STATUS_CODE
+        self.assertEqual(struct.unpack("<i", m.read(reply[-2], 4)), (-22,))
         self.assertEqual(syscall(29, fd, 0xC0046209, 0), (-14) & MASK64)
 
     def test_apk_workspace_provides_pinned_code_without_a_primary_app_so(self):

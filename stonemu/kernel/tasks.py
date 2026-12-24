@@ -42,6 +42,7 @@ class Task:
     wait: dict | None = None
     resume: tuple | None = None
     poll_file: dict | None = None
+    binder_wait: tuple | None = None
 
 
 class TaskScheduler:
@@ -147,7 +148,10 @@ class TaskScheduler:
                 if not self.ready:
                     self._advance_time()
                 if not self.ready:
-                    m.failure = "guest deadlock: every runnable thread is blocked"
+                    self._wait_external(deadline)
+                if not self.ready:
+                    if m.failure is None:
+                        m.failure = "guest deadlock: every runnable thread is blocked"
                     break
                 task = self.tasks[self.ready.popleft()]
         finally:
@@ -217,6 +221,11 @@ class TaskScheduler:
 
     def _reap(self, task):
         a, m = self.android, self.machine
+        if a.binder_domain is not None:
+            with a.binder_domain.lock():
+                for process in a.binder_domain.processes:
+                    if process.android is a and not process.closed:
+                        process.thread_exit(task.tid)
         if task.clear_tid and m.contains(task.clear_tid, 4, 2):
             m.write(task.clear_tid, bytes(4))
             self.wake(task.clear_tid, 1, FUTEX_BITSET_MATCH_ANY)
@@ -333,6 +342,32 @@ class TaskScheduler:
                 result = eventpoll.collect(self.android, task.poll_file, wait["output"], wait["count"])
                 if result:
                     self._resume(task, result)
+            if task.binder_wait is not None:
+                process, arg = task.binder_wait
+                result = process.receive(task.tid, arg)
+                if result is not None:
+                    self._resume(task, result)
+
+    def wait_binder(self, process, arg, *, explicit):
+        result = self._block({"kind": "binder", "deadline": None, "clock": 1, "explicit": explicit})
+        self.current.binder_wait = (process, arg)
+        return result
+
+    def _wait_external(self, deadline):
+        domain = self.android.binder_domain
+        if domain is None or not domain.shared or not any(task.binder_wait for task in self.tasks.values()):
+            return
+        with domain.lock():
+            while not self.ready:
+                self._poll_waiters()
+                if self.ready:
+                    return
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    self.machine.failure = "native Binder transaction wait budget exhausted"
+                    return
+                # Only wait after Unicorn has saved the blocked CPU context.
+                domain.condition.wait(timeout=remaining)
 
     def _timespec(self, address):
         if not self.machine.contains(address, 16, 1):
@@ -427,6 +462,7 @@ class TaskScheduler:
                 del self.waiters[wait["address"]]
         task.wait = None
         task.poll_file = None
+        task.binder_wait = None
         task.resume = (result, wait["explicit"])
         self.ready.append(task.tid)
 

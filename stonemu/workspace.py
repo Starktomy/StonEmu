@@ -341,7 +341,7 @@ class Workspace:
         template = row["template"]
         return Module(checked_bytes(child_path(self.root, template["file"]), template["sha256"]))
 
-    def build(self, *, environment=None, trace=False, backend=None, compact_reports=False):
+    def build(self, *, environment=None, trace=False, backend=None, compact_reports=False, binder_domain=None):
         from .core.machine import Machine
         from .core.loader import Loader
         from .android.runtime import Android
@@ -360,6 +360,10 @@ class Workspace:
                           stack_size=settings.get("main_stack_size", 4 * 1024 * 1024),
                           max_memory=(1024 if self.art else 512) * 1024 * 1024)
         android = Android(machine, environment_for(self.platform, settings))
+        if self.art is not None or binder_domain is not None:
+            from .kernel.binder import BinderDomain
+
+            android.binder_domain = binder_domain if binder_domain is not None else BinderDomain()
         if self.packages:
             from .android.assets import Assets
             android.assets = Assets(android, self.packages)
@@ -393,7 +397,7 @@ class Workspace:
             if self.packages and row["path"] in self.packages.archives:
                 android.files[row["path"]].update(readonly=True, mode=0o100444)
         mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf,
-                      sdk_data_models="data_symbol_models" not in settings, native_binder=self.art is not None)
+                      sdk_data_models="data_symbol_models" not in settings, native_binder=android.binder_domain is not None)
         if self.art is not None:
             android.linker.platform_libraries = self.art
             android.linker.namespaces = deepcopy(self.art.namespaces)
