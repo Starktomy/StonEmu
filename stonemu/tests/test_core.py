@@ -172,6 +172,31 @@ class ElfTests(unittest.TestCase):
         self.assertEqual(m.rq(0x10000000 + ma["got"]), image.address("provider"))
         self.assertIsNone(loader.resolve("provider", version={"name": "VER_B"})[0])
 
+        m = Machine()
+        loader = Loader(m)
+        loader.add("main", main, 0x10000000)
+        different = Elf(elf_image(export="provider", soname="other.so")[0])
+        loader.add("other", different, 0x20000000)
+        version = {"name": "VER_A", "library": "dep.so"}
+        self.assertIsNone(loader.resolve("provider", version=version)[0])
+        plain = Elf(elf_image(export="provider", soname="dep.so")[0])
+        image = loader.add("dep", plain, 0x30000000)
+        loader.relocate()
+        self.assertEqual(m.rq(0x10000000 + ma["got"]), image.address("provider"))
+        self.assertIsNone(loader.resolve("provider", version={"name": "VER_A"})[0])
+        self.assertIn("unversioned-provider", [b.get("resolution") for b in loader.bindings])
+
+        # The defining DSO can have a version table and still export a global
+        # symbol without a version, as the Android 13 libz does for adler32.
+        raw = bytearray(versions(elf_image(layout=1, export="provider", relative=False)[0], da, defined=True))
+        struct.pack_into("<H", raw, 0x1702, 1)
+        m = Machine()
+        loader = Loader(m)
+        image = loader.add("dep", Elf(bytes(raw)), 0x20000000)
+        self.assertIsNone(loader.resolve("provider", version=version)[0])
+        self.assertEqual(loader.resolve("provider", version={"name": "VER_B", "library": "dep.so"})[0],
+                         image.address("provider"))
+
     def test_ifunc_resolver_relocation(self):
         raw, at = elf_image(imports=["provider"], export="provider", ifunc=True)
         fixed = bytearray(raw)

@@ -13,6 +13,7 @@ DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB = 1, 4, 5, 6
 DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT = 7, 8, 9, 10, 11
 DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ = 12, 25, 27
 DT_GNU_HASH = 0x6FFFFEF5
+DT_VERSYM = 0x6FFFFFF0
 DT_ANDROID_RELA, DT_ANDROID_RELASZ = 0x60000011, 0x60000012
 DT_RELRSZ, DT_RELR, DT_RELRENT = 35, 36, 37
 MAX_ENTRIES = 1_000_000
@@ -276,11 +277,13 @@ class Elf:
 
     def _versions(self):
         d = self.dynamic
-        if 0x6FFFFFF0 not in d:
+        self.version_definitions = frozenset()
+        if DT_VERSYM not in d:
             if any(tag in d for tag in (0x6FFFFFFC, 0x6FFFFFFE)):
                 raise ArtifactError("ELF version tables without VERSYM")
             return [None] * len(self.symbols)
-        indices = struct.unpack("<" + "H" * len(self.symbols), self.at(d[0x6FFFFFF0], 2 * len(self.symbols)))
+        self.version_indices = struct.unpack("<" + "H" * len(self.symbols),
+                                             self.at(d[DT_VERSYM], 2 * len(self.symbols)))
         mapping = {}
         traversed = 0
         for address_tag, count_tag, definition in ((0x6FFFFFFC, 0x6FFFFFFD, True), (0x6FFFFFFE, 0x6FFFFFFF, False)):
@@ -314,8 +317,9 @@ class Elf:
                 if i < count - 1 and following < (20 if definition else 16):
                     raise ArtifactError("invalid ELF version next")
                 address += following
+        self.version_definitions = frozenset(item["name"] for item in mapping.values() if item["definition"])
         result = []
-        for value in indices:
+        for value in self.version_indices:
             index = value & 0x7FFF
             if index > 1 and index not in mapping:
                 raise ArtifactError("undefined ELF symbol version index")

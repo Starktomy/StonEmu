@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import struct
 import time
 
-from .elf import DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, MAX_IMAGES, PT_TLS, Elf
+from .elf import DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_VERSYM, MAX_IMAGES, PT_TLS, Elf
 from .machine import PAGE, MASK64
 from ..errors import ArtifactError, ExecutionError, Unsupported
 
@@ -257,18 +257,27 @@ class Loader:
 
     def _find_provider(self, name, version=None):
         # Lookup scope follows explicit manifest load order, not arbitrary disk search.
-        cache_key = (name, version["name"] if version else None)
+        library = version.get("library") if version else None
+        cache_key = (name, version["name"] if version else None, library)
         if cache_key in self._provider_cache:
             return self._provider_cache[cache_key]
-        candidates = []
+        candidates, unversioned = [], []
         for image in self.images.values():
             for symbol in self._symbols_for(image).get(name, ()):
                 actual = image.elf.versions[symbol.index]
                 if version and (not actual or actual["name"] != version["name"]):
+                    if library == image.elf.soname and (
+                            DT_VERSYM not in image.elf.dynamic or
+                            ((image.elf.version_indices[symbol.index] & 0x7FFF) == 1 and
+                             version["name"] not in image.elf.version_definitions)):
+                        # Bionic permits unversioned global definitions when the
+                        # provider lacks the requested version. Preserve DT_VERNEED's SONAME.
+                        unversioned.append((symbol.weak, image, symbol))
                     continue
                 if version is None and actual and actual["hidden"]:
                     continue
                 candidates.append((symbol.weak, image, symbol))
+        candidates = candidates or unversioned
         result = None
         if candidates:
             _, image, symbol = next((c for c in candidates if not c[0]), candidates[0])
@@ -431,6 +440,8 @@ class Loader:
                     if found is not None:
                         provider_image, provider_symbol = found
                         provider = provider_image.key
+                        if binding["version"] and not provider_image.elf.versions[provider_symbol.index]:
+                            binding["resolution"] = "unversioned-provider"
                         if provider_symbol.info & 15 == 10:
                             resolver = provider_image.base + provider_symbol.value
                             binding["provider"] = provider_image.key
