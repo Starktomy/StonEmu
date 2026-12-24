@@ -84,6 +84,7 @@ class Machine:
         self.tail_target = None
         self.reservations = []
         self.shared_views = []
+        self.mmap_min = 0x10000
         self.mmap_base = self.mmap_next = 0x500000000000
         self.mmap_limit = 0x600000000000
         self.tls_region = 0x730000000000
@@ -271,9 +272,9 @@ class Machine:
             return item
         return None
 
-    def _range_free(self, address, size):
+    def _range_free(self, address, size, *, minimum=None):
         end = address + size
-        return (self.mmap_base <= address and end <= self.mmap_limit and
+        return ((self.mmap_base if minimum is None else minimum) <= address and end <= self.mmap_limit and
                 not any(r.address < end and address < r.address + r.size for r in self.regions) and
                 not any(item["address"] < end and address < item["address"] + item["size"]
                         for item in self.reservations))
@@ -295,8 +296,11 @@ class Machine:
             return address
         raise ExecutionError("mmap virtual address budget exhausted")
 
-    def reserve(self, size, label, *, backing="anonymous"):
-        address = self.find_mmap_space(size)
+    def reserve(self, size, label, *, backing="anonymous", hint=0):
+        if type(size) is not int or size <= 0 or size % PAGE:
+            raise ExecutionError("reservation size must be page aligned")
+        hint &= -PAGE
+        address = hint if hint and self._range_free(hint, size, minimum=self.mmap_min) else self.find_mmap_space(size)
         self.mmap_next = max(self.mmap_next, address + size)
         item = {"address": address, "size": size, "label": label, "backing": backing}
         self.reservations.append(item)
@@ -320,32 +324,40 @@ class Machine:
             self.reservations.append(right)
         self._reservation_index = None
 
-    def mmap_anonymous(self, size, permissions, *, label="mmap"):
-        return self.mmap_new(size, permissions, label, backing="anonymous")
+    def mmap_anonymous(self, size, permissions, *, label="mmap", hint=0):
+        return self.mmap_new(size, permissions, label, backing="anonymous", hint=hint)
 
-    def mmap_new(self, size, permissions, label, *, backing, shared=None, offset=0, max_prot=7):
+    def mmap_new(self, size, permissions, label, *, backing, shared=None, offset=0, max_prot=7,
+                 hint=0, populate=None):
         """Allocate a guest mapping. Only untouched anonymous PROT_NONE pages may stay sparse."""
         if max_prot & ~7 or permissions & ~max_prot:
             raise ExecutionError("invalid mmap permissions")
         cursor = self.mmap_next
-        address = self.reserve(size, label, backing=backing)
+        address = self.reserve(size, label, backing=backing, hint=hint)
         if max_prot != 7:
             self.reservations[-1]["max_prot"] = max_prot
         if backing == "anonymous" and not permissions:
             return address
+        mapped = False
         try:
             if sum(r.size for r in self.regions) + size > self.max_memory:
                 raise ExecutionError("machine memory budget exceeded by mmap commit")
             self.map(address, size, permissions, label, shared=shared, offset=offset)
+            mapped = True
+            if populate is not None:
+                populate(address)
         except Exception:
+            if mapped:
+                self._clear_pages(address, size)
             self._release_reservation(address, size)
             self.mmap_next = cursor
             raise
         return address
 
-    def mmap_fixed(self, address, size, permissions, *, label="mmap-fixed"):
-        """Replace the reserved range with fresh anonymous pages, matching MAP_FIXED inside one reservation."""
-        if permissions & ~7:
+    def mmap_fixed(self, address, size, permissions, *, label="mmap-fixed", backing="anonymous",
+                   shared=None, offset=0, max_prot=7, populate=None):
+        """Replace part of a reservation, restoring its mappings if installation fails."""
+        if max_prot & ~7 or permissions & ~max_prot:
             raise ExecutionError("invalid mmap permissions")
         if (type(address) is not int or type(size) is not int or address <= 0 or size <= 0 or
                 address % PAGE or size % PAGE or address + size >= 1 << 64):
@@ -353,15 +365,32 @@ class Machine:
         item = self._reservation(address, size)
         if item is None:
             raise ExecutionError("MAP_FIXED outside an mmap reservation")
-        self._clear_pages(address, size, replacement=size if permissions else 0)
-        if item["backing"] != "anonymous":
+        committed = bool(permissions) or backing != "anonymous"
+        replaced = list(self.mapped_spans(address, size))
+        if committed and sum(r.size for r in self.regions) - sum(r.size for r in replaced) + size > self.max_memory:
+            raise ExecutionError("machine memory budget exceeded by fixed mmap")
+        saved = self._save_mapped_spans(replaced)
+        if replaced:
+            self._clear_pages(address, size)
+        mapped = False
+        try:
+            if committed:
+                self.map(address, size, permissions, label, shared=shared, offset=offset)
+                mapped = True
+                if populate is not None:
+                    populate(address)
+        except Exception:
+            if mapped:
+                self._clear_pages(address, size)
+            self._restore_mapped_spans(saved)
+            raise
+        if item["backing"] != "anonymous" or backing != "anonymous":
             self._release_reservation(address, size)
-            self.reservations.append(dict(address=address, size=size, label=label, backing="anonymous"))
-        if permissions:
-            self.map(address, size, permissions, label)
+            self.reservations.append(dict(address=address, size=size, label=label, backing=backing, max_prot=max_prot))
+            self._reservation_index = None
         return address
 
-    def _clear_pages(self, address, size, *, replacement=0):
+    def _clear_pages(self, address, size):
         """Remove committed spans and shared views, independently of virtual reservations."""
         end = address + size
         updated, removed = [], []
@@ -376,8 +405,6 @@ class Machine:
                 updated.append(Region(start, first - start, region.permissions, region.label))
             if last < stop:
                 updated.append(Region(last, stop - last, region.permissions, region.label))
-        if replacement and sum(region.size for region in updated) + replacement > self.max_memory:
-            raise ExecutionError("machine memory budget exceeded by fixed mmap")
         for first, length in removed:
             self.backend.mem_unmap(first, length)
         self._remove_shared_views(address, end)
@@ -500,6 +527,30 @@ class Machine:
             data = self.backend.mem_read(src + offset, min(1 << 20, size - offset))
             self.backend.mem_write(dst + offset, data)
 
+    def _save_mapped_spans(self, spans):
+        pin = getattr(self.backend, "private_views", None)
+        saved = []
+        for region in spans:
+            view = self._shared_backing(region)
+            private = pin(region.address, region.size) if pin and not view else ()
+            chunks = [] if view or private else [
+                self.backend.mem_read(region.address + pos, min(1 << 20, region.size - pos))
+                for pos in range(0, region.size, 1 << 20)]
+            saved.append((region, view, private, chunks))
+        return saved
+
+    def _restore_mapped_spans(self, saved):
+        for region, view, private, chunks in saved:
+            if private:
+                self._map_private(region.address, region.size, region.permissions, private)
+                self.regions.append(region)
+                self._region_index = None
+                continue
+            buf, offset = view or (None, 0)
+            self.map(region.address, region.size, region.permissions, region.label, shared=buf, offset=offset)
+            for index, chunk in enumerate(chunks):
+                self.backend.mem_write(region.address + (index << 20), chunk)
+
     def _move_spans(self, spans, delta, limit, shared, initial, reuse=()):
         """Install at the destination before releasing the source. Only committed spans are copied."""
         created = []
@@ -531,7 +582,7 @@ class Machine:
         inplace = address == target
         dest = None if inplace else self._reservation(target, new_size)
         end = address + old_size
-        if not source or (inplace and not self._range_free(end, new_size - old_size)):
+        if not source or (inplace and not self._range_free(end, new_size - old_size, minimum=self.mmap_min)):
             raise ExecutionError("invalid remap range")
         if not inplace and ((not dest and not self._range_free(target, new_size))
                             or (address < target + new_size and target < end)):
@@ -571,28 +622,13 @@ class Machine:
             reuse = ()
             if pin and not keep and not sparse and shared is None:
                 reuse = pin(address, min(old_size, new_size))
-            saved = []
-            for r in replaced:
-                view = self._shared_backing(r)
-                private = pin(r.address, r.size) if pin and not view else ()
-                saved.append((r, view, private, [] if view or private else [
-                    self.backend.mem_read(r.address + pos, min(1 << 20, r.size - pos))
-                    for pos in range(0, r.size, 1 << 20)]))
+            saved = self._save_mapped_spans(replaced)
             if replaced:
                 self._clear_pages(target, new_size)
             try:
                 created = self._move_spans(planned, target - address, limit, shared, initial, reuse)
             except Exception:
-                for r, view, private, chunks in saved:
-                    if private:
-                        self._map_private(r.address, r.size, r.permissions, private)
-                        self.regions.append(r)
-                        self._region_index = None
-                        continue
-                    buf, offset = view or (None, 0)
-                    self.map(r.address, r.size, r.permissions, r.label, shared=buf, offset=offset)
-                    for i, chunk in enumerate(chunks):
-                        self.backend.mem_write(r.address + (i << 20), chunk)
+                self._restore_mapped_spans(saved)
                 raise
             if old_size and (not keep or sparse):
                 self._clear_pages(address, old_size)

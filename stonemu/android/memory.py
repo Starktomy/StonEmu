@@ -88,7 +88,7 @@ def munmap(android, address, length, *_):
     address &= ADDRESS_MASK
     size = _page_size(length)
     end = address + size
-    if address % PAGE or not length or address < m.mmap_base or end > m.mmap_limit:
+    if address % PAGE or not length or address < m.mmap_min or end > m.mmap_limit:
         return -22
     spans = [(address, end)]
     if m._reservation(address, size) is None:
@@ -173,7 +173,7 @@ def _remap(android, address, old_length, new_length, flags, target):
             if dest and dest["backing"] == "vfs":
                 android._sync_file_mmaps(start=target, end=target + new_size)
         elif (old_size and not keep and address + old_size == item["address"] + item["size"]
-              and m._range_free(address + old_size, new_size - old_size)):
+              and m._range_free(address + old_size, new_size - old_size, minimum=m.mmap_min)):
             target = address
         elif may_move:
             target = m.find_mmap_space(new_size)
@@ -198,23 +198,24 @@ def _remap(android, address, old_length, new_length, flags, target):
 
 def mmap(android, address, length, prot, flags, fd, offset):
     m = android.m
+    address &= ADDRESS_MASK
     if not length or length > MAX_LENGTH or prot & ~7 or offset % PAGE:
         return -22
     size = _page_size(length)
+    fixed = bool(flags & 0x10)
+    if fixed and (not address or address % PAGE):
+        return -22
     if flags & 0x20:  # MAP_ANONYMOUS ignores fd.
         if offset:
             return -22
         if flags & ~(0x2 | 0x20 | 0x10 | 0x4000) or not flags & 2:
             raise Unsupported(f"anonymous mmap flags {flags:#x} not modeled")
-        fixed = bool(flags & 0x10)
         if fixed:
-            if not address or address % PAGE:
-                return -22
             if m._reservation(address, size) is None:
                 raise Unsupported(f"MAP_FIXED outside a modeled reservation: {address:#x}+{size:#x}")
             android._sync_file_mmaps(start=address, end=address + size)
         try:
-            base = m.mmap_fixed(address, size, prot) if fixed else m.mmap_anonymous(size, prot)
+            base = m.mmap_fixed(address, size, prot) if fixed else m.mmap_anonymous(size, prot, hint=address)
         except ExecutionError:
             return -12
         if fixed:
@@ -229,11 +230,12 @@ def mmap(android, address, length, prot, flags, fd, offset):
     file = record["file"]
     if "ashmem" in file:
         return ashmem.mmap(android, file["ashmem"], length, prot, flags, offset)
-    if flags & ~3:
+    if flags & ~(3 | 0x10):
         raise Unsupported(f"VFS mmap flags {flags:#x} not modeled")
-    if flags not in (1, 2):
+    kind = flags & 3
+    if kind not in (1, 2):
         return -22
-    shared = flags == 1
+    shared = kind == 1
     mode = record["flags"] & 3
     may_write = not shared or (mode == 2 and not file.get("readonly"))
     if mode == 1 or (prot & 2 and not may_write):
@@ -243,22 +245,32 @@ def mmap(android, address, length, prot, flags, fd, offset):
         return -22
     if size > 512 * 1024 * 1024:
         return -12
+    if fixed and m._reservation(address, size) is None:
+        return -12
     android._sync_file_mmaps(path=path)
+    if fixed:
+        android._sync_file_mmaps(start=address, end=address + size)
+
+    def populate(base):
+        available = min(size, len(file["content"]) - offset)
+        for pos in range(0, available, 1 << 20):
+            count = min(available - pos, 1 << 20)
+            m.write(base + pos, read_file(file, offset + pos, count), force=True)
+
     try:
         if shared and not hasattr(m.backend, "mem_map_shared"):
             return -95
         cache = _file_cache(android, file) if shared else None
-        base = m.mmap_new(size, prot, "vfs-mmap:" + (path or "?"), backing="vfs",
-                          max_prot=7 if may_write else 5, shared=cache, offset=offset)
+        options = dict(label="vfs-mmap:" + (path or "?"), backing="vfs", max_prot=7 if may_write else 5,
+                       shared=cache, offset=offset, populate=None if shared else populate)
+        base = (m.mmap_fixed(address, size, prot, **options) if fixed
+                else m.mmap_new(size, prot, hint=address, **options))
     except (ExecutionError, MemoryError):
         if shared and not any(row["shared"] and row["file"] is file for row in android.file_mmaps):
             file.pop("mapped", None)
         return -12
-    if not shared:
-        available = min(size, len(file["content"]) - offset)
-        for pos in range(0, available, 1 << 20):
-            n = min(available - pos, 1 << 20)
-            m.write(base + pos, read_file(file, offset + pos, n), force=True)
+    if fixed:
+        _change_file_views(android, address, address + size)
     m._reservation(base, size).update(store=file, offset=offset, shared=shared, fd=fd, path=path)
     android.file_mmaps.append({"address": base, "length": length, "size": size,
                                "path": path, "offset": offset, "fd": fd, "prot": prot,

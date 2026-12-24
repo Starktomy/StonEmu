@@ -93,7 +93,7 @@ unidbg 0.9.8 的 [ARM64SyscallHandler](https://github.com/zhkl0228/unidbg/blob/c
 
 | 调用 | 当前行为 | 已知边界 |
 |---|---|---|
-| [mmap / munmap](https://android.googlesource.com/kernel/common/+/android13-5.15/mm/mmap.c) | 4 KiB 页，匿名 `PROT_NONE` 稀疏预留。释放可跨预留区和空洞，保留两侧偏移 | 仅在模拟器地址范围内释放。匿名 `MAP_FIXED` 要求已有单个预留区。单次新映射上限 1 TiB |
+| [mmap / munmap](https://android.googlesource.com/kernel/common/+/android13-5.15/mm/mmap.c) | 4 KiB 页，匿名 `PROT_NONE` 稀疏预留。空闲的客体地址可用作映射提示，支持 ART 的低 4 GiB 分配。匿名和 VFS 文件可在预留区内定址替换 | `MAP_FIXED` 的目标须位于单个预留区，失败时保留原映射。释放可跨预留区和空洞。单次新映射上限 1 TiB |
 | `mremap` | 匿名、VFS 文件和 ashmem 支持原址扩缩、`MAYMOVE`、`FIXED` 和等长 `DONTUNMAP`。旧长度为零时可复制共享视图。保留的匿名源区读零，私有文件源区从后备数据恢复，共享视图继续互通 | 源和已占用的目标各限单个预留区，移动内容需权限一致。拒绝重叠。扩容超过后备长度向上取整的页界返回 `-EOPNOTSUPP`。不模拟 `SIGBUS` 或 userfaultfd |
 | [mprotect](https://android.googlesource.com/kernel/common/+/android13-5.15/mm/mprotect.c) | 先检查起始地址对齐，长度向上取整，执行共享文件写权限和 ashmem 掩码检查 | 仅模拟读、写、执行位。未启用 MTE 或保护密钥 |
 | [msync](https://android.googlesource.com/kernel/common/+/android13-5.15/mm/msync.c) | `MS_SYNC` 按区间写回共享 VFS 文件。解除映射、替换页面和关闭描述符也触发相应写回 | 同一文件的共享映射、普通读写和截断使用同一份页数据。私有视图复制初值。无后台磁盘 I/O、锁页或跨进程同步 |

@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import patch
 
+from unicorn.arm64_const import UC_ARM64_REG_X8
+
 from stonemu.android import ashmem
 from stonemu.android.runtime import Android
 from stonemu.core.machine import Machine, PAGE
@@ -152,6 +154,50 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(self.android._close(fd), 0)
         self.assertEqual(self.android.files["/mapped"]["content"][:8], b"original")
         self.assertEqual(self.android.file_mmaps, [])
+
+    def test_guest_can_map_oat_segments_at_low_reserved_addresses(self):
+        m = self.m
+        svc = 0x60000
+        m.map(svc, PAGE, 5, "svc")
+        m.write(svc, bytes.fromhex("010000d4c0035fd6"), force=True)
+
+        def call(number, *args):
+            return m.call(svc, args, registers={UC_ARM64_REG_X8: number})
+
+        self.android.add_file("/boot.oat", b"a" * PAGE + b"b" * PAGE + b"data")
+        fd = call(56, -100, m.alloc(b"/boot.oat\0"), 0)
+        self.assertLess(fd, 100)
+        start = 0x70000000
+        self.assertEqual(call(222, start, 5 * PAGE, 0, 0x22, -1, 0), start)
+        self.assertEqual(call(222, start + PAGE, PAGE, 1, 0x12, fd, 0), start + PAGE)
+        self.assertEqual(call(222, start + 2 * PAGE, 4, 3, 0x12, fd, 2 * PAGE), start + 2 * PAGE)
+        self.assertEqual(m.mmap_next, m.mmap_base)
+        self.assertEqual(m.read(start + PAGE, 8), b"a" * 8)
+        self.assertEqual(m.read(start + 2 * PAGE, 8), b"data" + bytes(4))
+        m.write(start + 2 * PAGE, b"copy")
+        self.assertEqual(self.android.files["/boot.oat"]["content"][-4:], b"data")
+        self.assertEqual(call(215, start, 5 * PAGE), 0)
+        self.assertIsNone(m._reservation(start + PAGE, PAGE))
+        self.assertEqual(self.android.file_mmaps, [])
+
+    def test_failed_file_map_fixed_restores_replaced_shared_view(self):
+        m, android = self.m, self.android
+        android.add_file("/shared", b"a" * (3 * PAGE))
+        android.add_file("/replacement", b"b" * PAGE)
+        fd = android._open("/shared", 2)
+        other = android._open("/replacement", 0)
+        base = self.raw(222, 0, 3 * PAGE, 3, 1, fd)
+        alias = self.raw(222, 0, PAGE, 1, 1, fd, PAGE)
+        m.write(base + PAGE, b"old")
+        with patch.object(m.backend, "mem_map", side_effect=ExecutionError("allocation failed")):
+            self.assertEqual(self.raw(222, base + PAGE, PAGE, 1, 0x12, other), -12)
+        self.assertEqual(m.read(base + PAGE, 3), b"old")
+        self.assertEqual(m.read(alias, 3), b"old")
+        self.assertIsNotNone(m._reservation(base, 3 * PAGE))
+        self.assertEqual(self.raw(222, base + PAGE, PAGE, 1, 0x12, other), base + PAGE)
+        self.assertEqual(m.read(base + PAGE, 3), b"bbb")
+        self.assertEqual(m.read(alias, 3), b"old")
+        self.assertEqual(m._reservation(base + 2 * PAGE, PAGE)["offset"], 2 * PAGE)
 
     def test_shared_file_aliases_read_write_checkpoint_growth_and_truncate(self):
         m, a = self.m, self.android

@@ -149,6 +149,7 @@ class Android(SyscallHandler):
                 raise ArtifactError("mmap layout requires 0 < base < limit")
             machine.mmap_base = machine.mmap_next = base
             machine.mmap_limit = limit
+            machine.mmap_min = base
         self.generic_models = self.env.get("imports", {})
         if not isinstance(self.generic_models, dict) or len(self.generic_models) > 4096:
             raise ArtifactError("invalid explicit import models")
