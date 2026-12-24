@@ -483,82 +483,115 @@ class Machine:
                 yield Region(start, stop - start, r.permissions, r.label)
             index += 1
 
-    def grow_anonymous(self, item, size, permissions):
-        """Extend an anonymous reservation if its immediate successor range is free."""
-        end = item["address"] + item["size"]
-        if item["backing"] != "anonymous" or size <= 0 or not self._range_free(end, size):
-            return False
-        if permissions:
-            if sum(r.size for r in self.regions) + size > self.max_memory:
-                raise ExecutionError("machine memory budget exceeded by anonymous growth")
-            self.map(end, size, permissions, item["label"])
-        item["size"] += size
-        self.mmap_next = max(self.mmap_next, end + size)
-        return True
+    def _copy_mapping(self, src, dst, size):
+        for offset in range(0, size, 1 << 20):
+            data = self.backend.mem_read(src + offset, min(1 << 20, size - offset))
+            self.backend.mem_write(dst + offset, data)
 
-    def _save_spans(self, spans):
-        chunk = 1 << 20
-        return [(r, [self.backend.mem_read(r.address + pos, min(chunk, r.size - pos))
-                     for pos in range(0, r.size, chunk)]) for r in spans]
+    def _move_spans(self, spans, delta, limit, shared, initial):
+        """Install at the destination before releasing the source. Only committed spans are copied."""
+        created = []
+        try:
+            for r in spans:
+                dst = r.address + delta
+                if shared is not None:
+                    data, offset = shared
+                    self.backend.mem_map_shared(dst, r.size, r.permissions, data, offset)
+                else:
+                    self.backend.mem_map(dst, r.size, r.permissions)
+                created.append(Region(dst, r.size, r.permissions, r.label))
+                if shared is None:
+                    size = max(0, min(r.size, limit - r.address))
+                    self._copy_mapping(r.address, dst, size)
+                    if initial and size < r.size:
+                        initial(dst + size, size, r.size - size)
+        except Exception:
+            for r in created:
+                self.backend.mem_unmap(r.address, r.size)
+            raise
+        return created
 
-    def _restore_spans(self, saved, delta=0, *, limit=None, mapped=False):
-        for r, chunks in saved:
-            size = r.size if limit is None else min(r.size, limit - r.address)
-            if size <= 0:
-                break
-            address = r.address + delta
-            if not mapped:
-                self.map(address, size, r.permissions, r.label)
-            for data in chunks:
-                self.backend.mem_write(address, data[:size])
-                size -= len(data)
-                if size <= 0:
-                    break
-                address += len(data)
-
-    def move_anonymous(self, address, old_size, target, new_size, permissions, *, keep=False):
-        """Move disjoint anonymous ranges. Charge final pages, including a retained source."""
-        source = self._reservation(address, old_size)
-        dest = self._reservation(target, new_size)
-        if (not source or source["backing"] != "anonymous" or
-                (dest and dest["backing"] != "anonymous") or
-                (not dest and not self._range_free(target, new_size)) or
-                (address < target + new_size and target < address + old_size)):
-            raise ExecutionError("invalid anonymous move")
-        old = list(self.mapped_spans(address, old_size))
-        replaced = list(self.mapped_spans(target, new_size))
-        used = sum(r.size for r in self.regions) - sum(r.size for r in old + replaced)
-        # PROT_NONE may mix never-committed holes and inaccessible pages with live data.
+    def remap(self, address, old_size, target, new_size, permissions, *,
+              keep=False, shared=None, initial=None):
+        """Relocate one validated guest interval. Keep backing buffers pinned through rollback."""
+        source = self._reservation(address, old_size or 1)
+        inplace = address == target
+        dest = None if inplace else self._reservation(target, new_size)
+        end = address + old_size
+        if not source or (inplace and not self._range_free(end, new_size - old_size)):
+            raise ExecutionError("invalid remap range")
+        if not inplace and ((not dest and not self._range_free(target, new_size))
+                            or (address < target + new_size and target < end)):
+            raise ExecutionError("invalid remap destination")
+        old = list(self.mapped_spans(address, old_size)) if old_size else []
+        replaced = list(self.mapped_spans(target, new_size)) if dest else []
+        sparse = source["backing"] == "anonymous" and not permissions
         limit = address + min(old_size, new_size)
-        required = new_size if permissions else sum(
-            min(r.size, limit - r.address) for r in old if r.address < limit)
-        if used + required + (old_size if keep and permissions else 0) > self.max_memory:
-            raise ExecutionError("machine memory budget exceeded by anonymous move")
-
-        saved, overwritten = self._save_spans(old), self._save_spans(replaced)
-        label = source["label"]
-        with self.batch_updates():
-            self._clear_pages(address, old_size)
+        planned = ([Region(r.address, min(r.size, limit - r.address), 0, r.label)
+                    for r in old if r.address < limit] if sparse else
+                   [Region(address, new_size, permissions, source["label"])])
+        used = sum(r.size for r in self.regions) - sum(r.size for r in replaced)
+        if not keep or sparse:
+            used -= sum(r.size for r in old)
+        if used + sum(r.size for r in planned) > self.max_memory:
+            raise ExecutionError("machine memory budget exceeded by remap")
+        if inplace:
+            if not sparse:
+                length = new_size - old_size
+                buffer, offset = shared or (None, 0)
+                self.map(end, length, permissions, source["label"], shared=buffer, offset=offset + old_size)
+                try:
+                    if initial:
+                        initial(end, old_size, length)
+                except Exception:
+                    self._clear_pages(end, length)
+                    raise
+                if buffer is not None:
+                    # Keep one continuous alias through protection merges and checkpoints.
+                    base = source["address"]
+                    self._remove_shared_views(base, address + new_size)
+                    self.shared_views.append((base, address + new_size, buffer, source["offset"]))
+            source["size"] += new_size - old_size
+        else:
+            # Only a populated FIXED destination needs backup. Retain shared aliases by reference.
+            saved = []
+            for r in replaced:
+                view = self._shared_backing(r)
+                saved.append((r, view, [] if view else [
+                    self.backend.mem_read(r.address + pos, min(1 << 20, r.size - pos))
+                    for pos in range(0, r.size, 1 << 20)]))
             if replaced:
                 self._clear_pages(target, new_size)
             try:
-                if permissions:
-                    self.map(target, new_size, permissions, label)
-                self._restore_spans(saved, target - address, limit=limit, mapped=bool(permissions))
-                if keep and permissions:
-                    self.map(address, old_size, permissions, label)
+                created = self._move_spans(planned, target - address, limit, shared, initial)
             except Exception:
-                self._clear_pages(target, new_size)
-                self._restore_spans(saved)
-                self._restore_spans(overwritten)
+                for r, view, chunks in saved:
+                    buf, offset = view or (None, 0)
+                    self.map(r.address, r.size, r.permissions, r.label, shared=buf, offset=offset)
+                    for i, chunk in enumerate(chunks):
+                        self.backend.mem_write(r.address + (i << 20), chunk)
                 raise
-        if not keep:
-            self._release_reservation(address, old_size)
-        if dest:
-            self._release_reservation(target, new_size)
-        self.reservations.append(dict(source, address=target, size=new_size))
-        self._reservation_index = None
+            if old_size and (not keep or sparse):
+                self._clear_pages(address, old_size)
+            elif keep and old_size and shared is None:
+                if initial:
+                    initial(address, 0, old_size)
+                else:
+                    self.discard_pages(address, old_size)
+            if old_size and not keep:
+                self._release_reservation(address, old_size)
+            if dest:
+                self._release_reservation(target, new_size)
+            moved = dict(source, address=target, size=new_size)
+            if "offset" in moved:
+                moved["offset"] += address - source["address"]
+            self.reservations.append(moved)
+            self.regions.extend(created)
+            if shared is not None:
+                self.shared_views.append((target, target + new_size, *shared))
+            self._region_index = self._reservation_index = None
         self.mmap_next = max(self.mmap_next, target + new_size)
+        self.flush()
 
     def discard_pages(self, address, size):
         """Zero anonymous pages inside an mmap reservation (MADV_DONTNEED semantics)."""

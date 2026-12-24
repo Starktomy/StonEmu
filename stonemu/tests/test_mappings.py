@@ -264,6 +264,67 @@ class MappingTests(unittest.TestCase):
             self.assertEqual(m.rq(base + 2 * PAGE), 999)
             m.unmap(base, 2 * PAGE)
 
+    def test_shared_file_and_ashmem_remap_aliases_after_close(self):
+        m = self.m
+        self.android.add_file("/pages", b"A" * (5 * PAGE))
+        self.android.fds[80] = {"file": {"ashmem": dict(ashmem.new_area(), size=5 * PAGE)}}
+        for fd in (80, self.android._open("/pages", 2)):
+            start = self.raw(222, 0, PAGE, 3, 1, fd, PAGE)
+            self.assertEqual(self.raw(216, start, PAGE, 2 * PAGE, 0), start)
+            m.wq(start + PAGE, 11)
+            self.assertEqual(self.raw(57, fd), 0)
+            alias = self.raw(216, start + PAGE, 0, PAGE, 1)
+            self.assertEqual(m.rq(alias), 11)
+            moved = self.raw(216, start, 2 * PAGE, 3 * PAGE, 1)
+            self.assertGreater(moved, alias)
+            self.assertFalse(m.contains(start))
+            m.wq(moved + PAGE, 42)
+            self.assertEqual(m.rq(alias), 42)
+            fixed = m.mmap_anonymous(3 * PAGE, 3)
+            self.assertEqual(self.raw(216, moved, 3 * PAGE, 3 * PAGE, 7, fixed), fixed)
+            m.wq(fixed + PAGE, 55)
+            self.assertEqual(m.rq(alias), 55)
+            self.assertEqual(m.rq(moved + PAGE), 55)
+            self.assertEqual(self.raw(215, moved, PAGE), 0)
+            self.assertEqual(self.raw(216, moved + PAGE, 2 * PAGE, PAGE, 3, fixed), fixed)
+            self.assertEqual(m.rq(fixed), 55)
+            self.assertEqual(self.raw(227, fixed, PAGE, 4), 0)
+        self.assertEqual(self.android.files["/pages"]["content"][2 * PAGE], 55)
+
+    def test_private_file_and_ashmem_moves_preserve_private_prefix(self):
+        self.android.add_file("/pages", b"B" * (3 * PAGE))
+        self.android.fds[80] = {"file": {"ashmem": dict(ashmem.new_area(), size=3 * PAGE)}}
+        for fd in (80, self.android._open("/pages", 2)):
+            alias = self.raw(222, 0, 3 * PAGE, 3, 1, fd)
+            self.m.wq(alias, 13)
+            self.m.wq(alias + PAGE, 14)
+            start = self.raw(222, 0, PAGE, 3, 2, fd)
+            self.m.wq(start, 17)
+            self.assertEqual(self.raw(216, start, 0, PAGE, 1), -22)
+            self.assertEqual(self.raw(216, start, PAGE, 2 * PAGE, 1), start)
+            self.assertEqual(self.m.rq(start + PAGE), 14)
+            dup = self.raw(216, start, 2 * PAGE, 2 * PAGE, 5)
+            self.assertEqual(self.m.rq(dup), 17)
+            self.assertEqual(self.m.rq(start), 13)
+            self.m.wq(dup, 22)
+            self.assertEqual(self.m.rq(alias), 13)
+
+    def test_large_move_has_bounded_copy_buffers(self):
+        import tracemalloc
+        m = self.m
+        size = 16 << 20
+        start = m.mmap_anonymous(size, 3)
+        m.wq(start + size - 8, 42)
+        m.mmap_anonymous(PAGE, 0)
+        tracemalloc.start()
+        try:
+            dest = self.raw(216, start, size, size * 2, 1)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 6 << 20)
+        self.assertEqual(m.rq(dest + size - 8), 42)
+
     def test_munmap_spans_reservations_holes_and_file_boundaries(self):
         m = self.m
         base = m.mmap_anonymous(2 * PAGE, 0)

@@ -175,21 +175,25 @@ class RemapTests(unittest.TestCase):
         self.assertTrue(m.contains(addr, PAGE, 1))
         self.assertTrue(m.contains(addr + PAGE, PAGE, 3))
 
-    def test_backed_mappings_cannot_be_converted_to_anonymous_by_remap(self):
+    def test_backed_mapping_bounds_and_deliberate_fixed_replacement(self):
         m = self.m
         self.android.add_file("/data", b"file")
         fd = self.android._open("/data", 0)
         self.android.fds[70] = {"file": {"ashmem": dict(ashmem.new_area(), size=PAGE)}}
-        anon = m.mmap_anonymous(PAGE, 3)
         for handle, flags in ((fd, 2), (70, 1), (70, 2)):
+            anon = m.mmap_anonymous(PAGE, 3)
+            m.wq(anon, 123)
             for i, value in enumerate((0, 4, 1, flags, handle, 0)):
                 m.set_reg(i, value)
             m.set_reg(8, 222)
             addr = self.android.syscall(m)
             self.assertGreater(addr, 0)
             self.assertEqual(self.remap(addr, PAGE, 2 * PAGE, 1), -95)
-            self.assertEqual(self.remap(anon, PAGE, PAGE, 3, addr), -95)
             self.assertEqual(m.read(addr, 4), b"file" if handle == fd else bytes(4))
+            self.assertEqual(self.remap(anon, PAGE, PAGE, 3, addr), addr)
+            self.assertEqual(m.rq(addr), 123)
+            self.assertEqual(m._reservation(addr, PAGE)["backing"], "anonymous")
+            self.assertEqual(self.android.file_mmaps, [])
 
     def test_fixed_and_maymove_use_free_ranges_inside_the_layout(self):
         m = self.m

@@ -120,50 +120,77 @@ def _remap(android, address, old_length, new_length, flags, target):
     may_move = bool(flags & MREMAP_MAYMOVE)
     if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) or
             ((fixed or keep) and not may_move) or (keep and old_length != new_length) or
-            address % PAGE or not old_length or not new_length or
+            address % PAGE or not new_length or
             max(old_length, new_length) > MASK64 - (PAGE - 1)):
         return -22
     old_size, new_size = _page_size(old_length), _page_size(new_length)
     if fixed and (target % PAGE or target + new_size > 1 << 56 or
-                  (address < target + new_size and target < address + old_size)):
+                  (address < target + new_size and target < address + (old_size or PAGE))):
         return -22
     if new_size > MAX_LENGTH:
         return -12
-    item = m._reservation(address, old_size)
+    item = m._reservation(address, old_size or 1)
     if item is None:
         return -14
+    if not old_size and (not may_move or not item.get("shared")):
+        return -22
     if new_size <= old_size and not (fixed or keep):
         if new_size < old_size:
             error = munmap(android, address + new_size, old_size - new_size)
             if error:
                 return error
         return address
-    if item["backing"] != "anonymous":
-        return -95  # File and ashmem moves require preserving the backing object.
-    if fixed:
-        dest = m._reservation(target, new_size)
-        if dest is None and not m._range_free(target, new_size):
-            return -12
-        if dest and dest["backing"] != "anonymous":
-            return -95
-
-    # A growing/moving range must belong to one VMA. Uncommitted spans are PROT_NONE.
-    spans = list(m.mapped_spans(address, min(old_size, new_size)))
+    checked = min(old_size or PAGE, new_size)
+    spans = list(m.mapped_spans(address, checked))
     permissions = {r.permissions for r in spans}
-    if sum(r.size for r in spans) < min(old_size, new_size):
+    if sum(r.size for r in spans) < checked:
         permissions.add(0)
     if len(permissions) != 1:
         return -14
     prot = permissions.pop()
+    shared = initial = None
+    store = item.get("store")
+    kind = item["backing"]
     try:
-        if not (fixed or keep) and address + old_size == item["address"] + item["size"]:
-            if m.grow_anonymous(item, new_size - old_size, prot):
-                return address
-        if not may_move:
-            return -12
-        if not fixed:
+        if store is not None:
+            offset = item["offset"] + address - item["address"]
+            length = len(store["content"]) if kind == "vfs" else len(store["data"])
+            if offset + new_size > _page_size(length):
+                return -95  # SIGBUS beyond the backing allocation is not simulated.
+            if item["shared"]:
+                shared = (_file_cache(android, store) if kind == "vfs" else store["data"], offset)
+            else:
+                def initial(dst, pos, count):
+                    for i in range(0, count, 1 << 20):
+                        start, n = offset + pos + i, min(count - i, 1 << 20)
+                        data = (read_file(store, start, n) if kind == "vfs"
+                                else store["data"][start:start + n])
+                        m.backend.mem_write(dst + i, bytes(data).ljust(n, b"\0"))
+        if fixed:
+            dest = m._reservation(target, new_size)
+            if not dest and not m._range_free(target, new_size):
+                return -12
+            if dest and dest["backing"] == "vfs":
+                android._sync_file_mmaps(start=target, end=target + new_size)
+        elif (old_size and not keep and address + old_size == item["address"] + item["size"]
+              and m._range_free(address + old_size, new_size - old_size)):
+            target = address
+        elif may_move:
             target = m.find_mmap_space(new_size)
-        m.move_anonymous(address, old_size, target, new_size, prot, keep=keep)
+        else:
+            return -12
+        if kind == "vfs" and old_size:
+            android._sync_file_mmaps(start=address, end=address + old_size)
+        m.remap(address, old_size, target, new_size, prot, keep=keep,
+                shared=shared, initial=initial)
+        if fixed:
+            _change_file_views(android, target, target + new_size)
+        if kind == "vfs":
+            if old_size and not keep:
+                _change_file_views(android, address, address + old_size)
+            android.file_mmaps.append(dict(address=target, length=min(new_size, length - offset),
+                size=new_size, path=item["path"], offset=offset, fd=item["fd"], prot=prot,
+                shared=item["shared"], writable=bool(prot & 2), file=store))
         return target
     except (ExecutionError, MemoryError):
         return -12
