@@ -19,6 +19,7 @@ APEX_INFO = "/apex/apex-info-list.xml"
 RUNTIME = "/apex/com.android.runtime"
 I18N = "/apex/com.android.i18n"
 TZDATA = "/apex/com.android.tzdata"
+CONSCRYPT = "/apex/com.android.conscrypt"
 PROPERTIES = (
     "ro.build.id", "ro.build.version.sdk", "ro.build.version.release", "ro.build.fingerprint",
     "ro.build.version.codename", "ro.build.version.all_codenames", "ro.build.version.known_codenames",
@@ -38,7 +39,7 @@ GLOBS = (
     I18N + "/etc/icu/*.dat", TZDATA + "/etc/icu/*.dat", TZDATA + "/etc/tz/*",
 )
 SEARCH_DIRS = (
-    ART_ROOT + "/lib64", RUNTIME + "/lib64/bionic", I18N + "/lib64",
+    ART_ROOT + "/lib64", RUNTIME + "/lib64/bionic", I18N + "/lib64", CONSCRYPT + "/lib64",
     "/system/lib64", "/apex/com.android.os.statsd/lib64", "/apex/com.android.adbd/lib64",
 )
 PUBLIC_LIST = "/system/etc/public.libraries.txt"
@@ -139,9 +140,11 @@ def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None):
     classpaths = {name: [guest_path(path) for path in environ[name].split(":")] for name in CLASSPATHS}
     command = 'for p in ' + " ".join(GLOBS) + '; do if [ -f "$p" ]; then printf "%s\\n" "$p"; fi; done'
     required = [ART_ELF, RUNTIME + "/bin/linker64", APEX_INFO, LINKER_CONFIG, "/system/framework/framework-res.apk"]
+    if CONSCRYPT + "/javalib/conscrypt.jar" in classpaths["BOOTCLASSPATH"]:
+        required.append(CONSCRYPT + "/lib64/libjavacrypto.so")
     optional = (
         ART_ROOT + "/bin/dalvikvm64", PUBLIC_LIST, "/system/lib64/libartpalette-system.so",
-        *(root + "/apex_manifest.pb" for root in (ART_ROOT, RUNTIME, I18N, TZDATA)),
+        *(root + "/apex_manifest.pb" for root in (ART_ROOT, RUNTIME, I18N, TZDATA, CONSCRYPT)),
     )
     command += '; for p in ' + " ".join(optional) + '; do if [ -f "$p" ]; then printf "%s\\n" "$p"; fi; done'
     paths = set(required + device.shell(command).splitlines() + classpaths["BOOTCLASSPATH"] +

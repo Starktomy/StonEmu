@@ -1853,7 +1853,12 @@ class Android(SyscallHandler):
             return 0
         handle = m.rq(ext + 40)
         namespace = self.linker.namespaces.names.get(handle)
-        if not self.linker.allows_namespace_load(handle, path, path.rsplit("/", 1)[-1]):
+        soname = path.rsplit("/", 1)[-1]
+        if not self.linker.can_load(path, soname):
+            self._set_dlerror_text(path + ": library is absent from the pinned workspace")
+            m.substitute("android-namespace-missing", name=path, namespace=namespace)
+            return 0
+        if not self.linker.allows_namespace_load(handle, path, soname):
             self._set_dlerror_text(path + ": library is not visible in the requested namespace")
             m.substitute("android-namespace-denied", name=path, namespace=namespace)
             return 0
