@@ -225,8 +225,6 @@ class Android(SyscallHandler):
         self.linker = None
         self.logcat = Logcat(self)
         self._real_free_address = 0
-        self._alooper_handles = {}
-        self._sensor_manager_handle = None
         self._install()
         model_libraries = self.env.get("model_libraries", {})
         if not isinstance(model_libraries, dict) or len(model_libraries) > 64:
@@ -674,20 +672,8 @@ class Android(SyscallHandler):
             self._sub(name, lambda m: 0)  # Explicit model: does not advance configured wall clock.
         self._sub("__android_log_print", lambda m: self.logcat.native(m, formatted=True))
         self._sub("__android_log_write", lambda m: self.logcat.native(m))
-        # Explicit minimal libandroid.so ALooper/ASensor surface. Symbol resolution is
-        # required by imported modules; behavior is a model, not a SensorService.
-        self._sub("ALooper_prepare", self._alooper_prepare)
-        self._sub("ALooper_acquire", lambda m: 0)
-        self._sub("ALooper_release", lambda m: 0)
-        self._sub("ALooper_pollOnce", lambda m: -3)  # ALOOPER_POLL_TIMEOUT: no modeled event sources.
-        self._sub("ASensorManager_getInstance", self._sensor_manager_get_instance)
-        self._sub("ASensorManager_getDefaultSensor", lambda m: 0)  # No sensor inventory is modeled.
-        self._sub("ASensorManager_createEventQueue", lambda m: m.alloc(16))
-        self._sub("ASensorManager_destroyEventQueue", lambda m: 0)
-        for name in ("ASensorEventQueue_enableSensor", "ASensorEventQueue_disableSensor",
-                     "ASensorEventQueue_setEventRate"):
-            self._sub(name, lambda m: 0)
-        self._sub("ASensorEventQueue_getEvents", lambda m: 0)
+        from .events import EventLoop
+        self.event_loop = EventLoop(self)
         for name in ("__cxa_atexit", "__cxa_finalize"):
             self._sub(name, lambda m: 0)
         for name in ("abort", "exit", "_exit", "__stack_chk_fail"):
@@ -1424,6 +1410,7 @@ class Android(SyscallHandler):
                 stack_pointer=stack_pointer)
             completed = True
         finally:
+            self.event_loop.retire(tid)
             self._thread_calls.pop()
             state.pop("running", None)
             m.set_thread_pointer(saved["thread_pointer"])
@@ -1592,18 +1579,6 @@ class Android(SyscallHandler):
             m.wq(self.shared_globals + 0x468, 0)
             m.wq(self.shared_globals + 0x470, 0x48)
         return self.shared_globals
-
-    def _alooper_prepare(self, m):
-        handle = self._alooper_handles.get(m.thread)
-        if handle is None:
-            handle = m.alloc(16)
-            self._alooper_handles[m.thread] = handle
-        return handle
-
-    def _sensor_manager_get_instance(self, m):
-        if self._sensor_manager_handle is None:
-            self._sensor_manager_handle = m.alloc(16)
-        return self._sensor_manager_handle
 
     def _dlopen(self, m):
         if self.loader is None:

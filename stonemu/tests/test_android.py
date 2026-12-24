@@ -476,8 +476,8 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(m.call(android.resolve("ASensorManager_destroyEventQueue"), [manager, queue]), 0)
         for name in ("ASensorEventQueue_enableSensor", "ASensorEventQueue_disableSensor",
                      "ASensorEventQueue_setEventRate"):
-            self.assertEqual(m.call(android.resolve(name), [queue, 0, 1000]), 0)
-        self.assertEqual(m.call(android.resolve("ASensorEventQueue_getEvents"), [queue, 0, 0]), 0)
+            self.assertEqual(m.call(android.resolve(name), [queue, 0, 1000]), (-22) & MASK)
+        self.assertEqual(m.call(android.resolve("ASensorEventQueue_getEvents"), [queue, 0, 0]), (-22) & MASK)
 
     def test_loader_services_and_prctl_models(self):
         m = Machine()

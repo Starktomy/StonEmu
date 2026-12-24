@@ -96,6 +96,9 @@ class AndroidPlatformTests(unittest.TestCase):
         self.assertTrue(handle)
         addr = m.call(android.resolve("dlsym"), [handle, m.alloc(b"ALooper_prepare\0")])
         self.assertEqual(addr, m.rq(got))
+        for symbol in ("ASensorManager_getSensorList", "AChoreographer_postVsyncCallback"):
+            self.assertEqual(m.call(android.resolve("dlsym"), [handle, m.alloc(symbol.encode() + b"\0")]),
+                             android.resolve(symbol))
         self.assertEqual(loader.images["libandroid.so"].references, 1)
         self.assertEqual(len(loader.images), len(auto) + 1)
 

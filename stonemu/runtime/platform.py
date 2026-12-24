@@ -16,6 +16,9 @@ THREAD_OVERRIDES = ("pthread_create", "pthread_join", "pthread_detach")
 def platform_overrides(profile, libraries, single_thread):
     names = [name for dep, symbols in profile["overrides"].items() if dep in libraries
              for name in symbols if name not in THREAD_OVERRIDES or single_thread]
+    if "ALooper_prepare" in names:
+        from ..android.events import EVENT_SYMBOLS
+        names.extend(name for name in EVENT_SYMBOLS if name not in names)
     # Older pinned profiles list only create. All consumers must use the same handle ABI.
     if "pthread_create" in names:
         names.extend(name for name in THREAD_OVERRIDES if name not in names)
