@@ -162,6 +162,29 @@ class Machine:
                 return
         self.backend.mem_map(region.address, region.size, region.permissions)
 
+    def replace_shared_buffer(self, old, new):
+        changed = [r for r in self.regions
+                   if (view := self._shared_backing(r)) and view[0] is old]
+        rebound = []
+        try:
+            for r in changed:
+                offset = self._shared_backing(r)[1]
+                self.backend.mem_unmap(r.address, r.size)
+                try:
+                    self.backend.mem_map_shared(r.address, r.size, r.permissions, new, offset)
+                except Exception:
+                    self.restore_region(r)
+                    raise
+                rebound.append(r)
+        except Exception:
+            for r in rebound:
+                self.backend.mem_unmap(r.address, r.size)
+                self.restore_region(r)
+            raise
+        self.shared_views = [(start, stop, new if data is old else data, offset)
+                             for start, stop, data, offset in self.shared_views]
+        self.flush()
+
     def _remove_shared_views(self, address, end):
         remaining = []
         for start, stop, data, offset in self.shared_views:
@@ -279,7 +302,10 @@ class Machine:
         if start < address:
             self.reservations.append(dict(item, size=address - start))
         if end < stop:
-            self.reservations.append(dict(item, address=end, size=stop - end))
+            right = dict(item, address=end, size=stop - end)
+            if "offset" in right:
+                right["offset"] += end - start
+            self.reservations.append(right)
         self._reservation_index = None
 
     def mmap_anonymous(self, size, permissions, *, label="mmap"):

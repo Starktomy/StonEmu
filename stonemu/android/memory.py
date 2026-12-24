@@ -15,6 +15,48 @@ def _page_size(length):
     return (length + PAGE - 1) & -PAGE
 
 
+def _file_cache(android, file):
+    """Use a fixed-size buffer. Never resize memory exposed through mem_map_ptr."""
+    m = android.m
+    cache = file.get("mapped")
+    size = _page_size(len(file["content"]))
+    if cache is not None and len(cache) >= size:
+        return cache
+    buffers = {id(buf): len(buf) for _, _, buf, _ in m.shared_views if buf is not cache}
+    if size + sum(buffers.values()) > m.max_memory:
+        raise ExecutionError("shared file backing budget exceeded")
+    data = bytearray(size)
+    data[:len(file["content"])] = file["content"]
+    if cache is not None:
+        data[:len(cache)] = cache
+        m.replace_shared_buffer(cache, data)
+    file["mapped"] = data
+    return data
+
+
+def write_cache(file, offset, data):
+    cache = file.get("mapped")
+    if cache is not None and offset < len(cache):
+        count = min(len(data), len(cache) - offset)
+        cache[offset:offset + count] = data[:count]
+
+
+def trim_cache(file, length):
+    cache = file.get("mapped")
+    if cache is not None:
+        for start in range(length, len(cache), 1 << 20):
+            count = min(1 << 20, len(cache) - start)
+            cache[start:start + count] = bytes(count)
+
+
+def read_file(file, offset, length):
+    limit = min(len(file["content"]), offset + length)
+    cache = file.get("mapped")
+    if cache is None or offset >= len(cache):
+        return file["content"][offset:limit]
+    return cache[offset:limit] + file["content"][len(cache):limit]
+
+
 def _change_file_views(android, start, end, prot=None):
     """Remove or reprotect an interval without losing either residual file offset."""
     rows = []
@@ -33,6 +75,11 @@ def _change_file_views(android, start, end, prot=None):
             rows.append(dict(row, address=left, size=right - left, offset=row["offset"] + delta,
                              length=min(right - left, row["length"] - delta), prot=bits,
                              writable=row["writable"] or bool(bits & 2)))
+    if prot is None:
+        active = {id(data) for _, _, data, _ in android.m.shared_views}
+        for row in android.file_mmaps:
+            if row["shared"] and id(row["file"].get("mapped")) not in active:
+                row["file"].pop("mapped", None)
     android.file_mmaps = rows
 
 
@@ -171,13 +218,20 @@ def mmap(android, address, length, prot, flags, fd, offset):
         return -12
     android._sync_file_mmaps(path=path)
     try:
+        if shared and not hasattr(m.backend, "mem_map_shared"):
+            return -95
+        cache = _file_cache(android, file) if shared else None
         base = m.mmap_new(size, prot, "vfs-mmap:" + (path or "?"), backing="vfs",
-                          max_prot=7 if may_write else 5)
-    except ExecutionError:
+                          max_prot=7 if may_write else 5, shared=cache, offset=offset)
+    except (ExecutionError, MemoryError):
+        if shared and not any(row["shared"] and row["file"] is file for row in android.file_mmaps):
+            file.pop("mapped", None)
         return -12
-    for pos in range(0, length, 1 << 20):
-        n = min(length - pos, 1 << 20)
-        m.write(base + pos, file["content"][offset + pos:offset + pos + n], force=True)
+    if not shared:
+        for pos in range(0, length, 1 << 20):
+            n = min(length - pos, 1 << 20)
+            m.write(base + pos, read_file(file, offset + pos, n), force=True)
+    m._reservation(base, size).update(store=file, offset=offset, shared=shared, fd=fd, path=path)
     android.file_mmaps.append({"address": base, "length": length, "size": size,
                                "path": path, "offset": offset, "fd": fd, "prot": prot,
                                "shared": shared, "writable": bool(prot & 2), "file": file})

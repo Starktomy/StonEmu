@@ -4,6 +4,8 @@ from unittest.mock import patch
 from stonemu.android import ashmem
 from stonemu.android.runtime import Android
 from stonemu.core.machine import Machine, PAGE
+from stonemu.core.loader import Loader
+from stonemu.snapshot import RuntimeCheckpoint
 from stonemu.errors import ExecutionError
 
 
@@ -150,6 +152,38 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(self.android._close(fd), 0)
         self.assertEqual(self.android.files["/mapped"]["content"][:8], b"original")
         self.assertEqual(self.android.file_mmaps, [])
+
+    def test_shared_file_aliases_read_write_checkpoint_growth_and_truncate(self):
+        m, a = self.m, self.android
+        a.add_file("/shared", b"." * (2 * PAGE))
+        fd = a._open("/shared", 2)
+        alias = a._open("/shared", 2)
+        first = self.raw(222, 0, 2 * PAGE, 3, 1, fd)
+        second = self.raw(222, 0, PAGE, 1, 1, alias, PAGE)
+        private = self.raw(222, 0, PAGE, 3, 2, fd, PAGE)
+        m.wq(first + PAGE, 87)
+        self.assertEqual(m.rq(second), 87)
+        out = m.alloc(8)
+        self.assertEqual(self.raw(67, alias, out, 8, PAGE), 8)
+        self.assertEqual(m.rq(out), 87)
+        self.assertEqual(m.read(private, 8), b"." * 8)
+        self.assertEqual(self.raw(46, fd, 3 * PAGE), 0)
+        third = self.raw(222, 0, 3 * PAGE, 3, 1, fd)
+        checkpoint = RuntimeCheckpoint(Loader(m, a))
+        for _ in range(2):
+            self.assertEqual(self.raw(62, alias, PAGE, 0), PAGE)
+            self.assertEqual(self.raw(64, alias, m.alloc(b"test"), 4), 4)
+            self.assertEqual(m.read(second, 4), b"test")
+            self.assertEqual(m.read(third + PAGE, 4), b"test")
+            self.assertEqual(self.raw(57, fd), 0)
+            self.assertEqual(self.raw(46, alias, PAGE), 0)
+            self.assertEqual(m.rq(second), 0)
+            self.assertEqual(self.raw(215, first, 2 * PAGE), 0)
+            self.assertEqual(self.raw(215, second, PAGE), 0)
+            self.assertEqual(self.raw(215, third, 3 * PAGE), 0)
+            self.assertNotIn("mapped", a.files["/shared"])
+            checkpoint.restore()
+            self.assertEqual(m.rq(second), 87)
 
     def test_partial_msync_and_file_shrink_after_close(self):
         m = self.m

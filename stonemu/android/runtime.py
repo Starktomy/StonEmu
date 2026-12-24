@@ -1022,6 +1022,7 @@ class Android(SyscallHandler):
         if flags & 0x200 and not file.get("device"):
             if not flags & 3:
                 return self.error(22)
+            memory.trim_cache(file, 0)
             file["content"] = b""
         fd = self.next_fd
         self.next_fd += 1
@@ -1072,8 +1073,7 @@ class Android(SyscallHandler):
             if data:
                 self.m.write(pointer, data)
             return len(data)
-        content = record["file"]["content"]
-        data = content[record["position"]:record["position"] + size]
+        data = memory.read_file(record["file"], record["position"], size)
         self.m.write(pointer, data)
         record["position"] += len(data)
         record["eof"] = len(data) < size
@@ -1126,6 +1126,7 @@ class Android(SyscallHandler):
         if len(content) < at + size:
             content.extend(bytes(at + size - len(content)))
         content[at:at + size] = data
+        memory.write_cache(record["file"], at, data)
         record["position"] = at + size
         return size
 
@@ -1169,7 +1170,7 @@ class Android(SyscallHandler):
                 continue
             if path is not None and mapping["path"] != path:
                 continue
-            if fd is not None and mapping["fd"] != fd:
+            if fd is not None and mapping["file"] is not self.fds[fd].get("file"):
                 continue
             record = mapping["file"]
             base, offset = mapping["address"], mapping["offset"]
@@ -1963,6 +1964,7 @@ class Android(SyscallHandler):
                 return -22
             content = record["file"]["content"]
             if length < len(content):
+                memory.trim_cache(record["file"], length)
                 record["file"]["content"] = content[:length]
             elif length > len(content):
                 self.vfs.writable_content(record["file"]).extend(bytes(length - len(content)))
@@ -2021,7 +2023,7 @@ class Android(SyscallHandler):
                 return -29
             if offset >= 1 << 63 or size > 16 * 1024 * 1024:
                 return -22
-            content = entry["file"]["content"][offset:offset + size]
+            content = memory.read_file(entry["file"], offset, size)
             m.write(pointer, content)
             return len(content)
         if number == 64:
