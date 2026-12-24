@@ -661,12 +661,6 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
                  lambda obj, args: new_dir_handle(data_dir + "/app_" + jni.text(args[0])))
     register("android/content/Context", "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;",
                  lambda obj, args: new_dir_handle(data_dir + "/files"))
-    register("android/content/pm/PackageManager", "getPackageInfo",
-                 "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
-                 lambda obj, args: package_info)
-    register("android/content/pm/PackageManager", "getApplicationInfo",
-                 "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
-                 lambda obj, args: app_info)
 
     # ---- File bridge ----
     def file_path(obj):
@@ -1076,6 +1070,8 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
     register("java/security/MessageDigest", "digest", "()[B", message_digest_digest)
     register("java/security/MessageDigest", "digest", "([B)[B", message_digest_digest)
 
+    from .java_services import install_services
+    install_services(android, jni, register, options, package_name, package_info, app_info)
     from .java_looper import install_looper
     on_main = install_looper(android, jni, register)
     from .preferences import install_preferences

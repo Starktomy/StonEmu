@@ -132,6 +132,8 @@ class BuiltinModelTests(unittest.TestCase):
         self.android = Android(self.m, {
             "single_thread": True,
             "apk_metadata": self.metadata,
+            "cpus": 4,
+            "network_info": {"type": 1, "type_name": "wifi", "connected": True},
             "directories": ["/data/data/com.example", "/data/data/com.example/files",
                             "/data/app/com.example/lib/arm64"],
             "files": {
@@ -299,6 +301,262 @@ class BuiltinModelTests(unittest.TestCase):
         self.assertEqual(self.jni.get(out)["value"], hashlib.sha256(b"abc").digest())
         out = self.handler(cls, "digest", "()[B", obj=digest)
         self.assertEqual(self.jni.get(out)["value"], hashlib.sha256(b"").digest())
+
+    def test_android_ui_ipc_and_system_services_models(self):
+        jni = self.jni
+        context = jni.named_object("context")
+        empty = jni.string("")
+        nonempty = jni.string("x")
+        self.assertEqual(self.handler("android/text/TextUtils", "isEmpty",
+                                      "(Ljava/lang/CharSequence;)Z", [0]), 1)
+        self.assertEqual(self.handler("android/text/TextUtils", "isEmpty",
+                                      "(Ljava/lang/CharSequence;)Z", [empty]), 1)
+        self.assertEqual(self.handler("android/text/TextUtils", "isEmpty",
+                                      "(Ljava/lang/CharSequence;)Z", [nonempty]), 0)
+
+        sparse = jni.object("android/util/SparseArray")
+        self.handler("android/util/SparseArray", "<init>", "()V", obj=sparse)
+        self.handler("android/util/SparseArray", "put", "(ILjava/lang/Object;)V",
+                     [7, nonempty], obj=sparse)
+        self.assertEqual(self.handler("android/util/SparseArray", "size", "()I", obj=sparse), 1)
+        self.assertEqual(self.handler("android/util/SparseArray", "get",
+                                      "(I)Ljava/lang/Object;", [7], obj=sparse), nonempty)
+        self.assertEqual(self.handler("android/util/SparseArray", "keyAt", "(I)I", [0], obj=sparse), 7)
+        self.handler("android/util/SparseArray", "remove", "(I)V", [7], obj=sparse)
+        self.assertEqual(self.handler("android/util/SparseArray", "size", "()I", obj=sparse), 0)
+
+        component = jni.object("android/content/ComponentName")
+        self.handler("android/content/ComponentName", "<init>",
+                     "(Ljava/lang/String;Ljava/lang/String;)V",
+                     [jni.string("com.example"), jni.string("com.example.Main")], obj=component)
+        self.assertEqual(jni.text(self.handler("android/content/ComponentName", "getPackageName",
+                                               "()Ljava/lang/String;", obj=component)), "com.example")
+        self.assertEqual(jni.text(self.handler("android/content/ComponentName", "getClassName",
+                                               "()Ljava/lang/String;", obj=component)), "com.example.Main")
+
+        intent = jni.object("android/content/Intent")
+        self.handler("android/content/Intent", "<init>", "(Ljava/lang/String;)V",
+                     [jni.string("com.example.ACTION")], obj=intent)
+        self.assertEqual(jni.text(self.handler("android/content/Intent", "getAction",
+                                               "()Ljava/lang/String;", obj=intent)),
+                         "com.example.ACTION")
+        self.handler("android/content/Intent", "putExtra",
+                     "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                     [jni.string("k"), jni.string("v")], obj=intent)
+        self.handler("android/content/Intent", "putExtra",
+                     "(Ljava/lang/String;I)Landroid/content/Intent;",
+                     [jni.string("n"), 3], obj=intent)
+        self.handler("android/content/Intent", "addFlags", "(I)Landroid/content/Intent;",
+                     [0x10000000], obj=intent)
+        self.assertEqual(jni.text(self.handler("android/content/Intent", "getStringExtra",
+                                               "(Ljava/lang/String;)Ljava/lang/String;",
+                                               [jni.string("k")], obj=intent)), "v")
+        self.assertEqual(self.handler("android/content/Intent", "getIntExtra",
+                                      "(Ljava/lang/String;I)I", [jni.string("n"), 0], obj=intent), 3)
+        self.assertEqual(self.handler("android/content/Intent", "getFlags", "()I", obj=intent),
+                         0x10000000)
+        self.handler("android/content/Intent", "setClass",
+                     "(Landroid/content/Context;Ljava/lang/Class;)Landroid/content/Intent;",
+                     [context, jni.class_handle("android/app/Activity")], obj=intent)
+        component2 = self.handler("android/content/Intent", "getComponent",
+                                  "()Landroid/content/ComponentName;", obj=intent)
+        self.assertEqual(jni.text(self.handler("android/content/ComponentName", "getClassName",
+                                               "()Ljava/lang/String;", obj=component2)),
+                         "android.app.Activity")
+
+        activity = jni.object("android/app/Activity")
+        self.handler("android/app/Activity", "<init>", "()V", obj=activity)
+        self.assertEqual(jni.text(self.handler("android/app/Activity", "getPackageName",
+                                               "()Ljava/lang/String;", obj=activity)), "com.example")
+        manager = self.handler("android/app/Activity", "getFragmentManager",
+                               "()Landroid/app/FragmentManager;", obj=activity)
+        fragment = jni.object("android/app/Fragment")
+        self.handler("android/app/Fragment", "<init>", "()V", obj=fragment)
+        self.handler("android/app/Fragment", "setRetainInstance", "(Z)V", [True], obj=fragment)
+        self.assertEqual(self.handler("android/app/Fragment", "getRetainInstance", "()Z",
+                                      obj=fragment), 1)
+        tx = self.handler("android/app/FragmentManager", "beginTransaction",
+                          "()Landroid/app/FragmentTransaction;", obj=manager)
+        self.handler("android/app/FragmentTransaction", "add",
+                     "(Landroid/app/Fragment;Ljava/lang/String;)Landroid/app/FragmentTransaction;",
+                     [fragment, jni.string("tag")], obj=tx)
+        self.handler("android/app/FragmentTransaction", "commitNow", "()V", obj=tx)
+        self.assertEqual(self.handler("android/app/FragmentManager", "findFragmentByTag",
+                                      "(Ljava/lang/String;)Landroid/app/Fragment;",
+                                      [jni.string("tag")], obj=manager), fragment)
+
+        ran = []
+        runnable = jni.object("test/Runnable")
+        jni.register("test/Runnable", "run", "()V", lambda obj, args: ran.append(obj) or None)
+        self.handler("android/app/Activity", "runOnUiThread", "(Ljava/lang/Runnable;)V",
+                     [runnable], obj=activity)
+        self.assertEqual(ran, [runnable])
+        self.handler("android/app/Activity", "startActivity", "(Landroid/content/Intent;)V",
+                     [intent], obj=activity)
+        self.assertIn(intent, self.state["started_activities"])
+
+        pm = self.handler("android/content/Context", "getPackageManager",
+                          "()Landroid/content/pm/PackageManager;", obj=context)
+        activities = self.handler("android/content/pm/PackageManager", "queryIntentActivities",
+                                  "(Landroid/content/Intent;I)Ljava/util/List;",
+                                  [intent, 65536], obj=pm)
+        self.assertEqual(self.handler("java/util/List", "size", "()I", obj=activities), 0)
+        self.assertEqual(self.handler("java/lang/reflect/Proxy", "isProxyClass", "(Ljava/lang/Class;)Z",
+                                      [jni.class_handle("java/lang/String")]), 0)
+        self.assertEqual(self.handler("java/lang/reflect/Proxy", "isProxyClass", "(Ljava/lang/Class;)Z",
+                                      [jni.class_handle("com/sun/proxy/$Proxy0")]), 1)
+
+        manager2 = self.handler("android/content/Context", "getSystemService",
+                                "(Ljava/lang/String;)Ljava/lang/Object;",
+                                [jni.string("connectivity")], obj=context)
+        info = self.handler("android/net/ConnectivityManager", "getActiveNetworkInfo",
+                            "()Landroid/net/NetworkInfo;", obj=manager2)
+        self.assertEqual(self.handler("android/net/NetworkInfo", "isAvailable", "()Z", obj=info), 1)
+        self.assertEqual(jni.text(self.handler("android/net/NetworkInfo", "getTypeName",
+                                               "()Ljava/lang/String;", obj=info)), "wifi")
+
+        runtime = self.handler("java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;")
+        self.assertEqual(self.handler("java/lang/Runtime", "availableProcessors", "()I",
+                                      obj=runtime), 4)
+        main_looper = self.handler("android/os/Looper", "getMainLooper", "()Landroid/os/Looper;")
+        self.assertTrue(main_looper)
+        self.assertEqual(self.handler("android/os/Looper", "myLooper", "()Landroid/os/Looper;"), main_looper)
+        thread = jni.object("android/os/HandlerThread")
+        self.handler("android/os/HandlerThread", "<init>", "(Ljava/lang/String;)V",
+                     [jni.string("dfp")], obj=thread)
+        self.handler("android/os/HandlerThread", "start", "()V", obj=thread)
+        self.assertEqual(self.handler("android/os/HandlerThread", "isAlive", "()Z", obj=thread), 1)
+        self.assertTrue(self.handler("android/os/HandlerThread", "getLooper",
+                                     "()Landroid/os/Looper;", obj=thread))
+        self.assertEqual(self.handler("android/os/HandlerThread", "quit", "()Z", obj=thread), 1)
+
+    def test_shared_preferences_vfs_persistence_and_hierarchy_fallback(self):
+        jni = self.jni
+        context = jni.named_object("context")
+        prefs = self.handler("android/content/Context", "getSharedPreferences",
+                             "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+                             [jni.string("dfp"), 0], obj=context)
+        editor = self.handler("android/content/SharedPreferences", "edit",
+                              "()Landroid/content/SharedPreferences$Editor;", obj=prefs)
+        self.handler("android/content/SharedPreferences$Editor", "putString",
+                     "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;",
+                     [jni.string("id"), jni.string("abc")], obj=editor)
+        self.handler("android/content/SharedPreferences$Editor", "putInt",
+                     "(Ljava/lang/String;I)Landroid/content/SharedPreferences$Editor;",
+                     [jni.string("n"), 9], obj=editor)
+        self.handler("android/content/SharedPreferences$Editor", "commit", "()Z", obj=editor)
+        again = self.handler("android/content/Context", "getSharedPreferences",
+                             "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+                             [jni.string("dfp"), 0], obj=context)
+        self.assertEqual(again, prefs)
+        self.assertEqual(jni.text(self.handler("android/content/SharedPreferences", "getString",
+                                               "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                                               [jni.string("id"), 0], obj=again)), "abc")
+        self.assertEqual(self.handler("android/content/SharedPreferences", "getInt",
+                                      "(Ljava/lang/String;I)I", [jni.string("n"), 0], obj=again), 9)
+        path = "/data/data/com.example/shared_prefs/dfp.xml"
+        record = self.android.vfs.lookup(path)
+        self.assertIsNotNone(record)
+        from xml.etree import ElementTree as ET
+        root = ET.fromstring(record["content"])
+        self.assertEqual(root.find("string[@name='id']").text, "abc")
+        self.assertEqual(root.find("int[@name='n']").get("value"), "9")
+
+        machine = Machine()
+        jni2 = Jni(machine, single_thread=True)
+        android2 = Android(machine, {})
+        install_builtin_models(machine, android2, jni2, options={
+            "class_hierarchy": {"test/MyActivity": ["android/app/Activity"]}})
+        activity = jni2.object("test/MyActivity")
+        self.assertTrue(jni2.is_assignable("test/MyActivity", "android/content/Context"))
+        method = jni2.method("test/MyActivity", "getPackageName", "()Ljava/lang/String;")
+        package = jni2._invoke(method, activity, [])
+        self.assertEqual(jni2.text(package), "stonemu")
+        entry = machine.rq(jni2.table + 81 * 8)  # CallNonvirtualIntMethodA
+        length_method = jni2.method("test/MyActivity", "hashCode", "()I")
+        value = machine.call(entry, [jni2.env, activity, jni2.class_handle("test/MyActivity"),
+                                     length_method, 0])
+        self.assertEqual(value, activity & 0x7FFFFFFF)
+
+    def test_system_clock_bundle_typed_values_and_handler_cache_invalidation(self):
+        jni = self.jni
+        nanos_before = self.handler("android/os/SystemClock", "elapsedRealtimeNanos", "()J")
+        millis_before = self.handler("android/os/SystemClock", "uptimeMillis", "()J")
+        self.assertEqual(self.handler("android/os/SystemClock", "elapsedRealtime", "()J"),
+                         millis_before)
+        self.handler("android/os/SystemClock", "sleep", "(J)V", [2500])
+        self.assertEqual(self.handler("android/os/SystemClock", "uptimeMillis", "()J"),
+                         millis_before + 2500)
+        self.assertGreaterEqual(self.handler("android/os/SystemClock",
+                                             "elapsedRealtimeNanos", "()J"), nanos_before + 2500 * 1_000_000)
+
+        bundle = jni.object("android/os/Bundle")
+        self.handler("android/os/Bundle", "putString",
+                     "(Ljava/lang/String;Ljava/lang/String;)V",
+                     [jni.string("s"), jni.string("v")], obj=bundle)
+        self.handler("android/os/Bundle", "putInt", "(Ljava/lang/String;I)V",
+                     [jni.string("i"), 7], obj=bundle)
+        self.handler("android/os/Bundle", "putLong", "(Ljava/lang/String;J)V",
+                     [jni.string("l"), 1234567890123], obj=bundle)
+        self.handler("android/os/Bundle", "putBoolean", "(Ljava/lang/String;Z)V",
+                     [jni.string("b"), 1], obj=bundle)
+        raw = self.byte_array(b"xyz")
+        self.handler("android/os/Bundle", "putByteArray", "(Ljava/lang/String;[B)V",
+                     [jni.string("bytes"), raw], obj=bundle)
+        self.assertEqual(self.handler("android/os/Bundle", "size", "()I", obj=bundle), 5)
+        self.assertEqual(self.handler("android/os/Bundle", "isEmpty", "()Z", obj=bundle), 0)
+        self.assertEqual(self.handler("android/os/Bundle", "getInt", "(Ljava/lang/String;I)I",
+                                      [jni.string("i"), 0], obj=bundle), 7)
+        self.assertEqual(self.handler("android/os/Bundle", "getLong", "(Ljava/lang/String;J)J",
+                                      [jni.string("l"), 0], obj=bundle), 1234567890123)
+        self.assertEqual(self.handler("android/os/Bundle", "getBoolean", "(Ljava/lang/String;)Z",
+                                      [jni.string("b")], obj=bundle), 1)
+        got_bytes = self.handler("android/os/Bundle", "getByteArray", "(Ljava/lang/String;)[B",
+                                 [jni.string("bytes")], obj=bundle)
+        self.assertEqual(bytes(jni.get(got_bytes)["value"]), b"xyz")
+        self.handler("android/os/Bundle", "remove", "(Ljava/lang/String;)V",
+                     [jni.string("s")], obj=bundle)
+        self.assertEqual(self.handler("android/os/Bundle", "size", "()I", obj=bundle), 4)
+
+        # Resolution cache must be invalidated when a new inherited handler is registered.
+        jni.class_hierarchy["test/Child"] = ("android/content/Context",)
+        missing = ("test/Child", "testOnlyMethod", "()I", False)
+        self.assertIsNone(jni._resolve_handler_key(missing))
+        jni.register("android/content/Context", "testOnlyMethod", "()I", lambda obj, args: 1)
+        self.assertEqual(jni._resolve_handler_key(missing),
+                         ("android/content/Context", "testOnlyMethod", "()I", False))
+
+    def test_sensor_manager_option_driven_sensors(self):
+        machine = Machine()
+        jni = Jni(machine, single_thread=True)
+        android = Android(machine, {})
+        install_builtin_models(machine, android, jni, options={
+            "sensors": [
+                {"type": 1, "name": "Accel", "vendor": "Acme", "version": 3,
+                 "max_range": 39.2, "resolution": 0.1, "power": 0.25, "min_delay": 1000},
+                {"type": 4, "name": "Gyro", "vendor": "Acme"},
+            ],
+        })
+        context = jni.object("android/content/Context")
+        manager = jni.handlers[("android/content/Context", "getSystemService",
+                                "(Ljava/lang/String;)Ljava/lang/Object;", False)](
+            context, [jni.string("sensor")])
+        sensor = jni.handlers[("android/hardware/SensorManager", "getDefaultSensor",
+                               "(I)Landroid/hardware/Sensor;", False)](manager, [1])
+        self.assertTrue(sensor)
+        self.assertEqual(jni.text(jni.handlers[("android/hardware/Sensor", "getName",
+                                                "()Ljava/lang/String;", False)](sensor, [])), "Accel")
+        self.assertEqual(jni.text(jni.handlers[("android/hardware/Sensor", "getVendor",
+                                                "()Ljava/lang/String;", False)](sensor, [])), "Acme")
+        self.assertEqual(jni.handlers[("android/hardware/Sensor", "getType", "()I", False)](
+            sensor, []), 1)
+        self.assertAlmostEqual(jni.handlers[("android/hardware/Sensor", "getMaxRange", "()F", False)](
+            sensor, []), 39.2, places=4)
+        self.assertEqual(jni.handlers[("android/hardware/SensorManager", "getDefaultSensor",
+                                       "(I)Landroid/hardware/Sensor;", False)](manager, [99]), 0)
+        sensors = jni.handlers[("android/hardware/SensorManager", "getSensorList",
+                                "(I)Ljava/util/List;", False)](manager, [-1])
+        self.assertEqual(len(jni.get(sensors)["value"]), 2)
 
 
 class WorkspaceApkVfsTests(unittest.TestCase):

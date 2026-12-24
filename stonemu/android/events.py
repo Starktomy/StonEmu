@@ -39,6 +39,38 @@ def signed32(value):
     return (value + 2**31) % 2**32 - 2**31
 
 
+# Android SensorManager chooses a wake-up sensor by default for these types.
+WAKE_UP_TYPES = frozenset((8, 17, 22, 23, 24, 25, 26, 32, 34, 36))
+
+
+def sensor_spec(row, index, *, allow_events=False):
+    allowed = {"type", "name", "vendor", "min_delay_us", "min_delay", "version", "max_range",
+               "resolution", "power", "wake_up"}
+    if allow_events:
+        allowed.add("events")
+    if not isinstance(row, dict) or set(row) - allowed or ("min_delay" in row and "min_delay_us" in row):
+        raise ArtifactError("invalid sensor definition")
+    kind = integer(row.get("type"), "sensor type", maximum=0x7fffffff)
+    wake = row.get("wake_up", kind in WAKE_UP_TYPES)
+    if not kind or type(wake) is not bool:
+        raise ArtifactError("invalid sensor type or wake_up flag")
+    spec = dict(type=kind, wake_up=wake,
+                min_delay_us=integer(row.get("min_delay_us", row.get("min_delay", 0)),
+                                     "sensor minimum delay", maximum=0x7fffffff),
+                version=integer(row.get("version", 1), "sensor version", maximum=0x7fffffff))
+    for key, default in (("name", f"Sensor {index}"), ("vendor", "StonEMU")):
+        text = row.get(key, default)
+        if not isinstance(text, str) or not text or "\0" in text or len(text) > 256:
+            raise ArtifactError("invalid sensor name or vendor")
+        spec[key] = text
+    for key in ("max_range", "resolution", "power"):
+        value = row.get(key, 0)
+        if type(value) not in (float, int) or not 0 <= value <= 3.4028234e38:
+            raise ArtifactError("invalid sensor " + key)
+        spec[key] = float(value)
+    return spec
+
+
 class EventLoop:
     def __init__(self, android):
         self.a = android
@@ -56,12 +88,10 @@ class EventLoop:
             raise ArtifactError("invalid frame interval or sensor inventory")
         total = 0
         for index, row in enumerate(rows, 1):
-            if not isinstance(row, dict) or set(row) - {"type", "name", "vendor", "min_delay_us", "events"}:
-                raise ArtifactError("invalid sensor definition")
-            kind = integer(row.get("type"), "sensor type", maximum=0x7fffffff)
-            delay = integer(row.get("min_delay_us", 0), "sensor minimum delay", maximum=0x7fffffff)
+            spec = sensor_spec(row, index, allow_events=True)
+            kind = spec["type"]
             samples = row.get("events", [])
-            if not kind or not isinstance(samples, list) or total + len(samples) > 65536:
+            if not isinstance(samples, list) or total + len(samples) > 65536:
                 raise ArtifactError("invalid sensor type or event count")
             total += len(samples)
             times, records = [], []
@@ -77,12 +107,10 @@ class EventLoop:
                 times.append(stamp)
                 records.append(struct.pack("<iiiiq16f16x", EVENT_SIZE, index, kind, 0, stamp,
                                            *values, *([0] * (16 - len(values)))))
-            sensor = dict(type=kind, handle=index, min_delay_us=delay, times=times, records=records)
-            for key, default in (("name", f"Sensor {index}"), ("vendor", "StonEMU")):
-                text = row.get(key, default)
-                if not isinstance(text, str) or not text or "\0" in text or len(text) > 256:
-                    raise ArtifactError("invalid sensor name or vendor")
-                sensor[key] = android.m.alloc(text.encode() + b"\0")
+            sensor = dict(type=kind, handle=index, min_delay_us=spec["min_delay_us"], spec=spec,
+                          times=times, records=records)
+            for key in ("name", "vendor"):
+                sensor[key] = android.m.alloc(spec[key].encode() + b"\0")
             self.sensors[android.m.alloc(16)] = sensor
         for name, method in FUNCTIONS.items():
             android._sub(name, getattr(self, method))
@@ -167,7 +195,9 @@ class EventLoop:
 
     def default(self, m):
         if self.manager and m.reg(0) == self.manager:
-            return next((p for p, s in self.sensors.items() if s["type"] == signed32(m.reg(1))), 0)
+            kind = signed32(m.reg(1))
+            return next((p for p, s in self.sensors.items()
+                         if s["type"] == kind and s["spec"]["wake_up"] == (kind in WAKE_UP_TYPES)), 0)
         return 0
 
     def create(self, m):
