@@ -232,6 +232,8 @@ def mmap(android, address, length, prot, flags, fd, offset):
             or "file" not in record or record.get("flags", 0) & O_PATH):
         return -9
     file = record["file"]
+    if "binder" in record:
+        return record["binder"].mmap(address, size, prot, flags, offset)
     if "ashmem" in file:
         return ashmem.mmap(android, file["ashmem"], length, prot, flags, offset)
     if flags & ~(3 | 0x10):

@@ -387,7 +387,7 @@ class Workspace:
             if self.packages and row["path"] in self.packages.archives:
                 android.files[row["path"]].update(readonly=True, mode=0o100444)
         mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf,
-                      sdk_data_models="data_symbol_models" not in settings)
+                      sdk_data_models="data_symbol_models" not in settings, native_binder=self.art is not None)
         if self.art is not None:
             android.linker.platform_libraries = self.art
             android.linker.namespaces = deepcopy(self.art.namespaces)

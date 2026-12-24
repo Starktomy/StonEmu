@@ -169,12 +169,12 @@ def environment_for(profile, environment):
     return env
 
 
-def mount_runtime(profile, android, images, *, strict_elf=False, sdk_data_models=True):
+def mount_runtime(profile, android, images, *, strict_elf=False, sdk_data_models=True, native_binder=False):
     if profile is None:
         return
     from ..android.resolver import AndroidResolver
     from ..android.properties import mount_properties
-    android.vfs.resolver = AndroidResolver(android)
+    android.vfs.resolver = AndroidResolver(android, native_binder=native_binder)
     if "dynamic" in profile:
         from ..android.linker import AndroidLinker
         android.linker = AndroidLinker(android, profile["dynamic"], getattr(android, "assets", None),

@@ -4,14 +4,17 @@ import posixpath
 from .procfs import ProcFS
 from .ashmem import new_area
 from .logcat import LOG_DEVICES, LOGD
+from ..kernel.binder import BINDER_PATH
 
 
 class AndroidResolver:
     devices = {"/dev/null": 3, "/dev/zero": 5, "/dev/random": 8, "/dev/urandom": 9, "/dev/ashmem": 0,
                **{name: 32 + channel for name, channel in LOG_DEVICES.items()}}
 
-    def __init__(self, android):
+    def __init__(self, android, *, native_binder=False):
         self.proc = ProcFS(android)
+        if native_binder:
+            self.devices = {**self.devices, BINDER_PATH: 0}
         android.directories.update(("/dev", "/dev/log", "/dev/socket", "/sys/fs", "/sys/fs/selinux"))
         for path, fs in (("/dev", "tmpfs"), ("/proc", "proc"), ("/sys", "sysfs")):
             android.vfs.mounts.setdefault(path, fs)
@@ -33,6 +36,8 @@ class AndroidResolver:
             return dict(record, mode=0o140222, socket=True)
         if path == "/dev/ashmem":
             return dict(record, mode=0o020666, device=path, ashmem=new_area(), rdev=0x0a00)
+        if path == BINDER_PATH and path in self.devices:
+            return dict(record, mode=0o020666, device=path, binder=True, rdev=0x0a00)
         if path in self.devices:
             return dict(record, mode=0o020666, device=path, rdev=0x100 + self.devices[path])
         entry = self.proc.fd(path)

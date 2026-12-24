@@ -14,6 +14,7 @@ from ..errors import ArtifactError, ExecutionError, Unsupported
 from ..interfaces import SyscallHandler
 from ..io import integer
 from ..kernel import eventpoll
+from ..kernel.binder import BinderProcess
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
@@ -1087,6 +1088,8 @@ class Android(SyscallHandler):
         while self.next_fd in self.fds:
             self.next_fd += 1
         entry = {"path": path, "file": file, "flags": flags, "position": 0, "eof": False, "error": 0}
+        if file.get("binder") and not flags & O_PATH:
+            entry["binder"] = BinderProcess(self)
         if directory:
             entry.update(directory=True, dir_index=0)
         self.fds[fd] = entry
@@ -1098,6 +1101,8 @@ class Android(SyscallHandler):
         if size > 16 * 1024 * 1024:
             raise ExecutionError("VFS read budget")
         record = self.fds[fd]
+        if "binder" in record:
+            return self.error(22)
         if "eventfd" in record:
             result = eventpoll.read_counter(self, record, pointer, size)
             return self.error(-result) if result < 0 else result
@@ -1157,6 +1162,8 @@ class Android(SyscallHandler):
             return size
         if record is None:
             return self.error(9)
+        if "binder" in record:
+            return self.error(22)
         if "eventfd" in record:
             result = eventpoll.write_counter(self, record, pointer, size)
             return self.error(-result) if result < 0 else result
@@ -2082,6 +2089,9 @@ class Android(SyscallHandler):
             record = self.fds.get(args[0])
             if not record or record.get("flags", 0) & O_PATH:
                 return -9
+            if "binder" in record:
+                result = record["binder"].ioctl(args[1] & 0xFFFFFFFF, args[2])
+                return self.error(-result) if result == -1 or explicit and result < 0 else result
             area = record.get("file", {}).get("ashmem")
             if area is None:
                 return -25

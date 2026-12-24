@@ -6,6 +6,9 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from unicorn.arm64_const import UC_ARM64_REG_X8
+
+from stonemu.core.machine import MASK64
 from stonemu.errors import ArtifactError
 from stonemu.io import digest
 from stonemu.runtime.art import ART_ELF, ART_ROOT, LINKER_CONFIG, prepare, probe
@@ -166,6 +169,55 @@ namespace.vendor_only.visible = true
         prepare(self.work, self.bundle)
         with self.assertRaisesRegex(ArtifactError, "pinned libandroid_runtime.so"):
             probe(self.work, framework=True)
+
+    def test_binder_driver_service_lookup_through_arm64_abi(self):
+        prepare(self.work, self.bundle)
+        m, _, _ = Workspace(self.work).build()
+        addr = 0x100000
+        m.map(addr, 4096, 5, "binder-svc")
+        m.write(addr, bytes.fromhex("010000d4c0035fd6"), force=True)
+
+        def syscall(number, *args):
+            return m.call(addr, args, registers={UC_ARM64_REG_X8: number})
+
+        fd = syscall(56, -100, m.alloc(b"/dev/binder\0"), 0x80002)
+        self.assertLess(fd, 100)
+        version = m.alloc(4)
+        self.assertEqual(syscall(29, fd, 0xC0046209, version), 0)
+        self.assertEqual(m.read(version, 4), struct.pack("<i", 8))
+        buffer = syscall(222, 0, 4096, 1, 0x4002, fd, 0)
+        self.assertTrue(m.contains(buffer, 4096, 1))
+        self.assertFalse(m.contains(buffer, 4096, 2))
+
+        def string16(text):
+            value = text.encode("utf-16-le") + b"\0\0"
+            return struct.pack("<i", len(text)) + value.ljust((len(value) + 3) & ~3, b"\0")
+
+        body = struct.pack("<IiI", 0, -1, 0x53595354) + string16("android.os.IServiceManager") + string16("display")
+        read = m.alloc(256)
+        transaction = struct.Struct("<QQIIiI4Q")
+
+        def send(payload):
+            write = m.alloc(payload)
+            state = m.alloc(struct.pack("<6Q", len(payload), 0, write, 256, 0, read))
+            self.assertEqual(syscall(29, fd, 0xC0306201, state), 0)
+            _, sent, _, _, received, _ = struct.unpack("<6Q", m.read(state, 48))
+            self.assertEqual(sent, len(payload))
+            return m.read(read, received)
+
+        ping = struct.pack("<I", 0x40406300) + transaction.pack(0, 0, 0x5F504E47, 0, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(send(ping), struct.pack("<II", 0x7206, 0x80407203) + bytes(64))
+        check = struct.pack("<I", 0x40406300) + transaction.pack(0, 0, 2, 0, 0, 0, len(body), 0, m.alloc(body), 0)
+        result = send(check)
+        self.assertEqual(struct.unpack_from("<II", result), (0x7206, 0x80407203))
+        size, offsets_size, data, offsets = transaction.unpack_from(result, 8)[-4:]
+        self.assertEqual((size, offsets_size), (32, 8))
+        self.assertEqual(m.rq(offsets), 4)
+        self.assertEqual(m.read(data, size), struct.pack("<iIIQQi", 0, 0x73622A85, 0, 0, 0, 0))
+        self.assertEqual(send(struct.pack("<IQ", 0x40086303, data)), b"")
+        unknown = struct.pack("<I", 0x40406300) + transaction.pack(0, 0, 8, 0, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(send(unknown), struct.pack("<II", 0x7206, 0x7211))
+        self.assertEqual(syscall(29, fd, 0xC0046209, 0), (-14) & MASK64)
 
     def test_apk_workspace_provides_pinned_code_without_a_primary_app_so(self):
         base = self.root / "input.apk"
