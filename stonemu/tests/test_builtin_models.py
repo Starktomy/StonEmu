@@ -96,6 +96,28 @@ def build_axml(tree=MANIFEST_TREE):
 
 
 class AxmlTests(unittest.TestCase):
+    def test_manifest_preserves_activity_alias_launcher_and_permissions(self):
+        launcher = ("intent-filter", [("priority", 10)], [
+            ("action", [("name", "android.intent.action.MAIN")], []),
+            ("category", [("name", "android.intent.category.LAUNCHER")], []),
+        ])
+        activity = ("activity", [("name", ".Main"), ("enabled", True)], [
+            ("meta-data", [("name", "key"), ("value", "activity")], [])])
+        alias = ("activity-alias", [("name", ".Launcher"), ("targetActivity", ".Main"), ("exported", True)],
+                 [launcher])
+        permission = ("uses-permission", [("name", "android.permission.INTERNET")], [])
+        parsed = parse_axml(build_axml(("manifest", [("package", "demo")],
+                                      [permission, ("application", [], [activity, alias])])))
+        main, entry = parsed["activities"]
+        self.assertEqual(main["metadata"], {"key": "activity"})
+        self.assertEqual(entry["kind"], "activity-alias")
+        self.assertEqual(entry["attributes"]["targetActivity"], ".Main")
+        self.assertEqual(entry["intent_filters"], [{"attributes": {"priority": 10},
+                          "actions": ["android.intent.action.MAIN"],
+                          "categories": ["android.intent.category.LAUNCHER"], "data": []}])
+        self.assertEqual(parsed["permissions"], [{"kind": "uses-permission", "attributes": dict(permission[1])}])
+        self.assertEqual(parsed["metadata"], {})
+
     def test_manifest_preserves_provider_attributes_and_scoped_metadata(self):
         tags = [("name", ".Init"), ("authorities", "demo.init"), ("initOrder", 7), ("exported", False)]
         child = ("meta-data", [("name", "key"), ("value", "provider")], [])
