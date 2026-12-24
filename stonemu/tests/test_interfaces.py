@@ -14,6 +14,7 @@ from stonemu.errors import ArtifactError
 from stonemu.interfaces import Backend, Debugger, JavaBridge, Profile, SyscallHandler, VFSProvider
 from stonemu.profile import AdapterProfile, load_profile
 from .fixtures import elf_image
+from .java_calls import call_java
 
 
 class InterfaceContractTests(unittest.TestCase):
@@ -61,8 +62,7 @@ class InterfaceContractTests(unittest.TestCase):
         self.assertIsInstance(jni, JavaBridge)
         self.assertEqual(jni.mode, "strict")
         jni.register("test/Bridge", "echo", "(I)I", lambda obj, args: args[0] + 1, static=True)
-        mid = jni.method("test/Bridge", "echo", "(I)I", static=True)
-        self.assertEqual(jni._invoke(mid, None, [41]), 42)
+        self.assertEqual(call_java(jni, "test/Bridge", "echo", "(I)I", [41]), 42)
 
     def test_profile_contract(self):
         raw, _ = elf_image()

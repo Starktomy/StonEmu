@@ -5,6 +5,7 @@ from stonemu.android.runtime import Android
 from stonemu.core.machine import Machine
 from stonemu.errors import ArtifactError, ExecutionError, Unsupported
 from stonemu.mode import COMPAT, STRICT, resolve_mode
+from .java_calls import call_java
 
 
 class ModeTests(unittest.TestCase):
@@ -46,11 +47,9 @@ class ModeTests(unittest.TestCase):
         strict_machine, compatible_machine = Machine(), Machine()
         strict_jni = Jni(strict_machine)
         compatible_jni = Jni(compatible_machine, mode="compat")
-        strict_mid = strict_jni.method("test/Unknown", "value", "(I)I", static=True)
-        compatible_mid = compatible_jni.method("test/Unknown", "value", "(I)I", static=True)
-        with self.assertRaises(Unsupported):
-            strict_jni._invoke(strict_mid, None, [7])
-        self.assertEqual(compatible_jni._invoke(compatible_mid, None, [7]), 0)
+        with self.assertRaisesRegex(ExecutionError, "Unsupported: Java method not supplied"):
+            call_java(strict_jni, "test/Unknown", "value", "(I)I", [7])
+        self.assertEqual(call_java(compatible_jni, "test/Unknown", "value", "(I)I", [7]), 0)
         self.assertEqual(compatible_machine.substitutions[-1]["kind"], "compat-java-default")
         self.assertEqual(compatible_machine.substitutions[-1]["class_name"], "test/Unknown")
 
@@ -67,13 +66,11 @@ class ModeTests(unittest.TestCase):
         compatible_jni = Jni(compatible_machine, mode="compat")
         strict_jni.load_model(model)
         compatible_jni.load_model(model)
-        strict_mid = strict_jni.method("test/Api", "query", "(I)I", static=True)
-        compatible_mid = compatible_jni.method("test/Api", "query", "(I)I", static=True)
-        self.assertEqual(strict_jni._invoke(strict_mid, None, [1]), 7)
-        self.assertEqual(compatible_jni._invoke(compatible_mid, None, [1]), 7)
-        with self.assertRaises(ExecutionError):
-            strict_jni._invoke(strict_mid, None, [2])
-        self.assertEqual(compatible_jni._invoke(compatible_mid, None, [2]), 0)
+        for jni in (strict_jni, compatible_jni):
+            self.assertEqual(call_java(jni, "test/Api", "query", "(I)I", [1]), 7)
+        with self.assertRaisesRegex(ExecutionError, "Java model method has no matching condition"):
+            call_java(strict_jni, "test/Api", "query", "(I)I", [2])
+        self.assertEqual(call_java(compatible_jni, "test/Api", "query", "(I)I", [2]), 0)
         self.assertEqual(compatible_machine.substitutions[-1]["kind"], "compat-java-condition-default")
 
 

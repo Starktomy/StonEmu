@@ -37,7 +37,7 @@ class PreferencesTests(JavaCalls):
             v = c(values, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", self.s(name))
             self.assertEqual(self.j.get(v)["class"], "java/lang/" + cls)
         c(p, "getLong", f"({STRING}J)J", k, 0)
-        self.assertEqual(self.j.get(self.j.clear_exception())["class"], "java/lang/ClassCastException")
+        self.assert_java_exception("java/lang/ClassCastException")
         e = self.edit(p)
         c(e, "remove", f"({STRING}){EDITOR}", k)
         c(e, "putString", f"({STRING}{STRING}){EDITOR}", self.s("text"), 0)
@@ -94,10 +94,8 @@ class PreferencesTests(JavaCalls):
             self.call(editor, "putInt", f"({STRING}I){EDITOR}", self.s("n"), 4)
             self.call(editor, "commit", "()Z")
         self.call(editor, "clear", "()" + EDITOR)
-        def worker(m):
-            self.j._invoke(self.j.method("android/content/SharedPreferences$Editor", "apply", "()V"), editor, [])
-            return 0
-        self.m.call(self.a.resolve("pthread_create"), [0, 0, self.m.stub("commit", worker), 0])
+        worker = self.m.stub("commit", lambda m: self.call(editor, "apply", "()V"))
+        self.m.call(self.a.resolve("pthread_create"), [0, 0, worker, 0])
         self.a.run_deferred_threads()
         self.assertEqual(seen, [(self.a.pid, prefs, "n")])
         self.static("android/os/Looper", "loop", "()V")

@@ -49,7 +49,7 @@ class ServiceTests(JavaCalls):
         self.assertEqual(self.j.text(fields["packageName"]), "org.example")
         self.assertNotEqual(app, self.j.named_object("app_info"))
         self.assertFalse(self.call(pm, "getPackageInfo", desc, self.s("missing"), 0))
-        self.assertTrue(self.j.get(self.j.clear_exception())["class"].endswith("$NameNotFoundException"))
+        self.assert_java_exception("android/content/pm/PackageManager$NameNotFoundException")
         self.assertFalse(self.call(pm, "getNameForUid", "(I)Ljava/lang/String;", 42))
         own = self.call(pm, "getNameForUid", "(I)Ljava/lang/String;", self.a.uid)
         self.assertEqual(self.j.text(own), "stonemu")

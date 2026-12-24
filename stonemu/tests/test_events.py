@@ -70,11 +70,14 @@ class EventTests(unittest.TestCase):
         self.assertEqual([row[:2] for row in records[1:]], [(10000000, 7), (10000000, 8)])
         self.assertEqual(call("ALooper_pollOnce", -1), MASK64 - 1)
         self.assertEqual(records[-1][:2], (20000000, 9))
+        frame_time = self.a.resolve("AChoreographerFrameCallbackData_getFrameTimeNanos")
+
         def vsync(m):
             token = m.reg(0)
-            stamp = self.a.functions["AChoreographerFrameCallbackData_getFrameTimeNanos"](m)
+            stamp = m.call_nested(frame_time, [token], stack_pointer=m.nested_stack_pointer())
             records.append((stamp, token))
             return 0
+
         call("AChoreographer_postVsyncCallback", choreographer, m.stub("vsync", vsync), 0)
         self.assertEqual(call("ALooper_pollOnce", -1), MASK64 - 1)
         self.assertEqual(records[-1][0], 30000000)

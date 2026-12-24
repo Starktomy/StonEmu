@@ -4,7 +4,7 @@ from .java_calls import JavaCalls
 
 
 class JavaLooperTests(JavaCalls):
-    def handler(self, looper):
+    def new_handler(self, looper):
         handler = self.j.object(HANDLER)
         self.call(handler, "<init>", "(Landroid/os/Looper;)V", looper)
         return handler
@@ -16,7 +16,7 @@ class JavaLooperTests(JavaCalls):
         self.call(thread, "start", "()V")
         loop = self.call(thread, "getLooper", "()Landroid/os/Looper;")
         self.assertEqual(self.call(loop, "getThread", "()Ljava/lang/Thread;"), thread)
-        return thread, loop, self.handler(loop)
+        return thread, loop, self.new_handler(loop)
 
     def test_main_delays_removal_and_ndk_poll(self):
         self.assertEqual(self.static(LOOPER, "myLooper", "()Landroid/os/Looper;"), 0)
@@ -24,7 +24,7 @@ class JavaLooperTests(JavaCalls):
         loop = self.static(LOOPER, "getMainLooper", "()Landroid/os/Looper;")
         self.assertEqual(self.static(LOOPER, "myLooper", "()Landroid/os/Looper;"), loop)
         self.assertEqual(self.call(loop, "getThread", "()Ljava/lang/Thread;"), self.j.main_thread)
-        first, second = self.handler(loop), self.handler(loop)
+        first, second = self.new_handler(loop), self.new_handler(loop)
         ran = []
         task = self.j.object("Task")
         self.j.register("Task", "run", "()V", lambda obj, args: ran.append(obj))
@@ -40,7 +40,7 @@ class JavaLooperTests(JavaCalls):
         self.assertEqual(ran, [task, task])
         self.assertEqual(self.a.event_loop.now(), 3_000_000)
         self.static(LOOPER, "prepare", "()V")
-        self.assertEqual(self.j.get(self.j.clear_exception())["class"], "java/lang/IllegalStateException")
+        self.assert_java_exception("java/lang/IllegalStateException")
 
     def test_native_worker_identity_cooperation_and_rewind(self):
         thread, loop, handler = self.worker()
@@ -71,7 +71,7 @@ class JavaLooperTests(JavaCalls):
         self.a.run_deferred_threads()
         self.assertEqual(ran, [ran[0]] * 3)
         self.call(thread, "start", "()V")
-        self.assertEqual(self.j.get(self.j.clear_exception())["class"], "java/lang/IllegalThreadStateException")
+        self.assert_java_exception("java/lang/IllegalThreadStateException")
 
     def test_safe_quit_only_dispatches_ready_work(self):
         thread, loop, handler = self.worker()

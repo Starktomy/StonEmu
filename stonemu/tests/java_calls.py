@@ -96,5 +96,12 @@ class JavaCalls(unittest.TestCase):
     def call(self, obj, name, desc, *args, owner=None):
         return call_java(self.j, owner or self.j.get(obj)["class"], name, desc, args, obj=obj)
 
+    def assert_java_exception(self, expected):
+        self.assertEqual(table_call(self.j, "ExceptionCheck"), 1)
+        thrown = table_call(self.j, "ExceptionOccurred")
+        table_call(self.j, "ExceptionClear")
+        self.assertEqual(table_call(self.j, "ExceptionCheck"), 0)
+        self.assertEqual(table_call(self.j, "GetObjectClass", thrown), self.j.class_handle(expected))
+
     def static(self, cls, name, desc, *args):
         return call_java(self.j, cls, name, desc, args)

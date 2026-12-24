@@ -10,13 +10,14 @@ from unittest.mock import patch
 import zipfile
 
 from stonemu.android.assets import CLASS, OFFSETS
-from stonemu.android.jni import JNI, Jni
+from stonemu.android.jni import Jni
 from stonemu.batch import timer_period
 from stonemu.cli import main
 from stonemu.errors import ArtifactError, ExecutionError
 from stonemu.snapshot import RuntimeCheckpoint
 from stonemu.workspace import Workspace, create
 from .fixtures import elf_image
+from .java_calls import method_id, table_call
 
 
 class ApkTests(unittest.TestCase):
@@ -111,38 +112,38 @@ class ApkTests(unittest.TestCase):
         m, a, loader = Workspace(self.work).build()
         a.jni = j = Jni(m)
         ctx = j.object("android/content/Context")
-        get = j.method("android/content/Context", "getAssets", "()Landroid/content/res/AssetManager;")
-        obj = j._invoke(get, ctx, [])
-        self.assertEqual(obj, j._invoke(get, ctx, []))
-        def invoke(name, *args):
-            return m.call(m.rq(j.table + JNI[name] * 8), [j.env, *args])
+        _, get = method_id(j, "android/content/Context", "getAssets", "()Landroid/content/res/AssetManager;")
+        obj = table_call(j, "CallObjectMethodA", ctx, get, 0)
+        self.assertEqual(obj, table_call(j, "CallObjectMethodA", ctx, get, 0))
+
         def manager(obj):
             return m.call(a.resolve("AAssetManager_fromJava"), [j.env, obj])
-        alias = invoke("NewGlobalRef", obj)
+
+        alias = table_call(j, "NewGlobalRef", obj)
         field = j.field(CLASS, "mObject", "J")
-        token = invoke("GetLongField", alias, field)
+        token = table_call(j, "GetLongField", alias, field)
         self.assertTrue(token)
         self.assertEqual(token, manager(obj))
         self.assertNotEqual(token, manager(j.object(CLASS)))
         name = m.alloc(b"data/a\0")
         asset = m.call(a.resolve("AAssetManager_open"), [token, name, 2])
         checkpoint = RuntimeCheckpoint(loader)
-        close = j.method(CLASS, "close", "()V")
-        j._invoke(close, alias, [])
-        j._invoke(close, obj, [])
+        _, close = method_id(j, CLASS, "close", "()V")
+        table_call(j, "CallVoidMethodA", alias, close, 0)
+        table_call(j, "CallVoidMethodA", obj, close, 0)
         self.assertEqual(manager(obj), 0)
-        self.assertEqual(invoke("GetLongField", obj, field), 0)
+        self.assertEqual(table_call(j, "GetLongField", obj, field), 0)
         self.assertEqual(m.call(a.resolve("AAssetManager_open"), [token, name, 2]), 0)
         self.assertEqual(m.call(a.resolve("AAsset_getLength"), [asset]), 7)
-        self.assertNotEqual(j._invoke(get, ctx, []), obj)
+        self.assertNotEqual(table_call(j, "CallObjectMethodA", ctx, get, 0), obj)
         checkpoint.restore()
         self.assertEqual(manager(alias), token)
         with self.assertRaises(ArtifactError):
             j.field(CLASS, "mObject", "I")
         with self.assertRaisesRegex(ExecutionError, "descriptor"):
-            invoke("GetIntField", obj, field)
+            table_call(j, "GetIntField", obj, field)
         with self.assertRaisesRegex(ExecutionError, "receiver"):
-            invoke("GetLongField", j.object("java/lang/Object"), field)
+            table_call(j, "GetLongField", j.object("java/lang/Object"), field)
 
     def test_jni_assets(self):
         create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
