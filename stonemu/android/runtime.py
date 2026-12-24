@@ -698,6 +698,7 @@ class Android(SyscallHandler):
         f["crc32"] = lambda m: zlib.crc32(m.read(m.reg(1), m.reg(2)), m.reg(0)) & 0xFFFFFFFF if m.reg(1) else 0
         for name in ("inflateInit_", "inflateInit2_", "inflate", "inflateEnd", "deflateInit_", "deflate", "deflateEnd", "deflateBound"):
             self._sub(name, lambda m, name=name: self._zlib(m, name))
+        self._sub("__tls_get_addr", self._tls_get_addr)
         self._sub("dlopen", self._dlopen)
         self._sub("dlsym", self._dlsym)
         self._sub("dlerror", self._dlerror)
@@ -1262,6 +1263,11 @@ class Android(SyscallHandler):
             return 0
         return self.error(2)
 
+    def _tls_get_addr(self, m):
+        if self.loader is None:
+            raise Unsupported("TLS lookup requires a loader")
+        return self.loader.tls_address(*struct.unpack("<QQ", m.read(m.reg(0), 16)))
+
     def _key_create(self, m):
         if m.reg(1):
             raise Unsupported("pthread TLS destructor lifecycle")
@@ -1401,6 +1407,8 @@ class Android(SyscallHandler):
             self.thread_name = b""
             self.tls_keys = {}
             m.set_thread_pointer(context["tls"])
+            if self.loader is not None:
+                self.loader.attach_tls(context["tls"])
             stack_pointer = stack + self.thread_stack_size - 0x100
             result = m.call_nested(
                 start, [entry["arg"]],
@@ -1410,6 +1418,8 @@ class Android(SyscallHandler):
                 stack_pointer=stack_pointer)
             completed = True
         finally:
+            if self.loader is not None:
+                self.loader.detach_tls(context["tls"])
             self.event_loop.retire(tid)
             self._thread_calls.pop()
             state.pop("running", None)
@@ -1511,6 +1521,9 @@ class Android(SyscallHandler):
                 m.write(info_addr, info)
                 cached = (info_addr, name_addr, phdr_addr)
                 self._dl_phdr_cache[image.key] = cached
+            if image.tls_id:
+                # dlpi_tls_data reports an existing block. Enumeration must not allocate it.
+                m.write(cached[0] + 48, struct.pack("<QQ", image.tls_id, m.rq(m.dtv + image.tls_id * 8)))
             entries.append(cached[0])
         return entries
 
@@ -1716,7 +1729,7 @@ class Android(SyscallHandler):
                         return self.linker.start(self.loader.ifunc_steps(image, symbol))
                     address = self.loader.resolve_ifunc(image, symbol)
                 elif symbol.info & 15 == 6:
-                    raise Unsupported("dlsym TLS symbol needs explicit TLS resolution: " + name)
+                    address = self.loader.tls_address(image.tls_id, symbol.value)
                 else:
                     address = image.symbol_address(symbol)
         if address is None:

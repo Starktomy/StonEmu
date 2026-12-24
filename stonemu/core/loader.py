@@ -26,6 +26,7 @@ class Image:
     base: int
     initialized: bool = False
     tls_offset: int | None = None
+    tls_id: int = 0
     initializing: bool = False
     references: int = 0
 
@@ -60,6 +61,10 @@ class Loader:
         self.initialization_reports = []
         self.ifunc_cache = {}
         self.tls_next = machine.tls_static_start
+        self.tls_modules = {}
+        self.tls_threads = {machine.tls: {}}
+        self.tls_descriptors = {}
+        self.tls_resolver = None
         self.runtime_first = frozenset(getattr(runtime, "runtime_import_overrides", ()))
         self._symbol_index = {}
         self._provider_cache = {}
@@ -88,6 +93,13 @@ class Loader:
             raise ArtifactError("ELF mapping collides with existing image/harness")
         if sum(r.size for r in self.machine.regions) + len(pages) * PAGE > self.machine.max_memory:
             raise ArtifactError("ELF exceeds machine memory budget")
+        segments = [s for s in elf.segments if s.kind == PT_TLS and s.memsz]
+        if len(segments) > 1:
+            raise ArtifactError("multiple PT_TLS segments in " + key)
+        tls = segments[0] if segments else None
+        if tls and (tls.align > PAGE or tls.memsz > 8 * 1024 * 1024 or
+                    tls.filesz and not elf.contains(tls.vaddr, tls.filesz)):
+            raise Unsupported("unsupported PT_TLS size, alignment or template")
         addresses = sorted(pages)
         i = 0
         while i < len(addresses):
@@ -102,22 +114,8 @@ class Loader:
         for segment in elf.loads:
             self.machine.write(base + segment.vaddr, elf.slice(segment.offset, segment.filesz), force=True)
         image = Image(key, elf, base)
-        tls_segments = [segment for segment in elf.segments if segment.kind == PT_TLS and segment.memsz]
-        if len(tls_segments) > 1:
-            raise ArtifactError("multiple PT_TLS segments in " + key)
-        if tls_segments:
-            segment = tls_segments[0]
-            align = segment.align if segment.align > 1 else 1
-            if align > PAGE or align & (align - 1):
-                raise Unsupported("PT_TLS alignment beyond harness static TLS layout")
-            offset = (self.tls_next + align - 1) & -align
-            if offset + segment.memsz > self.machine.tls_static_end:
-                raise Unsupported("static TLS area budget exceeded")
-            self.machine.write(self.machine.tls + offset, elf.slice(segment.offset, segment.filesz))
-            if segment.memsz > segment.filesz:
-                self.machine.write(self.machine.tls + offset + segment.filesz, bytes(segment.memsz - segment.filesz))
-            image.tls_offset = offset
-            self.tls_next = offset + segment.memsz
+        if tls:
+            self._add_tls(image, tls)
         self.images[key] = image
         self._symbols_for(image)
         self._provider_cache.clear()
@@ -125,6 +123,126 @@ class Loader:
             self.machine.substitute("dynamic-table-overrun", image=key, **elf.dynamic_overrun)
         self.machine.flush()
         return image
+
+    def _add_tls(self, image, segment):
+        align = max(1, segment.align)
+        offset = self.tls_next + ((segment.vaddr - self.tls_next) % align)
+        # A cold SDK load can introduce libc itself. Its initial-exec relocations
+        # require the same reserved offset on every already-attached thread.
+        initial_exec = any(r.kind == 1030 for r in image.elf.relocations)
+        if (not self.relocated or initial_exec) and offset + segment.memsz <= self.machine.tls_static_end:
+            image.tls_offset = offset
+            self.tls_next = offset + segment.memsz
+        image.tls_id = len(self.tls_modules) + 1
+        self.tls_modules[image.tls_id] = (image, segment)
+        for tp in self.tls_threads:
+            self._publish_tls(tp, image, segment)
+
+    def _publish_tls(self, tp, image, segment):
+        # bionic TlsDtv: TP[0] points at generation, then one slot per module.
+        dtv = tp + 0x7000
+        self.machine.write(dtv - 16, struct.pack("<QQQ", len(self.tls_modules), 0, len(self.tls_modules)))
+        address = 0
+        if image.tls_offset is not None:
+            address = tp + image.tls_offset
+            self._copy_tls(address, image, segment)
+        self.machine.wq(dtv + image.tls_id * 8, address)
+
+    def _copy_tls(self, address, image, segment):
+        if segment.filesz:
+            self.machine.write(address, self.machine.read(image.base + segment.vaddr, segment.filesz))
+        if segment.memsz > segment.filesz:
+            self.machine.write(address + segment.filesz, bytes(segment.memsz - segment.filesz))
+
+    def attach_tls(self, tp):
+        if tp in self.tls_threads:
+            raise ExecutionError("thread already attached to TLS")
+        self.tls_threads[tp] = {}
+        for image, segment in self.tls_modules.values():
+            self._publish_tls(tp, image, segment)
+
+    def detach_tls(self, tp):
+        for raw, address in self.tls_threads.pop(tp, {}).values():
+            self.machine.free(raw)
+
+    def tls_address(self, module, offset):
+        m = self.machine
+        tp = m.thread_pointer()
+        if module not in self.tls_modules or tp not in self.tls_threads:
+            raise ExecutionError("unknown TLS module or thread")
+        image, segment = self.tls_modules[module]
+        if not 0 <= offset < segment.memsz:
+            raise ExecutionError("TLS offset outside module")
+        if image.tls_offset is not None:
+            return tp + image.tls_offset + offset
+        blocks = self.tls_threads[tp]
+        if module not in blocks:
+            align = max(1, segment.align)
+            raw = m.alloc(segment.memsz + align - 1)
+            address = raw + ((segment.vaddr - raw) % align)
+            try:
+                self._copy_tls(address, image, segment)
+                m.wq(tp + 0x7000 + module * 8, address)
+            except Exception:
+                m.free(raw)
+                raise
+            blocks[module] = (raw, address)
+        return blocks[module][1] + offset
+
+    def _tlsdesc(self, m):
+        descriptor = self.tls_descriptors.get(m.reg(0))
+        if descriptor is None:
+            raise ExecutionError("unknown TLS descriptor")
+        module, offset = descriptor
+        address = self.tls_address(module, offset) if module else offset
+        return (address - m.thread_pointer()) & MASK64
+
+    def _tls_relocation(self, image, r, addend, target):
+        provider, name, value = image, "<local-tls>", 0
+        if r.symbol:
+            if r.symbol >= len(image.elf.symbols):
+                raise ArtifactError("TLS relocation symbol out of bounds")
+            symbol = image.elf.symbols[r.symbol]
+            name = symbol.name
+            if symbol.info & 15 != 6:
+                raise Unsupported("non-TLS relocation operand: " + name)
+            if not (symbol.defined and (symbol.visibility or symbol.info >> 4 == 0)):
+                found = self._find_provider(name, image.elf.versions[r.symbol])
+                if found is not None:
+                    provider, symbol = found
+                elif symbol.weak:
+                    provider = None
+                else:
+                    raise Unsupported("unresolved TLS symbol: " + name)
+            if symbol.info & 15 != 6:
+                raise Unsupported("non-TLS provider: " + name)
+            value = symbol.value if provider else 0
+        module = provider.tls_id if provider else 0
+        if provider and not module:
+            raise Unsupported("TLS relocation without PT_TLS: " + provider.key)
+        offset = value + addend
+        if module and r.kind != 1028 and not 0 <= offset < self.tls_modules[module][1].memsz:
+            raise ArtifactError("TLS relocation outside module")
+        resolution = "static-tls" if provider and provider.tls_offset is not None else "dynamic-tls"
+        if r.kind == 1031:
+            if self.tls_resolver is None:
+                self.tls_resolver = self.machine.stub("tlsdesc_resolver", self._tlsdesc, provenance="bionic TLS")
+            self.tls_descriptors[target] = (module, offset)
+            data = struct.pack("<QQ", self.tls_resolver, offset & MASK64)
+        else:
+            if r.kind == 1028:
+                result = module
+            elif r.kind == 1029:
+                result = offset
+            else:
+                if provider and provider.tls_offset is None:
+                    raise Unsupported("TPREL64 needs static TLS: " + name)
+                result = (provider.tls_offset if provider else 0) + offset
+            data = struct.pack("<Q", result & MASK64)
+        self.bindings.append({"image": image.key, "name": name, "provider": provider.key if provider else
+                              "undefined-weak", "target_rva": hex(r.offset), "resolution": resolution,
+                              "module": module, "relocation": r.kind})
+        return data
 
     def _symbols_for(self, image):
         index = self._symbol_index.get(image.key)
@@ -215,7 +333,9 @@ class Loader:
             if kind == 10:
                 address = self.resolve_ifunc(image, symbol)
             elif kind == 6:
-                raise Unsupported("TLS data symbol needs a TLS relocation: " + name)
+                if requester is not None:
+                    raise Unsupported("TLS data symbol needs a TLS relocation: " + name)
+                address = self.tls_address(image.tls_id, symbol.value)
             else:
                 address = image.symbol_address(symbol)
             return address, image.key
@@ -274,24 +394,8 @@ class Loader:
                         "image": image.key, "name": "R_AARCH64_IRELATIVE", "provider": image.key,
                         "target_rva": hex(r.offset), "resolution": "ifunc-resolver"}, r.kind, 0))
                     continue
-                if r.kind == 1030:
-                    if image.tls_offset is None:
-                        raise Unsupported("TPREL64 relocation without a loaded PT_TLS segment: " + image.key)
-                    if r.symbol == 0:
-                        name, tls_value, provider = "<local-tls>", 0, image.key
-                    else:
-                        if r.symbol >= len(image.elf.symbols):
-                            raise ArtifactError("relocation symbol out of bounds")
-                        symbol = image.elf.symbols[r.symbol]
-                        if symbol.info & 15 != 6 or not symbol.defined or symbol.visibility in (1, 2):
-                            raise Unsupported("unresolved or non-TLS TPREL64 symbol: " + symbol.name)
-                        name, tls_value, provider = symbol.name, symbol.value, image.key
-                    value = image.tls_offset + tls_value + addend
-                    if not 0 <= value < 1 << 31:
-                        raise ArtifactError("TPREL64 relocation outside static TLS range")
-                    planned.append((target, value.to_bytes(8, "little")))
-                    self.bindings.append({"image": image.key, "name": name, "provider": provider,
-                                          "target_rva": hex(r.offset), "resolution": "static-tls"})
+                if r.kind in (1028, 1029, 1030, 1031):
+                    planned.append((target, self._tls_relocation(image, r, addend, target)))
                     continue
                 if r.kind not in (257, 258, 260, 261, 1025, 1026):
                     raise Unsupported(f"relocation type {r.kind} in {image.key}; no implicit skip")
@@ -365,10 +469,18 @@ class Loader:
                 value = _relocation_value(r.kind, value, addend, target)
                 self.bindings.append(binding)
                 planned.append((target, value.to_bytes(width, "little")))
-        if len({address for address, _ in planned}) != len(planned):
+        targets = {address for address, _ in planned}
+        if (len(targets) != len(planned) or any(address + 8 in targets for address, data in planned
+                                               if len(data) == 16)):
             raise ArtifactError("multiple relocations target the same address")
         for address, data in planned:
             self.machine.write(address, data, force=True)
+        # Relocations in .tdata also belong to the initial copy of every attached thread.
+        for image in images:
+            if image.tls_offset is not None:
+                segment = self.tls_modules[image.tls_id][1]
+                for tp in self.tls_threads:
+                    self._copy_tls(tp + image.tls_offset, image, segment)
         for target, width, resolver, binding, kind, ifunc_addend in pending_ifunc:
             if "_ifunc" in binding:
                 provider_image, provider_symbol = binding.pop("_ifunc")

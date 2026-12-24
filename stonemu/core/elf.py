@@ -221,7 +221,7 @@ class Elf:
                             out.append(Relocation(cursor + (bit - 1) * 8, 1027, 0, None, "relr"))
                     cursor += 63 * 8
         for r in out:
-            width = 4 if r.kind in (258, 261) else 8
+            width = 16 if r.kind == 1031 else 4 if r.kind in (258, 261) else 8
             if not self.contains(r.offset, width):
                 raise ArtifactError("relocation target outside LOAD")
         if len(out) > MAX_ENTRIES:
