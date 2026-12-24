@@ -1109,4 +1109,6 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
                  lambda obj, args: jni.get(obj)["value"][int(args[0])])
     register("java/util/ArrayList", "clear", "()V", lambda obj, args: jni.get(obj)["value"].clear())
 
+    from .preferences import install_preferences
+    install_preferences(android, jni, register, data_dir)
     return state
