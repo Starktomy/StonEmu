@@ -1428,6 +1428,7 @@ class Android(SyscallHandler):
         m.write(context["thread"] + 0x10, struct.pack("<I", self.pid))
         m.write(context["thread"] + 0x14, struct.pack("<I", tid))
         saved = {
+            "active_stack": m.active_stack,
             "tls": m.tls, "dtv": m.dtv, "bionic_tls": m.bionic_tls, "thread": m.thread,
             "errno": self.errno, "active_tid": self._active_tid, "thread_name": self.thread_name,
             "tls_keys": self.tls_keys, "thread_pointer": m.thread_pointer(),
@@ -1456,6 +1457,7 @@ class Android(SyscallHandler):
             m.set_thread_pointer(context["tls"])
             if self.loader is not None:
                 self.loader.attach_tls(context["tls"])
+            m.active_stack = (stack, stack + self.thread_stack_size)
             stack_pointer = stack + self.thread_stack_size - 0x100
             seconds = self.thread_timeout if timeout is None else timeout
             count = self.thread_instructions if max_instructions is None else max_instructions
@@ -1469,6 +1471,7 @@ class Android(SyscallHandler):
             self.event_loop.retire(tid)
             self._thread_calls.pop()
             state.pop("running", None)
+            m.active_stack = saved["active_stack"]
             m.set_thread_pointer(saved["thread_pointer"])
             m.tls, m.dtv, m.bionic_tls, m.thread = (saved["tls"], saved["dtv"],
                                                     saved["bionic_tls"], saved["thread"])

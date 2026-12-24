@@ -5,6 +5,7 @@ objects or returning successful zeroes. Table indices follow jni.h, not target o
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import math
 import struct
@@ -129,6 +130,7 @@ class Jni(JavaBridge):
         self.initializers = {}
         self.instance_descriptors = {}
         self.classes, self.handlers, self.natives = {}, {}, {}
+        self._handler_cache = {}
         self.buffers = {}
         self.references = {}
         self.static_descriptors = {}
@@ -333,6 +335,7 @@ class Jni(JavaBridge):
             if frame else dict(DEFAULT_STACK_TRACE)
         )
         self.stack_trace = None
+        self._handler_cache = {}
         self.object_specs = dict(document.get("objects", {}))
         self.named_objects = {}
         hierarchy = document.get("class_hierarchy", {})
@@ -522,6 +525,7 @@ class Jni(JavaBridge):
     def register(self, cls, name, desc, function, *, static=False):
         signature(desc)
         self.handlers[(cls, name, desc, static)] = function
+        self._handler_cache.clear()
 
     def _standard_methods(self):
         self.register("java/util/HashMap", "<init>", "()V", lambda obj, args: self.get(obj).__setitem__("value", {}))
@@ -826,7 +830,8 @@ class Jni(JavaBridge):
                     raise ExecutionError("JNI nonvirtual declaring class mismatch")
             first = 4 if nonvirtual else 3
             result = self._invoke(method, m.reg(1),
-                                  self._args(key[2], name[-1] if name[-1] in "VA" else "", first=first))
+                                  self._args(key[2], name[-1] if name[-1] in "VA" else "", first=first),
+                                  nonvirtual=nonvirtual)
             if descriptor in ("F", "D"):
                 encoded = struct.pack("<f" if descriptor == "F" else "<d", float(result))
                 m.backend.reg_write(a.UC_ARM64_REG_S0 if descriptor == "F" else a.UC_ARM64_REG_D0, int.from_bytes(encoded, "little"))
@@ -979,7 +984,7 @@ class Jni(JavaBridge):
             return self._encode_primitive(descriptor, spec)
         if descriptor == "V" or not (descriptor.startswith("L") and descriptor.endswith(";") or descriptor.startswith("[")):
             raise ArtifactError("invalid JNI argument descriptor: " + str(descriptor))
-        return self._encode_reference(spec, 0)
+        return self._encode_reference(spec, 0, descriptor)
 
     def _encode_primitive(self, descriptor, spec):
         if descriptor == "Z":
@@ -1014,7 +1019,7 @@ class Jni(JavaBridge):
             return value
         raise ArtifactError("unsupported JNI primitive descriptor: " + str(descriptor))
 
-    def _encode_reference(self, spec, depth):
+    def _encode_reference(self, spec, depth, descriptor="Ljava/lang/Object;"):
         if spec is None:
             return 0
         if not isinstance(spec, dict) or len(spec) != 1:
@@ -1028,6 +1033,27 @@ class Jni(JavaBridge):
             if not isinstance(payload, str) or not payload:
                 raise ArtifactError("object argument needs a named object from the Java model")
             return self.named_object(payload)
+        if tag == "handle":
+            if type(payload) is int:
+                handle = payload
+            elif isinstance(payload, str) and len(payload) <= 20:
+                try:
+                    handle = int(payload, 16) if payload.lower().startswith("0x") else int(payload, 10)
+                except ValueError as error:
+                    raise ArtifactError("handle argument needs an integer or hex string") from error
+            else:
+                raise ArtifactError("handle argument needs an integer or hex string")
+            if handle not in self.objects:
+                raise ArtifactError("handle argument references an unknown Java object")
+            expected = descriptor[1:-1] if descriptor.startswith("L") else descriptor
+            actual = self.get(handle)["class"]
+            try:
+                valid = self.is_assignable(actual, expected)
+            except Unsupported:
+                valid = False
+            if not valid:
+                raise ArtifactError(f"handle type {actual} is not assignable to {expected}")
+            return self._canonical(handle)
         if tag == "class":
             if not isinstance(payload, str) or not 0 < len(payload) <= 1024 or any(c.isspace() for c in payload):
                 raise ArtifactError("class argument needs an internal class name")
@@ -1044,7 +1070,8 @@ class Jni(JavaBridge):
                 raise ArtifactError("array argument needs a bounded list")
             if depth >= 4:
                 raise ArtifactError("Java array argument nesting limit")
-            return self.object_array([self._encode_reference(item, depth + 1) for item in payload])
+            component = descriptor[1:] if descriptor.startswith("[") else "Ljava/lang/Object;"
+            return self.object_array([self._encode_reference(item, depth + 1, component) for item in payload])
         if tag == "bytes":
             if (not isinstance(payload, str) or len(payload) > 2 * 1024 * 1024 or len(payload) % 2):
                 raise ArtifactError("bytes argument needs bounded even-length hex")
@@ -1120,7 +1147,7 @@ class Jni(JavaBridge):
             return value
         return None if not value else self.describe_handle(value)
 
-    def _decode_native_return(self, descriptor, x0):
+    def _decode_native_return(self, descriptor, x0, d0=None):
         if descriptor == "V":
             return None
         if descriptor == "Z":
@@ -1139,10 +1166,10 @@ class Jni(JavaBridge):
         if descriptor == "J":
             return x0 - (1 << 64) if x0 & (1 << 63) else x0
         if descriptor == "F":
-            bits = self.m.backend.reg_read(a.UC_ARM64_REG_S0) & 0xFFFFFFFF
+            bits = (self.m.backend.reg_read(a.UC_ARM64_REG_S0) if d0 is None else d0) & 0xFFFFFFFF
             return self._json_float(struct.unpack("<f", struct.pack("<I", bits))[0])
         if descriptor == "D":
-            bits = self.m.backend.reg_read(a.UC_ARM64_REG_D0) & MASK
+            bits = (self.m.backend.reg_read(a.UC_ARM64_REG_D0) if d0 is None else d0) & MASK
             return self._json_float(struct.unpack("<d", struct.pack("<Q", bits))[0])
         if x0 == 0:
             return None
@@ -1168,8 +1195,8 @@ class Jni(JavaBridge):
         args = list(args)
         if len(args) != len(params):
             raise ArtifactError(f"JNI native expects {len(params)} arguments, got {len(args)}")
-        target_handle = self.class_handle(class_name) if target is None else self._encode_reference(target, 0)
-        registers = {a.UC_ARM64_REG_X0: self.env, a.UC_ARM64_REG_X1: target_handle}
+        target_handle = self.class_handle(class_name) if target is None else self._encode_reference(target, 0, f"L{class_name};")
+        registers = {a.UC_ARM64_REG_X0: self.current_env(), a.UC_ARM64_REG_X1: target_handle}
         encoded, stack, gp, fp = [], [], 2, 0
         for param, spec in zip(params, args):
             value = self.encode_argument(param, spec)
@@ -1190,16 +1217,25 @@ class Jni(JavaBridge):
                     gp += 1
                 else:
                     stack.append(value & MASK)
-        if stack:
-            sp = self.m.stack + self.m.stack_size - 0x10000
-            raw = struct.pack(f"<{len(stack)}Q", *stack)
-            if not self.m.contains(sp, len(raw), 2):
-                raise ExecutionError("JNI native stack arguments exceed harness stack window")
-            with self.m.batch_updates():
-                self.m.write(sp, raw)
         entry = self.natives[key]
-        self.m.call(entry, [], timeout=timeout, max_instructions=max_instructions, registers=registers)
-        report = self.m.last_report
+        if self.m._running:
+            nested_sp = self.m.nested_stack_pointer(len(stack) * 8)
+            self.m.call_nested(
+                entry, [], timeout=timeout, max_instructions=max_instructions,
+                stack_pointer=nested_sp, registers=registers,
+                reset_registers=True, stack_values=stack)
+            report = self.m.last_nested_report
+        else:
+            if stack:
+                sp = self.m.stack + self.m.stack_size - 0x10000
+                raw = struct.pack(f"<{len(stack)}Q", *stack)
+                if not self.m.contains(sp, len(raw), 2):
+                    raise ExecutionError("JNI native stack arguments exceed harness stack window")
+                with self.m.batch_updates():
+                    self.m.write(sp, raw)
+            self.m.call(entry, [], timeout=timeout, max_instructions=max_instructions,
+                        registers=registers)
+            report = self.m.last_report
         x0 = int(report["return_value"], 16)
         return {
             "ok": bool(report["ok"]),
@@ -1207,7 +1243,8 @@ class Jni(JavaBridge):
             "native_address": hex(entry),
             "arguments": [self._summarize_argument(param, value) for param, value in encoded],
             "return_descriptor": result,
-            "return_value": self._decode_native_return(result, x0),
+            "return_value": self._decode_native_return(result, x0, int(report["return_d0"], 16)
+                                                       if "return_d0" in report else None),
             "pending_exception": self.describe_handle(self.pending_exception) if self.pending_exception else None,
             "machine_report": report,
         }
@@ -1228,7 +1265,35 @@ class Jni(JavaBridge):
             return value if len(value) <= 120 else value[:120] + "..."
         return repr(value)
 
-    def _invoke(self, method, obj, args):
+    def _resolve_handler_key(self, key):
+        """Resolve an inherited Java instance method through declared hierarchy."""
+        if key in self.handlers:
+            return key
+        cached = self._handler_cache.get(key, self)
+        if cached is not self:
+            return cached
+        cls_name, name, desc, static = key
+        if static or name in ("<init>", "<clinit>"):
+            return None
+        pending = deque(self.class_hierarchy.get(cls_name, ()))
+        seen = {cls_name}
+        result = None
+        while pending:
+            current = pending.popleft()
+            if current in seen:
+                continue
+            seen.add(current)
+            candidate = (current, name, desc, False)
+            if candidate in self.handlers:
+                result = candidate
+                break
+            pending.extend(self.class_hierarchy.get(current, ()))
+        if len(self._handler_cache) >= 8192:
+            self._handler_cache.clear()
+        self._handler_cache[key] = result
+        return result
+
+    def _invoke(self, method, obj, args, *, nonvirtual=False):
         if method not in self.methods:
             raise ExecutionError("JNI unknown methodID")
         key = self.methods[method]
@@ -1241,8 +1306,14 @@ class Jni(JavaBridge):
                     for param, value in zip(params, args)]
         self.m.event("java-call", class_name=key[0], method=key[1], signature=key[2], static=key[3],
                      arguments=[self._event_argument(arg) for arg in args])
-        if key in self.handlers:
-            result = self.handlers[key](obj, args)
+        lookup = key
+        if not key[3] and not nonvirtual and key[1] != "<init>":
+            actual = self.get(obj)["class"]
+            if actual in self.known_classes and self.is_assignable(actual, key[0]):
+                lookup = (actual, *key[1:])
+        handler_key = self._resolve_handler_key(lookup)
+        if handler_key is not None:
+            result = self.handlers[handler_key](obj, args)
         else:
             result = self._builtin_invoke(key, obj, args)
-        return 0 if result is None else result
+        return 0 if result is None or key[2].endswith(")V") else result

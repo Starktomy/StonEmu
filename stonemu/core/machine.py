@@ -70,6 +70,7 @@ class Machine:
         # Harness addresses, not game offsets. Individual mappings may be moved.
         self.stack = 0x700000000000
         self.stack_size = 4 * 1024 * 1024
+        self.active_stack = (self.stack, self.stack + self.stack_size)
         self.stub_base = 0x710000000000
         self.stub_size = 1024 * 1024
         self.stub_next = self.stub_base
@@ -911,14 +912,26 @@ class Machine:
             raise ArtifactError("tail call target must be an aligned 64-bit address")
         self.tail_target = address
 
+    def nested_stack_pointer(self, argument_bytes=0):
+        """Reserve outgoing arguments below SP, confined to the active thread stack."""
+        sp = self.backend.reg_read(a.UC_ARM64_REG_SP)
+        base, end = self.active_stack
+        # SP already reflects any outer call frames. Leave space for a callee frame.
+        nested = (sp - max(16, argument_bytes) - 0x100) & ~15
+        if (sp > end or nested < base + PAGE or
+                not self.contains(nested - PAGE, sp - nested + PAGE, 2)):
+            raise ExecutionError("nested native call stack window exhausted")
+        return nested
+
     def call_nested(self, address, args=(), *, timeout=10, max_instructions=1_000_000,
-                    stack_pointer=None):
+                    stack_pointer=None, registers=None, reset_registers=False,
+                    stack_values=()):
         """Call a guest callback from inside a hook/stub while preserving caller registers."""
         if not self.contains(address, 4, 4) or address % 4:
             raise ArtifactError("call entry is not aligned executable memory")
         if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
             raise ArtifactError("invalid call execution budget")
-        if len(args) > 64:
+        if len(args) + len(stack_values) > 64:
             raise ArtifactError("nested callback argument count limit")
         placed, stack = [], []
         gp = fp = 0
@@ -949,13 +962,28 @@ class Machine:
                 fp += 1
             else:
                 stack.append(bits)
+        checked_registers = []
+        if registers is not None:
+            if not isinstance(registers, dict):
+                raise ArtifactError("nested registers must be a mapping")
+            for register, value in registers.items():
+                if (type(register) is not int or type(value) is not int or
+                        not -(1 << 64) <= value < 1 << 64):
+                    raise ArtifactError("nested register writes must be 64-bit integers")
+                checked_registers.append((register, value & MASK64))
+        if stack_values:
+            for value in stack_values:
+                if type(value) is not int or not -(1 << 64) <= value < 1 << 64:
+                    raise ArtifactError("nested stack values must be 64-bit integers")
+                stack.append(value & MASK64)
         if stack and (stack_pointer is None or not self.contains(stack_pointer, len(stack) * 8, 2)):
             raise ArtifactError("nested callback stack arguments are not writable memory")
         if stack_pointer is None or not self.contains(stack_pointer, 16, 2) or stack_pointer % 16:
             raise ArtifactError("nested callback stack pointer is not aligned writable memory")
         if self._running:
             return self._call_nested_isolated(address, placed, stack, stack_pointer, timeout,
-                                              max_instructions)
+                                              max_instructions, checked_registers,
+                                              reset_registers)
         saved = self.backend.context_save()
         old_failure, old_instructions = self.failure, self.instructions
         old_report = self.last_report
@@ -964,6 +992,8 @@ class Machine:
         overflow_start = dict(self.event_overflow)
         aggregate_start = dict(self.event_aggregates)
         try:
+            if reset_registers:
+                self.backend.reg_write_batch(RESET_REGISTERS)
             for tag, index, value in placed:
                 if tag == "x":
                     self.set_reg(index, value)
@@ -971,6 +1001,8 @@ class Machine:
                     self.backend.reg_write(getattr(a, "UC_ARM64_REG_S" + str(index)), value)
                 else:
                     self.backend.reg_write(getattr(a, "UC_ARM64_REG_D" + str(index)), value)
+            for register, value in checked_registers:
+                self.backend.reg_write(register, value)
             for slot, value in enumerate(stack):
                 self.wq(stack_pointer + slot * 8, value)
             self.backend.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
@@ -988,6 +1020,7 @@ class Machine:
             returned = outcome["returned"]
             result = self.reg(0)
             report = {**outcome, "return_value": hex(result),
+                      "return_d0": hex(self.backend.reg_read(a.UC_ARM64_REG_D0)),
                       "entry": hex(address), "pc": hex(pc),
                       "instructions": self.instructions if self.trace else None,
                       "trace_enabled": self.trace,
@@ -1067,7 +1100,7 @@ class Machine:
         self.flush()
 
     def _call_nested_isolated(self, address, placed, stack, stack_pointer, timeout,
-                              max_instructions):
+                              max_instructions, registers=(), reset_registers=False):
         if self._running >= 8:
             raise ExecutionError("nested callback depth limit")
         outer = self.backend
@@ -1084,6 +1117,8 @@ class Machine:
         returned = False
         try:
             self.backend = clone
+            if reset_registers:
+                clone.reg_write_batch(RESET_REGISTERS)
             for tag, index, value in placed:
                 if tag == "x":
                     self.set_reg(index, value)
@@ -1091,6 +1126,8 @@ class Machine:
                     clone.reg_write(getattr(a, "UC_ARM64_REG_S" + str(index)), value)
                 else:
                     clone.reg_write(getattr(a, "UC_ARM64_REG_D" + str(index)), value)
+            for register, value in registers:
+                clone.reg_write(register, value)
             for slot, value in enumerate(stack):
                 self.wq(stack_pointer + slot * 8, value)
             clone.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
@@ -1108,6 +1145,7 @@ class Machine:
             returned = outcome["returned"]
             result = self.reg(0)
             report = {**outcome, "return_value": hex(result),
+                      "return_d0": hex(self.backend.reg_read(a.UC_ARM64_REG_D0)),
                       "entry": hex(address), "pc": hex(pc),
                       "instructions": self.instructions if self.trace else None,
                       "trace_enabled": self.trace,

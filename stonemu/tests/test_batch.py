@@ -100,6 +100,27 @@ class BatchTests(unittest.TestCase):
         with m.batch_updates(), self.assertRaises(ArtifactError):
             RuntimeCheckpoint(loader)
 
+    def test_jni_call_native_nested_inside_callback(self):
+        m, android, loader = Workspace(self.workspace).build()
+        jni = android.jni = Jni(m)
+        entry = loader.images["primary"].address("JNI_OnLoad")
+        self.assertEqual(m.call(entry, [jni.vm, 0]), 0x10004)
+        seen = []
+
+        def outer(machine):
+            before = [machine.reg(i) for i in range(1, 8)]
+            result = jni.call_native("test/Native", "inc", "(I)I", [41])
+            after = [machine.reg(i) for i in range(1, 8)]
+            seen.append((before, after))
+            return int(result["return_value"])
+
+        stub = m.stub("nested-native", outer)
+        self.assertEqual(m.call(stub, [0, 7, 11, 13, 0x55, 0x66, 0x77]), 42)
+        self.assertEqual(m.reg(4), 0x55)
+        self.assertEqual(m.reg(5), 0x66)
+        self.assertEqual(seen[0][0], seen[0][1])
+        self.assertTrue(m.nested_reports[-1]["isolated"])
+
     def test_compact_calls_round_trip_to_legacy(self):
         args = ["jni-call", self.workspace, "--plan", self.plan(5, count=8)]
         compact = self.execute(*args)
