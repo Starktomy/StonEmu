@@ -69,6 +69,7 @@ py -3.10 -m stonemu boot workspace/framework-check --constructors --timer-1ms
 | `/proc/self/fd`、`/proc/self/task/<tid>` | 提供描述符链接与活动工作线程视图。支持绝对路径 `readlinkat` |
 | `/proc/self/exe` | `readlink` 返回合成启动路径 `/system/bin/app_process64`，没有随包提供 ART 可执行文件 |
 | `/proc/{cpuinfo,uptime,stat,meminfo}` | 从 CPU 数、客体时钟、内存预算和已映射字节生成简化值。空闲时间仅为合成值 |
+| `/proc/mounts`、`/proc/self/mountinfo` | 从客体挂载表生成。ARM64 `statfs` 和 `fstatfs` 使用同一张表，文件系统空间和 inode 计数返回零 |
 | `/dev/{zero,null,random,urandom}` | 零字节流、空设备和与 `getrandom` 共用的可重放随机源，随机数据只用于离线模拟 |
 | `/dev/__properties__/` | 每次构建从合并后的属性生成 Android 13 只读属性区、上下文索引和序列号。使用一个合成上下文，短属性值最多 91 字节 |
 | `/apex/com.android.tzdata/etc/tz/tzdata` | Android 13 初版的 IANA 2022a 数据，同时挂载到 `/system/usr/share/zoneinfo/tzdata`。后续时区规则变动未覆盖 |
@@ -76,6 +77,9 @@ py -3.10 -m stonemu boot workspace/framework-check --constructors --timer-1ms
 | `/dev/ashmem` | 支持设置和查询名称、大小、保护掩码、页范围 pin/unpin 与状态。单个区域最多 64 MiB。Unicorn 的共享映射即时互通，私有映射复制初值。没有跨进程传递或内存压力回收 |
 
 工作区或环境提供的普通文件优先于平台资源。系统属性区由 `properties` 生成。
+客体根目录的文件系统类型默认为 `ramfs`。API 33 为 `/dev`、`/proc`、`/sys` 分别提供
+`tmpfs`、`proc` 和 `sysfs`。可用环境中的 `"mounts": {"/data": "ext4"}` 增加或覆盖挂载类型。
+这些挂载点使用内存 VFS，文件系统元数据和挂载列表来自客体配置。
 SDK 的合成属性包含 `ro.arch=arm64-v8a`、`ro.build.version.sdk=33`、
 `ro.build.version.release=13`、`ro.product.cpu.abi=arm64-v8a`、`ro.product.model`、
 `ro.product.manufacturer`、`ro.build.type=user`、`ro.build.tags=release-keys` 等。

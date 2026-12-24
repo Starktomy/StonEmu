@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..errors import ArtifactError
+from .mounts import proc_mounts
 
 
 def _maps(android):
@@ -46,10 +47,11 @@ class ProcFS:
         self.name = name
         android.thread_name = name.encode()[:15]
         self.roots = ("/proc/self", f"/proc/{android.pid}")
-        self.nodes = {"/proc/stat", "/proc/uptime", "/proc/meminfo", "/proc/cpuinfo",
+        self.nodes = {"/proc/stat", "/proc/uptime", "/proc/meminfo", "/proc/cpuinfo", "/proc/mounts",
                       "/sys/devices/system/cpu/online"}
         self.threads = {android.pid}
         for root in self.roots:
+            self.nodes.update((root + "/mountinfo", root + "/mounts"))
             for base in (root, root + f"/task/{android.pid}"):
                 android.directories.update((base, base + "/fd"))
                 self.nodes.update(base + "/" + key for key in
@@ -107,6 +109,8 @@ class ProcFS:
                 pid = int(parts[position + 1])
         thread_name = a.thread_name if pid == a._active_tid else a._thread_names.get(pid, self.name.encode()[:15])
         key = path.rsplit("/", 1)[1]
+        if key in ("mounts", "mountinfo"):
+            return proc_mounts(a.vfs, key == "mountinfo")
         uptime = a.clocks.get(7, a.clocks.get(1, 0)) / 1e9
         if key == "maps":
             return _maps(a)

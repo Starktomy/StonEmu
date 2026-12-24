@@ -12,7 +12,9 @@ class AndroidResolver:
 
     def __init__(self, android):
         self.proc = ProcFS(android)
-        android.directories.update(("/dev/log", "/dev/socket"))
+        android.directories.update(("/dev", "/dev/log", "/dev/socket", "/sys/fs", "/sys/fs/selinux"))
+        for path, fs in (("/dev", "tmpfs"), ("/proc", "proc"), ("/sys", "sysfs")):
+            android.vfs.mounts.setdefault(path, fs)
 
     def link(self, path):
         return self.proc.link(path)

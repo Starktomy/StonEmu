@@ -13,6 +13,7 @@ class MemoryVFS(VFSProvider):
         self.now = now
         self.files = {}
         self.directories = {"/"}
+        self.mounts = {"/": "ramfs"}
         self.inodes = {}
         self.resolver = None
 
@@ -32,6 +33,8 @@ class MemoryVFS(VFSProvider):
             self.files[path].update(uid=0, gid=0, readonly=True)
 
     def protected(self, path):
+        if path in self.mounts:
+            return True
         if path in self.files:
             return self.files[path].get("readonly", False)
         if self.resolver and (path in self.resolver.devices or path in self.resolver.proc.nodes

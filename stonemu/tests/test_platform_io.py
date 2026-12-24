@@ -4,8 +4,11 @@ import tempfile
 from pathlib import Path
 import unittest
 
+from unicorn.arm64_const import UC_ARM64_REG_X8
+
 from stonemu.workspace import create, Workspace
 from stonemu.batch import timer_period
+from stonemu.core.machine import MASK64
 from stonemu.snapshot import RuntimeCheckpoint
 from .fixtures import elf_image
 
@@ -74,6 +77,80 @@ class PlatformIOTests(unittest.TestCase):
         self.assertEqual(self.raw(78, -100, link, self.buf, 64), -2)
         self.assertEqual(self.read("/dev/null"), b"")
         self.assertEqual(self.a.vfs.readlink("/proc/self/exe"), "/system/bin/app_process64")
+
+    def test_guest_mounts_and_statfs(self):
+        m, _, _ = self.work.build(environment={
+            "mounts": {"/data": "ext4", "/data/media": "tmpfs"},
+            "files": {"/data/state": {"text": "fixture"}},
+        })
+        svc = 0x100000
+        m.map(svc, 4096, 5, "svc")
+        m.write(svc, bytes.fromhex("010000d4c0035fd6"), force=True)
+        buf = m.alloc(128)
+
+        def syscall(number, *args):
+            return m.call(svc, args, registers={UC_ARM64_REG_X8: number})
+
+        def path(value):
+            return m.alloc(value.encode() + b"\0")
+
+        def statfs(name):
+            return syscall(43, path(name), buf)
+
+        for name, magic in (("/data/state", 0xEF53), ("/data/media", 0x01021994),
+                            ("/sys/fs/selinux", 0x62656572), ("/proc/self/mountinfo", 0x9FA0)):
+            self.assertEqual(statfs(name), 0)
+            self.assertEqual(m.rq(buf), magic)
+        self.assertEqual(statfs("/data/media/.."), 0)
+        self.assertEqual(m.rq(buf), 0xEF53)
+        self.assertEqual(m.rq(buf + 80), 0x20)  # Kernel ST_VALID before the libc wrapper clears it.
+        self.assertEqual(statfs("/data/missing/.."), (-2) & MASK64)
+        self.assertEqual(statfs("/data/state/"), (-20) & MASK64)
+        self.assertEqual(statfs("/" + "a" * 4095), (-36) & MASK64)
+        self.assertEqual(statfs(""), (-2) & MASK64)
+        self.assertEqual(syscall(43, 0, buf), (-14) & MASK64)
+        self.assertEqual(syscall(43, path("/data"), svc), (-14) & MASK64)
+        fd = syscall(56, -100, path("/data/state"), 0)
+        self.assertLess(fd, 100)
+        self.assertEqual(syscall(35, -100, path("/data/state"), 0), 0)
+        self.assertEqual(syscall(44, fd, buf), 0)
+        self.assertEqual(m.rq(buf), 0xEF53)
+        self.assertEqual(statfs(f"/proc/self/fd/{fd}"), 0)
+        self.assertEqual(m.rq(buf), 0xEF53)
+        self.assertEqual(syscall(57, fd), 0)
+        self.assertEqual(syscall(44, fd, buf), (-9) & MASK64)
+        fd = syscall(56, -100, path("/proc/self/mountinfo"), 0)
+        table = m.alloc(4096)
+        count = syscall(63, fd, table, 4096)
+        self.assertLess(count, 4096)
+        self.assertIn(b" / /data rw - ext4 none rw\n", m.read(table, count))
+        self.assertIn(b" / /data/media rw - tmpfs none rw\n", m.read(table, count))
+
+    def test_bionic_statfs_layout_and_errno(self):
+        source = self.work.root.parent / "libc-user.so"
+        source.write_bytes(elf_image(needed=["libc.so"])[0])
+        work = source.parent / "mounts"
+        create(work, source)
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(work).build()
+            loader.initialize("primary")
+            libc = loader.images["libc.so"]
+            path = m.alloc(b"/sys/fs/selinux\0")
+            out = m.alloc(b"\xaa" * 128)
+            for name in ("statfs", "statfs64"):
+                self.assertEqual(m.call(libc.address(name), [path, out]), 0)
+                self.assertEqual(struct.unpack("<15Q", m.read(out, 120)),
+                                 (0x62656572, 4096, 0, 0, 0, 0, 0, 0, 255, 4096, 0, 0, 0, 0, 0))
+                self.assertEqual(m.read(out + 120, 8), b"\xaa" * 8)
+            fd = m.call(libc.address("open"), [path, 0x4000])
+            self.assertLess(fd, 100)
+            for name in ("fstatfs", "fstatfs64"):
+                self.assertEqual(m.call(libc.address(name), [fd, out]), 0)
+                self.assertEqual(m.rq(out), 0x62656572)
+            self.assertEqual(m.call(libc.address("statfs"), [path, 0]), MASK64)
+            self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 14)
+            self.assertEqual(m.call(libc.address("fstatfs"), [-1, out]), MASK64)
+            self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 9)
 
     def test_generated_resource_protection(self):
         path = self.m.alloc(b"/system/build.prop\0")

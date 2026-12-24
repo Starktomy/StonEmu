@@ -18,7 +18,7 @@ from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .vfs import MemoryVFS
 from .logcat import LOG_DEVICES, LOGD, Logcat
-from . import ashmem, memory
+from . import ashmem, memory, mounts
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
@@ -193,6 +193,7 @@ class Android(SyscallHandler):
                 raise ArtifactError("VFS initial file budget")
             self.add_file(path, content, mtime=int(value.get("mtime", self.now // 10**9)),
                           mode=int(value.get("mode", 0o100600)))
+        mounts.configure(self.vfs, self.env.get("mounts", {}))
         self.fds = {}
         self.next_fd = 10
         self.fd_flags = {}
@@ -663,6 +664,12 @@ class Android(SyscallHandler):
         self._sub("readlink", lambda m: self._readlink(self._vfs_path(m, m.reg(0)), m.reg(1), m.reg(2)))
         self._sub("stat", lambda m: self._stat(m.cstr(m.reg(0)).decode(), m.reg(1)))
         self._sub("fstat", lambda m: self._stat_record(self.fds[m.reg(0)]["file"], m.reg(1)) if m.reg(0) in self.fds else self.error(9))
+        for name, query in (("statfs", mounts.statfs), ("fstatfs", mounts.fstatfs)):
+            def statfs_import(m, query=query):
+                result = query(self, m.reg(0), m.reg(1))
+                return self.error(-result) if result < 0 else result
+            self._sub(name, statfs_import)
+            self._sub(name + "64", statfs_import)
         self._sub("fopen", self._fopen)
         self._sub("fclose", lambda m: self._close(m.reg(0)))
         self._sub("fread", self._fread)
@@ -1838,6 +1845,10 @@ class Android(SyscallHandler):
             if area is None:
                 return -25
             return ashmem.ioctl(m, area, args[1] & 0xffffffff, args[2])
+        if number in (43, 44):  # AArch64 statfs / fstatfs.
+            query = mounts.statfs if number == 43 else mounts.fstatfs
+            result = query(self, *args[:2])
+            return self.error(-result) if explicit and result < 0 else result
         if number == 48:  # AArch64 faccessat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
                 return -9  # Only AT_FDCWD is modeled.
