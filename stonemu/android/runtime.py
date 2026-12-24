@@ -1657,6 +1657,14 @@ class Android(SyscallHandler):
         # it is an explicit model, not a reconstruction of the linker state.
         if self.shared_globals is None:
             self.shared_globals = m.alloc(0x1000)
+            # Android 13 bionic __libc_init_common copies init_environ from
+            # +0x638 into environ. Even an empty environment needs a NULL
+            # terminator that native callers walking char **environ can read.
+            entries = [m.alloc(f"{key}={value}".encode() + b"\0")
+                       for key, value in sorted(self.environ.items())]
+            entries.append(0)
+            envp = m.alloc(struct.pack(f"<{len(entries)}Q", *entries))
+            m.wq(self.shared_globals + 0x638, envp)
             # libc's getauxval reads the AT_* pair vector from offset 0x418
             # of linkers' shared globals (confirmed in this libc's getauxval).
             auxv_values = dict(self.auxv)

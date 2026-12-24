@@ -75,6 +75,25 @@ class AndroidPlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
             Workspace(self.work)
 
+    def test_bionic_ld_environ_initializes_native_environ_and_getenv(self):
+        self.source.write_bytes(elf_image(needed=["libc.so"])[0])
+        create(self.work, self.source)
+        work = Workspace(self.work)
+        with timer_period(sys.platform == "win32"):
+            for pairs in ({}, {"BOOTCLASSPATH": "/apex/com.android.art/javalib/core-oj.jar",
+                               "ANDROID_DATA": "/data"}):
+                m, _, loader = work.build(environment={"environ": pairs})
+                loader.initialize("primary")
+                libc = loader.images["libc.so"]
+                envp = m.rq(libc.address("environ"))
+                self.assertNotEqual(envp, 0)
+                for index, (key, value) in enumerate(sorted(pairs.items())):
+                    self.assertEqual(m.cstr(m.rq(envp + index * 8)), f"{key}={value}".encode())
+                    result = m.call(libc.address("getenv"), [m.alloc(key.encode() + b"\0")])
+                    self.assertEqual(m.cstr(result), value.encode())
+                self.assertEqual(m.rq(envp + len(pairs) * 8), 0)
+                self.assertEqual(m.call(libc.address("getenv"), [m.alloc(b"MISSING\0")]), 0)
+
     def test_libandroid_auto_loads_with_real_dependencies_and_platform_overrides(self):
         raw, at = elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])
         self.source.write_bytes(raw)
