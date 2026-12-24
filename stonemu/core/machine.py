@@ -148,12 +148,22 @@ class Machine:
         if any(address < r.address + r.size and r.address < address + size for r in self.regions):
             raise ArtifactError(f"overlapping mapping: {label} @{address:#x}")
         if shared is None:
-            self.backend.mem_map(address, size, permissions)
+            self._map_private(address, size, permissions)
         else:
             self.backend.mem_map_shared(address, size, permissions, shared, offset)
             self.shared_views.append((address, address + size, shared, offset))
         self.regions.append(Region(address, size, permissions, label))
         self._region_index = None
+
+    def _map_private(self, address, size, permissions, views=()):
+        if views or (self.mmap_base <= address < self.mmap_limit and size >= 8 << 20
+                     and hasattr(self.backend, "mem_map_private")):
+            try:
+                self.backend.mem_map_private(address, size, permissions, views)
+            except (MemoryError, u.UcError) as error:
+                raise ExecutionError("private mapping allocation failed") from error
+        else:
+            self.backend.mem_map(address, size, permissions)
 
     def restore_region(self, region):
         for start, end, data, offset in self.shared_views:
@@ -161,7 +171,7 @@ class Machine:
                 self.backend.mem_map_shared(region.address, region.size, region.permissions,
                                             data, offset + region.address - start)
                 return
-        self.backend.mem_map(region.address, region.size, region.permissions)
+        self._map_private(region.address, region.size, region.permissions)
 
     def replace_shared_buffer(self, old, new):
         changed = [r for r in self.regions
@@ -489,7 +499,7 @@ class Machine:
             data = self.backend.mem_read(src + offset, min(1 << 20, size - offset))
             self.backend.mem_write(dst + offset, data)
 
-    def _move_spans(self, spans, delta, limit, shared, initial):
+    def _move_spans(self, spans, delta, limit, shared, initial, reuse=()):
         """Install at the destination before releasing the source. Only committed spans are copied."""
         created = []
         try:
@@ -499,11 +509,12 @@ class Machine:
                     data, offset = shared
                     self.backend.mem_map_shared(dst, r.size, r.permissions, data, offset)
                 else:
-                    self.backend.mem_map(dst, r.size, r.permissions)
+                    self._map_private(dst, r.size, r.permissions, reuse)
                 created.append(Region(dst, r.size, r.permissions, r.label))
                 if shared is None:
                     size = max(0, min(r.size, limit - r.address))
-                    self._copy_mapping(r.address, dst, size)
+                    if not reuse:
+                        self._copy_mapping(r.address, dst, size)
                     if initial and size < r.size:
                         initial(dst + size, size, r.size - size)
         except Exception:
@@ -555,18 +566,28 @@ class Machine:
             source["size"] += new_size - old_size
         else:
             # Only a populated FIXED destination needs backup. Retain shared aliases by reference.
+            pin = getattr(self.backend, "private_views", None)
+            reuse = ()
+            if pin and not keep and not sparse and shared is None:
+                reuse = pin(address, min(old_size, new_size))
             saved = []
             for r in replaced:
                 view = self._shared_backing(r)
-                saved.append((r, view, [] if view else [
+                private = pin(r.address, r.size) if pin and not view else ()
+                saved.append((r, view, private, [] if view or private else [
                     self.backend.mem_read(r.address + pos, min(1 << 20, r.size - pos))
                     for pos in range(0, r.size, 1 << 20)]))
             if replaced:
                 self._clear_pages(target, new_size)
             try:
-                created = self._move_spans(planned, target - address, limit, shared, initial)
+                created = self._move_spans(planned, target - address, limit, shared, initial, reuse)
             except Exception:
-                for r, view, chunks in saved:
+                for r, view, private, chunks in saved:
+                    if private:
+                        self._map_private(r.address, r.size, r.permissions, private)
+                        self.regions.append(r)
+                        self._region_index = None
+                        continue
                     buf, offset = view or (None, 0)
                     self.map(r.address, r.size, r.permissions, r.label, shared=buf, offset=offset)
                     for i, chunk in enumerate(chunks):

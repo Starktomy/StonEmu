@@ -325,6 +325,49 @@ class MappingTests(unittest.TestCase):
         self.assertLess(peak, 6 << 20)
         self.assertEqual(m.rq(dest + size - 8), 42)
 
+    def test_large_private_rebind_protection_split_and_checkpoint(self):
+        m, size = self.m, 10 << 20
+        base = m.mmap_anonymous(size, 3)
+        m.protect(base + PAGE, PAGE, 1)
+        m.protect(base + PAGE, PAGE, 3)
+        m.wq(base + PAGE, 77)
+        m.wq(base + size - 8, 88)
+        blocker = m.mmap_anonymous(PAGE, 3)
+        with patch.object(m, "_copy_mapping", side_effect=AssertionError("unexpected payload copy")):
+            target = self.raw(216, base + PAGE, size - PAGE, size, 1)
+        self.assertGreater(target, blocker)
+        self.assertEqual((m.rq(target), m.rq(target + size - PAGE - 8)), (77, 88))
+        self.assertEqual(m.rq(target + size - PAGE), 0)
+        self.assertFalse(m.contains(base + PAGE))
+        self.assertTrue(m.contains(base))
+        checkpoint = RuntimeCheckpoint(Loader(m, self.android))
+        m.wq(target, 5)
+        checkpoint.restore()
+        self.assertEqual(m.rq(target), 77)
+        self.assertEqual(self.raw(215, target, size), 0)
+        self.assertEqual(self.raw(215, base, PAGE), 0)
+        self.assertFalse(m.backend._private)
+
+    def test_large_fixed_failure_restores_destination_without_payload_copy(self):
+        m, size = self.m, 8 << 20
+        source, dest = m.mmap_anonymous(size, 3), m.mmap_anonymous(size, 3)
+        m.wq(source, 42)
+        m.wq(dest, 81)
+        raw, count = m.backend.raw, 0
+        original = raw.mem_map_ptr
+        def fail_second(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise MemoryError()
+            return original(*args)
+        with patch.object(raw, "mem_map_ptr", side_effect=fail_second):
+            self.assertEqual(self.raw(216, source, size, size, 3, dest), -12)
+        self.assertEqual((m.rq(source), m.rq(dest)), (42, 81))
+        self.assertEqual(self.raw(216, source, size, size, 3, dest), dest)
+        self.assertEqual(m.rq(dest), 42)
+        self.assertFalse(m.contains(source))
+
     def test_munmap_spans_reservations_holes_and_file_boundaries(self):
         m = self.m
         base = m.mmap_anonymous(2 * PAGE, 0)
