@@ -30,6 +30,9 @@ class Android(SyscallHandler):
     def __init__(self, machine, environment=None):
         self.m = machine
         self.env = dict(environment or {})
+        self.apk_metadata = self.env.get("apk_metadata")
+        if self.apk_metadata is not None and not isinstance(self.apk_metadata, dict):
+            raise ArtifactError("apk_metadata must be an object")
         if type(self.env.get("single_thread", False)) is not bool:
             raise ArtifactError("single_thread must be boolean")
         self.mode = resolve_mode(self.env)

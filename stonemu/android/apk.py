@@ -100,3 +100,16 @@ class ApkSet:
         if not safe_name(name) or name not in self.assets:
             return None
         return self._read(self.assets[name], "assets/" + name, 16 * 1024 * 1024)
+
+    def manifest(self, *, limit=8 * 1024 * 1024):
+        """Parse the base APK AndroidManifest.xml; synthetic APKs may have none."""
+        if not self.archives:
+            return {}
+        path = next(iter(self.archives))
+        z = self._index[path]
+        try:
+            z.getinfo("AndroidManifest.xml")
+        except KeyError:
+            return {}
+        from .axml import parse_axml
+        return parse_axml(self._read(path, "AndroidManifest.xml", limit), limit=limit)

@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["unicorn==2.1.4", "capstone==5.0.9"]
 
+[project.optional-dependencies]
+jca = ["cryptography>=42"]
+
 [project.scripts]
 stonemu = "stonemu.cli:main"
 

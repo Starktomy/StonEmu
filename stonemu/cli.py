@@ -95,6 +95,8 @@ def parser():
         run.add_argument("--strict-elf", action="store_true",
                          help="reject PT_DYNAMIC tables whose declared filesz omits DT_NULL (default: bionic-compatible scan)")
         run.add_argument("--java-model", type=Path, help="explicit declarative Java boundary spec for --jni")
+        run.add_argument("--builtin-models", action="store_true",
+                         help="install optional built-in Android/Java boundary models (VFS File, Build, Base64, JCA, ...)")
         run.add_argument("--jni", action="store_true")
         run.add_argument("--trace", action="store_true", help="enable per-instruction Python hooks and recent-PC tracing (slower)")
         run.add_argument("--logcat", action="store_true", help="include up to 256 guest log messages in the report")
@@ -198,6 +200,8 @@ def run(args):
 
 
 def _prepare(args):
+    if getattr(args, "builtin_models", False) and not (args.jni or args.command == "jni-call"):
+        raise ArtifactError("--builtin-models requires --jni or jni-call")
     from .workspace import Workspace
     work = Workspace(args.workspace, strict_elf=getattr(args, "strict_elf", False))
     machine, android, loader = work.build(environment=load_json(args.environment) if args.environment else None,
@@ -235,6 +239,10 @@ def _prepare(args):
                 jni.load_model(java_model["document"])
                 report["java_model"] = {"sha256": java_model["sha256"], "source": java_model["document"]["source"],
                                         **jni.model_meta}
+            if getattr(args, "builtin_models", False):
+                from .android.builtin_models import install_builtin_models
+                install_builtin_models(machine, android, jni)
+                report["builtin_models"] = True
             value = machine.call(image.address("JNI_OnLoad"), [jni.vm, 0], timeout=args.timeout, max_instructions=args.instructions)
             report["calls"].append(dict(machine.last_report, label="JNI_OnLoad"))
             if value not in (0x10002, 0x10004, 0x10006):

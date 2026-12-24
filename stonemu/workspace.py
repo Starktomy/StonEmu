@@ -12,6 +12,55 @@ from .runtime.platform import (DEFAULT_RUNTIME, combined_patches, environment_fo
                                mount_runtime, resolve_runtime, save_runtime)
 
 
+def _bounded_text(value, label, *, allow_none=True):
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str) or len(value) > 4096 or "\0" in value:
+        raise ArtifactError(label + " must be a bounded NUL-free string")
+    return value
+
+
+def _validate_primitive_mapping(raw, label, *, maximum):
+    if not isinstance(raw, dict) or len(raw) > maximum:
+        raise ArtifactError(label + " must be a bounded dictionary")
+    for key, value in raw.items():
+        _bounded_text(key, label + " key", allow_none=False)
+        if not key:
+            raise ArtifactError(label + " key must be nonempty")
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            if not -(1 << 63) <= value < 1 << 64:
+                raise ArtifactError(label + " integer out of range")
+            continue
+        if isinstance(value, str) and len(value) <= 4096 and "\0" not in value:
+            continue
+        raise ArtifactError(label + " value must be a bounded primitive")
+    return raw
+
+
+def _validate_apk_metadata(raw):
+    if not isinstance(raw, dict) or set(raw) != {
+            "package", "version_code", "version_name", "min_sdk", "target_sdk",
+            "source_dir", "split_source_dirs", "data_dir", "native_library_dir",
+            "application", "metadata"}:
+        raise ArtifactError("invalid workspace APK metadata")
+    for key in ("package", "version_name", "source_dir", "data_dir", "native_library_dir"):
+        _bounded_text(raw[key], "APK metadata " + key)
+    for key in ("version_code", "min_sdk", "target_sdk"):
+        value = raw[key]
+        if value is not None and (type(value) is not int or not 0 <= value < 1 << 31):
+            raise ArtifactError("APK metadata " + key + " must be a 31-bit integer")
+    split_dirs = raw["split_source_dirs"]
+    if (not isinstance(split_dirs, list) or len(split_dirs) > 32 or
+            any(_bounded_text(item, "APK metadata split_source_dirs", allow_none=False) is None
+                for item in split_dirs)):
+        raise ArtifactError("APK metadata split_source_dirs must be a bounded string list")
+    _validate_primitive_mapping(raw["application"], "APK metadata application", maximum=64)
+    _validate_primitive_mapping(raw["metadata"], "APK metadata metadata", maximum=256)
+    return raw
+
+
 def create(directory, so=None, *, dependencies=(), modules=(), handler_source=None, adapter=None,
            java_model=None, vfs_files=(), runtime=DEFAULT_RUNTIME, apk=None, library=None,
            splits=(), package_name="stonemu"):
@@ -56,6 +105,19 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
         for path, data in packages.archives.items():
             prepared_vfs.append((path, Path(path), data, digest(data), None))
             seen_vfs.add(path)
+        library_dir = f"/data/app/{package_name}/lib/arm64"
+        if len(packages.archives) + len(packages.libraries) > 256:
+            raise ArtifactError("too many workspace files")
+        remaining = 512 * 1024 * 1024
+        for leaf in sorted(packages.libraries):
+            vfs_path = library_dir + "/" + leaf
+            if vfs_path in seen_vfs:
+                raise ArtifactError("duplicate VFS file path: " + vfs_path)
+            data = packages._read(packages.libraries[leaf], "lib/arm64-v8a/" + leaf,
+                                  min(remaining, 128 * 1024 * 1024))
+            remaining -= len(data)
+            prepared_vfs.append((vfs_path, Path(leaf), data, digest(data), None))
+            seen_vfs.add(vfs_path)
     for item in vfs_files:
         if not isinstance(item, (tuple, list)) or len(item) not in (2, 3):
             raise ArtifactError("vfs_files needs (VFS path, host path) or (VFS path, host path, mtime) pairs")
@@ -73,18 +135,44 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
         prepared_vfs.append((vfs_path, host_path, data, digest(data), mtime))
     if len(prepared_vfs) > 256:
         raise ArtifactError("too many workspace files")
-    directory.mkdir(parents=True)
-    (directory / "artifacts").mkdir()
     manifest = {"schema": 1, "format": "stonemu-workspace", "target": "primary", "images": [],
                 "modules": {}, "vfs_files": [],
                 "environment": {"wall_time_ns": 0, "pid": 1000, "uid": 1000,
                 "seed": 0, "single_thread": platform["environment"]["single_thread"] if platform else False,
                 "properties": {}, "files": {}},
                 "boundary": "synthetic environment, no automatic device collection or unknown-input fallback"}
-    manifest["runtime"] = save_runtime(directory, platform)
     if packages:
         manifest["apk_paths"] = list(packages.archives)
-        manifest["environment"].update(package_code_path=manifest["apk_paths"][0], process_name=package_name)
+        manifest["environment"].update(package_code_path=manifest["apk_paths"][0], process_name=package_name,
+                                       package_name=package_name)
+        manifest["environment"]["directories"] = [
+            f"/data/data/{package_name}",
+            f"/data/data/{package_name}/files",
+            f"/data/data/{package_name}/cache",
+            f"/data/data/{package_name}/shared_prefs",
+            f"/data/app/{package_name}",
+            f"/data/app/{package_name}/lib",
+            f"/data/app/{package_name}/lib/arm64",
+            "/data/local/tmp",
+        ]
+        parsed = packages.manifest()
+        app_meta = {
+            "package": parsed.get("package") or package_name,
+            "version_code": parsed.get("version_code"),
+            "version_name": parsed.get("version_name"),
+            "min_sdk": parsed.get("min_sdk"),
+            "target_sdk": parsed.get("target_sdk"),
+            "source_dir": manifest["apk_paths"][0],
+            "split_source_dirs": manifest["apk_paths"][1:],
+            "data_dir": f"/data/data/{package_name}",
+            "native_library_dir": f"/data/app/{package_name}/lib/arm64",
+            "application": parsed.get("application", {}),
+            "metadata": parsed.get("metadata", {}),
+        }
+        manifest["apk_metadata"] = _validate_apk_metadata(app_meta)
+    directory.mkdir(parents=True)
+    (directory / "artifacts").mkdir()
+    manifest["runtime"] = save_runtime(directory, platform)
     for index, (key, path, elf) in enumerate(loaded):
         name = f"artifacts/{elf.sha256}.so"
         if not (directory / name).exists():
@@ -183,6 +271,9 @@ class Workspace:
             self._vfs_data[row["path"]] = data
             seen_vfs.add(row["path"])
             self.vfs_files.append(row)
+        self.apk_metadata = None
+        if "apk_metadata" in self.doc:
+            self.apk_metadata = _validate_apk_metadata(self.doc["apk_metadata"])
         self.packages = None
         if "apk_paths" in self.doc:
             from .android.apk import ApkSet
@@ -230,8 +321,10 @@ class Workspace:
         machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports)
         settings = self.doc.get("environment", {}) if environment is None else environment
         if self.packages:
-            settings = {"package_code_path": self.doc["apk_paths"][0],
-                        "process_name": self.doc["environment"]["process_name"], **settings}
+            settings = {**self.doc["environment"], **settings}
+            settings.setdefault("package_code_path", self.doc["apk_paths"][0])
+        if self.apk_metadata is not None:
+            settings = {**settings, "apk_metadata": self.apk_metadata}
         android = Android(machine, environment_for(self.platform, settings))
         if self.packages:
             from .android.assets import Assets
