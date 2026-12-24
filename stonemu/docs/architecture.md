@@ -39,6 +39,8 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `android/formatting.py` | printf 子集、AAPCS64 GP/FP 变参读取 |
 | `android/jni.py` | JNI table、对象/字符串/数组、Java 方法边界、条件参数分派、`call_native` |
 | `android/javamodel.py` | 声明式 Java 对象/方法/`when` 条件 schema 与校验 |
+| `android/builtin_models.py`、`intents.py`、`preferences.py` | 可选 Java 模型入口、带类型的 Intent 和 Bundle、VFS 偏好文件 |
+| `android/java_looper.py`、`java_services.py`、`java_ui.py` | 协作式 Handler、离线系统服务、界面对象和集合 |
 | `vm/module.py` | 已知格式 VM 容器、提取、符号/hash 关联和 expanded 候选 |
 | `vm/handlers.py` | 分发表候选、已确认表解码、字节签名及步长元数据 |
 | `vm/runner.py` | 在真实原生 handlers 间运行 VM；不克隆 Python opcode 语义 |

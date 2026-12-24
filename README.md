@@ -149,7 +149,7 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
   --report workspace/app/jni-run.json --quiet
 ```
 
-`--builtin-models` 可配合 `--jni` 或 `jni-call` 启用内置的 Java 和 Android 方法。绑定 APK 后，`Context.getAssets()` 与 `AssetManager.close()` 由平台提供。
+配合 `--jni` 或 `jni-call` 使用 `--builtin-models`，可以启用 [Java 和 Android 内置模型](stonemu/docs/jni-boundary.md#4-平台对象与内置模型)，包括 Bundle、Intent、SharedPreferences、Handler 和部分系统服务。网络和传感器默认未配置，可通过 `--environment` 注入。绑定 APK 后，`Context.getAssets()` 与 `AssetManager.close()` 由平台提供。
 
 `jni-call` 会执行构造函数和 `JNI_OnLoad`，再按类名、方法名和 JNI 签名调用已注册方法。模型与计划的格式见 [Java/JNI 指南](stonemu/docs/jni-boundary.md)。
 

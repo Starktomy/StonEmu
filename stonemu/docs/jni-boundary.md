@@ -157,6 +157,8 @@ CLI `jni-call` 读取的计划 JSON：
 | `{"string": "text"}` | 创建 Java String，最多 1 MiB |
 | `{"object": "name"}` | Java model 中的命名对象 |
 | `{"class": "a/B"}` | 符号 `java/lang/Class` 句柄 |
+| `{"bytes": "00ff"}` | 连续十六进制编码的 `byte[]`，解码后最多 1 MiB |
+| `{"handle": "0x1234"}` | 复用当前会话已有的对象句柄，按声明类或数组类型校验。示例地址需换成会话内的有效值 |
 | `{"boxed": {"type": "I", "value": 5}}` | 包装类型，`type` 为 `Z/B/C/S/I/J/F/D` |
 | `{"array": [...]}` | Object 数组，元素递归使用本表格式（最多 4 层） |
 
@@ -176,9 +178,53 @@ exception，CLI 会失败并保留 `jni_onload_pending_exception`。
 
 ## 4. 平台对象与内置模型
 
-`--builtin-models` 配合 `--jni` 或 `jni-call` 启用额外 Java 方法，包含应用上下文、包信息、
-字符串、集合和部分 JCA 行为。可选依赖用 `python -m pip install ".[jca]"` 安装。
-内置模型不执行 DEX。非虚调用会检查声明类，字段访问会校验实例或静态属性、类型和接收者。
+`--builtin-models` 配合 `--jni` 或 `jni-call` 启用内置模型。显式 Java model 中的同签名方法优先。
+可选的 JCA 依赖用 `python -m pip install ".[jca]"` 安装。
+
+### 方法和数据
+
+- 实例方法按接收者类型和完整 JNI 签名查找。非虚调用检查声明类，构造函数仅在当前类中查找。
+  内置层级与 Java model、Python 选项 `class_hierarchy` 合并，拒绝继承环。会话内复用方法 ID 和签名，
+  注册方法或加载模型会清除继承查找缓存。嵌套 native 调用使用当前线程的栈和 JNIEnv。
+- `Bundle` 和 `Intent` 按类型保存字符串、布尔值、int、long、字节数组和嵌套 Bundle。
+  类型不匹配的 getter 返回默认值。`Bundle.get()` 会装箱基本类型，`Intent.getExtras()` 返回浅拷贝。
+  报告中的 Bundle 和偏好值保留类型，最多列出 64 项。
+- `SharedPreferences` 使用客体 VFS 下的 `<data_dir>/shared_prefs/<name>.xml`。
+  支持 string、boolean、int、long 和 float，单文件最多 1 MiB。可读取旧 JSON，下一次成功写入时转为 XML。
+  `commit()` 和 `apply()` 均同步写入内存文件。只读文件写入失败，未知格式拒绝打开。
+  监听器在主线程接收变更，目标 SDK 至少为 30 时清空非空文件会通知空键。快照恢复会回滚这些状态。
+
+### 界面和队列
+
+- `Activity.runOnUiThread` 在主线程直接调用，在工作线程投递到主队列。Fragment 事务的 `commit()`
+  先入队，调用 `executePendingTransactions()` 执行。`commitNow()` 立即执行。
+  支持按标签和容器 ID 查询、替换、移除以及 `popBackStackImmediate()`。只追踪关联和事务状态，
+  不渲染界面，也不自动运行完整 Activity 或 Fragment 生命周期。
+- `Looper.getMainLooper()` 首次访问时绑定主队列。`myLooper()` 在尚未绑定 Java Looper 的线程返回 null。
+  `Handler.post` 和 `postDelayed` 按客体单调时间排序，可用 `removeCallbacks` 取消。
+  `Looper.loop()` 每轮最多执行 256 个已到期的 Java 回调，空闲时返回。
+  每个 Looper 最多保留 4096 条消息。同线程的 `ALooper_pollOnce` 也可派发一条 Java 消息。
+- `HandlerThread` 启动前和退出后 `getLooper()` 返回 null。同时最多启动 256 个。
+  通过 `sched_yield` 或 Python 的 `android.run_deferred_threads()` 调度到期的任务。
+  每轮保留 Java 线程对象、线程 ID 和队列，重新创建原生栈、TLS 和 JNIEnv。
+  `quit()` 丢弃队列，`quitSafely()` 仅保留已到期的回调。回调需要已注册的方法或显式模型。
+
+### 系统服务和时间
+
+用 `--environment` 提供[离线环境](android-platform.md#事件与离线服务)。
+Python 调用 `install_builtin_models(..., options=...)` 时，同名服务配置优先于环境文件。
+
+- 未提供 `network_info` 时没有活动网络。未提供 `sensors` 时清单为空。
+  Java SensorManager 和 NDK 默认使用同一份清单。Python 选项 `sensors` 仅覆盖 Java 清单。
+- `Runtime.availableProcessors()` 默认使用客体 CPU 数，`Binder.getCallingUid()` 使用客体 UID。
+  允许通过 `available_processors`、`calling_uid` 覆盖。包管理器只认识当前应用和
+  `installed_packages` 中列出的包名。额外包只有简化的独立记录，未知包产生待处理的 `NameNotFoundException`。
+- `System.nanoTime()` 和 `uptimeMillis()` 使用单调时钟 1。`elapsedRealtime*` 使用启动时钟 7，
+  缺失时使用时钟 1。`currentThreadTimeMillis()` 读取配置的时钟 3，未配置时返回 0。
+  `SystemClock.sleep()` 只推进客体时间，包括墙钟和 VFS 时间，线程 CPU 时间保持不变。
+  `System.currentTimeMillis()` 读取客体墙钟，未提供 `wall_time_ns` 时每次读取后推进 1 毫秒。
+
+### 资源
 
 绑定 JNI 时，平台为 `android/content/res/AssetManager.mObject:J` 登记字段。
 同一个 Java 对象的不同引用共享字段和关闭状态。绑定 APK 后，`Context.getAssets()` 获取管理器，
@@ -188,7 +234,7 @@ exception，CLI 会失败并保留 `jni_onload_pending_exception`。
 ## 5. 限制
 
 - 对象生命周期是会话级句柄，不模拟 ART 局部/全局引用计数或 GC。
-- 类层次只使用 `class_hierarchy` 显式声明的关系和上述内建规则。方法查找不做继承/重载解析，未注册方法直接停止。
+- 仅按名称和精确 JNI 签名分派，不做 Java 语言级重载选择或类型转换。严格模式下未注册方法直接停止。
   `GetPrimitiveArrayCritical` 返回的是带 `isCopy=1` 的副本，不是 ART 锁定的原始数组内存。
 - Java model 的动作是显式边界值；修改模型会改变 native 分支结果，因此报告中始终保留
   model 的 SHA256、来源和 `environment_complete=false`。

@@ -96,7 +96,7 @@ SDK 的合成属性包含 `ro.arch=arm64-v8a`、`ro.build.version.sdk=33`、
 }
 ```
 
-- `clock_step_ns` 默认为 0，最大为 10⁹。每次 `clock_gettime` 读取时钟 1、4、6、7 后，
+- `clock_step_ns` 默认为 0，最大为 10⁹。每次 `clock_gettime` 或内置 Java 时钟读取时钟 1、4、6、7 后，
   对应的 `clocks_ns` 值递增指定纳秒数，首次推进记录 `clock-advance`。墙钟不随之推进。
 - `offline_network` 默认关闭。开启后，在 `allowed_socket_domains` 已允许的套接字上，
   带目标地址的 `sendto` 系统调用返回 `-ENETUNREACH`（−101），并记录 `sendto-offline`。
@@ -130,6 +130,8 @@ py -3.10 -m stonemu boot workspace/example --report reports/example.json
 {
   "clocks_ns": {"1": 0, "7": 0},
   "frame_interval_ns": 16666667,
+  "network_info": {"type": 1, "type_name": "WIFI", "connected": true, "metered": false},
+  "installed_packages": ["org.example.demo"],
   "sensors": [
     {
       "type": 1,
@@ -153,9 +155,19 @@ py -3.10 -m stonemu boot workspace/example --report reports/example.json
 }
 ```
 
+### Java 服务
+
+启用 `--builtin-models` 后，上例让应用看到已连接的 Wi-Fi 和一个额外包名。
+省略 `network_info` 时 `getActiveNetworkInfo()` 返回 null。`getNetworkInfo(type)` 只返回匹配类型的记录。
+配置只供离线查询，不会发起连接。线程调度、虚拟时间和持久化规则见 [JNI 内置模型](jni-boundary.md#4-平台对象与内置模型)。
+
 ### 传感器和显示
 
 默认传感器清单为空。最多配置 128 个传感器和合计 65,536 条按时间排序的样本。
+可选属性包括 `vendor`、`version`、`power`、`resolution`、`max_range` 和布尔值 `wake_up`。
+最小间隔使用 `min_delay_us`，兼容旧名 `min_delay`，两者只能提供一个。
+Java 的 `getSensorList(-1)` 列出全部传感器，`getDefaultSensor(type, wakeUp)` 同时过滤类型和唤醒标记。
+样本回放使用 NDK 队列。
 时间戳按 `CLOCK_BOOTTIME` 的纳秒计，未提供该时钟时使用单调时间。每条样本包含 1 至 16 个浮点数。
 队列从启用时刻开始取样，`setEventRate` 按微秒过滤。ARM64 每条 `ASensorEvent` 为 104 字节。
 `ALooper_pollOnce` 在客体时间内推进到事件或超时，返回队列标识、唤醒值 -1、回调值 -2 或超时值 -3。
