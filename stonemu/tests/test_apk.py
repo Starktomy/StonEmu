@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from stonemu.android.jni import Jni
+from stonemu.android.assets import CLASS, OFFSETS
+from stonemu.android.jni import JNI, Jni
 from stonemu.batch import timer_period
 from stonemu.cli import main
 from stonemu.errors import ArtifactError, ExecutionError
@@ -91,15 +92,57 @@ class ApkTests(unittest.TestCase):
         with timer_period(sys.platform == "win32"):
             m, android, loader = Workspace(self.work).build()
             loader.initialize("primary")
+            android.jni = jni = Jni(m)
             self.assertNotIn("libandroid.so", loader.images)
             handle = m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
         self.assertTrue(loader.images["libandroid.so"].initialized)
+        slot = android._data_symbol_addresses[OFFSETS]
+        self.assertEqual(m.rq(slot), jni.field(CLASS, "mObject", "J"))
         android.jni = jni = Jni(m)
+        self.assertEqual(m.rq(slot), jni.field(CLASS, "mObject", "J"))
         def lookup(name):
             return m.call(android.resolve("dlsym"), [handle, m.alloc(name.encode() + b"\0")])
         manager = m.call(lookup("AAssetManager_fromJava"), [jni.env, jni.object("android/content/res/AssetManager")])
         asset = m.call(lookup("AAssetManager_open"), [manager, m.alloc(b"data/a\0"), 2])
         self.assertEqual(m.call(lookup("AAsset_getLength64"), [asset]), 7)
+
+    def test_asset_fields_close_and_checkpoint(self):
+        create(self.work, apk=self.base, splits=[self.split], library="libmain.so")
+        m, a, loader = Workspace(self.work).build()
+        a.jni = j = Jni(m)
+        ctx = j.object("android/content/Context")
+        get = j.method("android/content/Context", "getAssets", "()Landroid/content/res/AssetManager;")
+        obj = j._invoke(get, ctx, [])
+        self.assertEqual(obj, j._invoke(get, ctx, []))
+        def invoke(name, *args):
+            return m.call(m.rq(j.table + JNI[name] * 8), [j.env, *args])
+        def manager(obj):
+            return m.call(a.resolve("AAssetManager_fromJava"), [j.env, obj])
+        alias = invoke("NewGlobalRef", obj)
+        field = j.field(CLASS, "mObject", "J")
+        token = invoke("GetLongField", alias, field)
+        self.assertTrue(token)
+        self.assertEqual(token, manager(obj))
+        self.assertNotEqual(token, manager(j.object(CLASS)))
+        name = m.alloc(b"data/a\0")
+        asset = m.call(a.resolve("AAssetManager_open"), [token, name, 2])
+        checkpoint = RuntimeCheckpoint(loader)
+        close = j.method(CLASS, "close", "()V")
+        j._invoke(close, alias, [])
+        j._invoke(close, obj, [])
+        self.assertEqual(manager(obj), 0)
+        self.assertEqual(invoke("GetLongField", obj, field), 0)
+        self.assertEqual(m.call(a.resolve("AAssetManager_open"), [token, name, 2]), 0)
+        self.assertEqual(m.call(a.resolve("AAsset_getLength"), [asset]), 7)
+        self.assertNotEqual(j._invoke(get, ctx, []), obj)
+        checkpoint.restore()
+        self.assertEqual(manager(alias), token)
+        with self.assertRaises(ArtifactError):
+            j.field(CLASS, "mObject", "I")
+        with self.assertRaisesRegex(ExecutionError, "descriptor"):
+            invoke("GetIntField", obj, field)
+        with self.assertRaisesRegex(ExecutionError, "receiver"):
+            invoke("GetLongField", j.object("java/lang/Object"), field)
 
     def test_jni_assets(self):
         create(self.work, apk=self.base, splits=[self.split], library="libmain.so")

@@ -27,6 +27,29 @@ ENTROPY_IMPORT_OPS = frozenset(ENTROPY_SCALAR_OPS + ENTROPY_SEED_OPS + ("arc4ran
 
 
 class Android(SyscallHandler):
+    @property
+    def jni(self):
+        return self._jni
+
+    @jni.setter
+    def jni(self, value):
+        if value is getattr(self, "_jni", None) and hasattr(self, "_jni"):
+            return
+        if getattr(self, "_jni", None) is not None:
+            for pointer, field in self._asset_fields.items():
+                if self.m.rq(pointer) == field:
+                    self.m.wq(pointer, 0)
+            if getattr(self, "assets", None):
+                self.assets.managers.clear()
+                self.assets.contexts.clear()
+        self._asset_fields = {}
+        self._jni = value
+        if value is not None:
+            from .assets import bind_asset_field
+            bind_asset_field(self)
+            if getattr(self, "assets", None):
+                self.assets.bind_java(value)
+
     def __init__(self, machine, environment=None):
         self.m = machine
         self.env = dict(environment or {})

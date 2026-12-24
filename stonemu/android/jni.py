@@ -126,6 +126,8 @@ class Jni(JavaBridge):
             raise ArtifactError("mode must be 'strict' or 'compat'")
         self.m, self.single_thread, self.mode = machine, single_thread, mode
         self.objects, self.methods, self.fields = {}, {}, {}
+        self.initializers = {}
+        self.instance_descriptors = {}
         self.classes, self.handlers, self.natives = {}, {}, {}
         self.buffers = {}
         self.references = {}
@@ -203,6 +205,8 @@ class Jni(JavaBridge):
         self.objects[handle] = {"class": class_name, "value": value, "fields": {}}
         if model is not None:
             self.objects[handle]["model"] = model
+        if class_name in self.initializers:
+            self.initializers[class_name](handle)
         return handle
 
     def _action_handler(self, action):
@@ -473,6 +477,8 @@ class Jni(JavaBridge):
         return handle
 
     def field(self, cls, name, desc, *, static=False):
+        if not static and self.instance_descriptors.get((cls, name), desc) != desc:
+            raise ArtifactError("JNI instance field descriptor differs from Java model")
         if static and self.static_descriptors.get((cls, name), desc) != desc:
             raise ArtifactError("JNI static field descriptor differs from Java model")
         params, result = signature("(" + desc + ")V")
@@ -485,6 +491,20 @@ class Jni(JavaBridge):
         handle = self.m.alloc(16)
         self.fields[handle] = key
         return handle
+
+    def _field_access(self, pointer, static, kind, receiver):
+        if pointer not in self.fields:
+            raise ExecutionError("unknown JNI fieldID")
+        owner, member, desc, field_static = self.fields[pointer]
+        if static != field_static:
+            raise ExecutionError("JNI static/instance field mismatch")
+        expected = "Object" if desc[0] in "[L" else dict(zip("ZBCSIJFD", TYPES[1:]))[desc]
+        if kind != expected:
+            raise ExecutionError("JNI field access does not match descriptor")
+        actual = self.get(receiver, "java/lang/Class")["value"] if static else self.get(receiver)["class"]
+        if not self.is_assignable(actual, owner):
+            raise ExecutionError("JNI field receiver mismatch")
+        return owner, member
 
     def _fp_bits(self, kind):
         if kind == "Float":
@@ -725,15 +745,13 @@ class Jni(JavaBridge):
             static = name.startswith("GetStatic")
             kind = name[len("GetStatic" if static else "Get"):-len("Field")]
             pointer = m.reg(2)
-            if pointer not in self.fields:
-                raise ExecutionError("unknown JNI fieldID")
-            cls_name, member, desc, field_static = self.fields[pointer]
-            if field_static != static:
-                raise ExecutionError("JNI static/instance field mismatch")
+            cls_name, member = self._field_access(pointer, static, kind, m.reg(1))
             if static:
                 value = self.static_fields.get((cls_name, member), 0)
             else:
                 value = self.get(m.reg(1))["fields"].get(member, 0)
+            if value is None:
+                value = 0
             if kind in ("Float", "Double"):
                 self._set_fp_result(kind, value)
                 return None
@@ -754,11 +772,7 @@ class Jni(JavaBridge):
             static = name.startswith("SetStatic")
             kind = name[len("SetStatic" if static else "Set"):-len("Field")]
             pointer = m.reg(2)
-            if pointer not in self.fields:
-                raise ExecutionError("unknown JNI fieldID")
-            cls_name, member, desc, field_static = self.fields[pointer]
-            if field_static != static:
-                raise ExecutionError("JNI static/instance field mismatch")
+            cls_name, member = self._field_access(pointer, static, kind, m.reg(1))
             if kind == "Object":
                 value = self._canonical(m.reg(3))
                 if value:

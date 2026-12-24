@@ -87,6 +87,9 @@ class AndroidLinker:
                 a.vfs.add_system_file(guest_path, elf.data)
             items.append((key, elf, guest_path))
         yield from loader.load_more(items)
+        if a.jni is not None:
+            from .assets import bind_asset_field
+            bind_asset_field(a)
         patches = [row for row in profile["runtime_library_patches"] if row["soname"] in new]
         apply_library_patches(a.m, loader, patches)
         for key, elf, path in items:
