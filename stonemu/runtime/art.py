@@ -22,6 +22,7 @@ CLASSPATHS = ("BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH")
 DEFAULT_VM_OPTIONS = ("-Xint", "-Xms16m", "-Xmx64m")
 ART_TIMEOUT = 150
 ART_INSTRUCTIONS = 1_800_000_000
+MAX_PLATFORM_FILES = 512
 GUEST_PATH = re.compile(r"/(?:system|apex|linkerconfig)/[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*")
 SONAME = re.compile(r"[A-Za-z0-9._@+-]+\.so")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -63,7 +64,7 @@ def _read_catalog(bundle, framework_cache):
     if not isinstance(version, str) or not version.isdecimal():
         raise ArtifactError("ART bundle needs the active ART APEX version")
     rows = manifest.get("files")
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 512:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_PLATFORM_FILES:
         raise ArtifactError("invalid ART file list")
     files = {}
     for row in rows:
@@ -189,8 +190,10 @@ def _library_graph(files, available):
 
     initial = dependencies(["libart.so"])
     all_libraries = dependencies(PurePosixPath(path).name for path in files if path.endswith(".so"))
-    if len(all_libraries) > MAX_IMAGES:
-        raise ArtifactError("ART library catalog exceeds ELF image budget")
+    if len(initial) > MAX_IMAGES:
+        raise ArtifactError("ART initial dependencies exceed ELF image budget")
+    if len(all_libraries) > MAX_PLATFORM_FILES:
+        raise ArtifactError("ART library catalog exceeds platform file budget")
     return initial, all_libraries
 
 
@@ -268,7 +271,7 @@ class ArtLibraries:
         if not isinstance(self.info.get("manifest_sha256"), str) or not HEX_SHA256.fullmatch(self.info["manifest_sha256"]):
             raise ArtifactError("invalid workspace ART source manifest hash")
         self.libraries = self.info.get("libraries")
-        if not isinstance(self.libraries, dict) or not 1 <= len(self.libraries) <= MAX_IMAGES:
+        if not isinstance(self.libraries, dict) or not 1 <= len(self.libraries) <= MAX_PLATFORM_FILES:
             raise ArtifactError("invalid ART library catalog")
         if work.packages:
             conflicts = self.libraries.keys() & work.packages.libraries.keys()

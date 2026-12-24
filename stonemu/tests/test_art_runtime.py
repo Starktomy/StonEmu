@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from unicorn.arm64_const import UC_ARM64_REG_X8
 
@@ -164,6 +165,15 @@ namespace.vendor_only.visible = true
         self.assertEqual(_preload_names(public), {"libandroid.so", "libz.so"})
         with self.assertRaisesRegex(ArtifactError, "invalid Android public"):
             _preload_names("/system/lib64/other.so")
+
+    def test_art_catalog_can_exceed_the_loaded_image_limit(self):
+        # Exercise the catalog/image distinction with the small pinned fixture.
+        with patch("stonemu.runtime.art.MAX_IMAGES", 2):
+            prepare(self.work, self.bundle)
+            work = Workspace(self.work)
+            self.assertGreater(len(work.art.libraries), 2)
+            self.assertEqual(len(work.images), 1)
+            self.assertTrue(probe(self.work, query_only=True)["ok"])
 
     def test_framework_probe_requires_pinned_framework_runtime(self):
         prepare(self.work, self.bundle)

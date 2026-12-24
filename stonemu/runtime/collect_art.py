@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from datetime import datetime, timezone
 from xml.etree import ElementTree
 
-from .art import ART_ELF, ART_ROOT, CLASSPATHS, HEX_SHA256, LINKER_CONFIG, ROOTS, SONAME, guest_path
+from .art import ART_ELF, ART_ROOT, CLASSPATHS, HEX_SHA256, LINKER_CONFIG, MAX_PLATFORM_FILES, ROOTS, SONAME, guest_path
 from ..core.elf import Elf
 from ..errors import ArtifactError
 from ..io import child_path, digest, load_json, read_bytes, write_json
@@ -197,7 +197,7 @@ def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None, s
             path = pending.popleft()
             if path in records:
                 continue
-            if len(records) >= 512:
+            if len(records) >= MAX_PLATFORM_FILES:
                 raise ArtifactError("ART platform file budget exceeded")
             sha = device_hashes[path]
             output = child_path(root, path[1:])
