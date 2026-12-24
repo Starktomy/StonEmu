@@ -84,6 +84,8 @@ def mmap(android, area, length, prot, flags, offset):
         return -12
     m._reservation(address, size).update(store=area, offset=offset, shared=flags == 1)
     if flags == 2:
-        m.write(address, area["data"][offset:offset + size], force=True)
+        for pos in range(0, size, 1 << 20):
+            n = min(size - pos, 1 << 20)
+            m.write(address + pos, area["data"][offset + pos:offset + pos + n], force=True)
     m.substitute("ashmem-map", address=hex(address), length=length, shared=flags == 1)
     return address

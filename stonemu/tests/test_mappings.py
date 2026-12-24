@@ -185,6 +185,27 @@ class MappingTests(unittest.TestCase):
             checkpoint.restore()
             self.assertEqual(m.rq(second), 87)
 
+    def test_final_file_page_survives_short_mapping_and_zero_fills_growth(self):
+        m, a = self.m, self.android
+        a.add_file("/partial", b"12345678")
+        fd = a._open("/partial", 2)
+        shared = self.raw(222, 0, 1, 3, 1, fd)
+        private = self.raw(222, 0, 1, 3, 2, fd)
+        self.assertEqual(m.read(private, 8), b"12345678")
+        m.write(shared + 7, b"Z")
+        m.write(shared + 8, b"tail")
+        self.assertEqual(self.raw(227, shared, 1, 4), 0)
+        self.assertEqual(a.files["/partial"]["content"], b"1234567Z")
+        self.assertEqual(self.raw(46, fd, 12), 0)
+        self.assertEqual(m.read(shared + 8, 4), bytes(4))
+        alias = self.raw(222, 0, PAGE, 3, 1, fd)
+        self.assertGreater(alias, 0)
+        self.assertEqual(m.read(alias + 7, 5), b"Z" + bytes(4))
+        self.assertEqual(self.raw(215, alias, PAGE), 0)
+        m.write(shared + 11, b"x")
+        self.assertEqual(self.raw(215, shared, 1), 0)
+        self.assertEqual(a.files["/partial"]["content"], b"1234567Z" + bytes(3) + b"x")
+
     def test_partial_msync_and_file_shrink_after_close(self):
         m = self.m
         self.android.add_file("/shared", b"." * (3 * PAGE))

@@ -1147,6 +1147,7 @@ class Android(SyscallHandler):
         data = self.m.read(pointer, size)
         content = self.vfs.writable_content(record["file"])
         if len(content) < at + size:
+            memory.trim_cache(record["file"], len(content))
             content.extend(bytes(at + size - len(content)))
         content[at:at + size] = data
         memory.write_cache(record["file"], at, data)
@@ -1197,7 +1198,9 @@ class Android(SyscallHandler):
                 continue
             record = mapping["file"]
             base, offset = mapping["address"], mapping["offset"]
-            limit = min(end, base + mapping["length"], base + len(record["content"]) - offset)
+            # The final VMA page is accessible through its end, even when the
+            # original mmap length stopped earlier. Never extend the file on sync.
+            limit = min(end, base + mapping["size"], base + len(record["content"]) - offset)
             for address in range(max(start, base), limit, 1 << 20):
                 size = min(limit - address, 1 << 20)
                 # Kernel writeback still sees dirty pages after guest read access is revoked.
@@ -2036,6 +2039,7 @@ class Android(SyscallHandler):
                 memory.trim_cache(record["file"], length)
                 record["file"]["content"] = content[:length]
             elif length > len(content):
+                memory.trim_cache(record["file"], len(content))
                 self.vfs.writable_content(record["file"]).extend(bytes(length - len(content)))
             return 0
         if number == 53:  # AArch64 fchmodat.

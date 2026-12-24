@@ -239,7 +239,7 @@ def mmap(android, address, length, prot, flags, fd, offset):
     if mode == 1 or (prot & 2 and not may_write):
         return -13
     path = record.get("path")
-    if offset + length > len(file["content"]):
+    if offset + size > _page_size(len(file["content"])):
         return -22
     if size > 512 * 1024 * 1024:
         return -12
@@ -255,8 +255,9 @@ def mmap(android, address, length, prot, flags, fd, offset):
             file.pop("mapped", None)
         return -12
     if not shared:
-        for pos in range(0, length, 1 << 20):
-            n = min(length - pos, 1 << 20)
+        available = min(size, len(file["content"]) - offset)
+        for pos in range(0, available, 1 << 20):
+            n = min(available - pos, 1 << 20)
             m.write(base + pos, read_file(file, offset + pos, n), force=True)
     m._reservation(base, size).update(store=file, offset=offset, shared=shared, fd=fd, path=path)
     android.file_mmaps.append({"address": base, "length": length, "size": size,
