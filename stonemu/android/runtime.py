@@ -17,6 +17,7 @@ from ..kernel import eventpoll
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
+from .properties import LONG_FLAG, LONG_OFFSET, PROP_INFO_SIZE, PROP_NAME_MAX, encode_prop_info, legacy_value
 from .vfs import MemoryVFS, O_PATH
 from .logcat import LOG_DEVICES, LOGD, Logcat
 from . import ashmem, memory, mounts
@@ -820,9 +821,7 @@ class Android(SyscallHandler):
                 m.write(m.reg(1), b"\0")
                 return 0
             raise Unsupported("property not supplied: " + key)
-        value = self.props[key].encode()
-        if len(value) > 91:
-            raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
+        value = legacy_value(key, self.props[key].encode())
         m.write(m.reg(1), value + b"\0")
         return len(value)
 
@@ -833,18 +832,7 @@ class Android(SyscallHandler):
             return 0
         handle = self.prop_handles.get(key)
         if handle is None:
-            value = self.props[key].encode()
-            if len(value) > 91:
-                raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
-            name = key.encode()
-            blob = bytearray(0x60 + len(name) + 1)
-            # Bionic short-prop layout: serial's high byte is the value length,
-            # value at +4 (NUL included), name at +0x60. Real libc find/read
-            # callers may consume the returned prop_info through either path.
-            blob[0:4] = struct.pack("<I", (len(value) & 0xFF) << 24)
-            blob[4:4 + len(value)] = value
-            blob[0x60:0x60 + len(name)] = name
-            handle = m.alloc(bytes(blob))
+            handle = m.alloc(encode_prop_info(key, self.props[key]))
             self.prop_handles[key] = handle
             self.prop_handles[handle] = key
         m.substitute("property-find", key=key, found=True)
@@ -855,12 +843,9 @@ class Android(SyscallHandler):
         key = self.prop_handles.get(pi)
         if key is None:
             raise ExecutionError("__system_property_read on unknown property handle")
-        name = key.encode() + b"\0"
-        value = self.props[key].encode()
-        if len(value) > 91:
-            raise ArtifactError("Android property value exceeds PROP_VALUE_MAX")
+        value = legacy_value(key, self.props[key].encode())
         if name_out:
-            m.write(name_out, name)
+            m.write(name_out, key.encode()[:PROP_NAME_MAX - 1] + b"\0")
         if value_out:
             m.write(value_out, value + b"\0")
         m.substitute("property-read", key=key, length=len(value))
@@ -871,7 +856,8 @@ class Android(SyscallHandler):
         if pi not in self.prop_handles:
             raise ExecutionError("property callback on unknown handle")
         serial, = struct.unpack("<I", m.read(pi, 4))
-        for i, value in enumerate((cookie, pi + 96, pi + 4, serial)):
+        value_offset = struct.unpack("<I", m.read(pi + LONG_OFFSET, 4))[0] if serial & LONG_FLAG else 4
+        for i, value in enumerate((cookie, pi + PROP_INFO_SIZE, pi + value_offset, serial)):
             m.set_reg(i, value)
         m.tail_call(callback)
 

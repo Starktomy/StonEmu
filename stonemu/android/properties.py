@@ -5,6 +5,33 @@ from ..errors import ArtifactError
 
 ROOT = "/dev/__properties__/"
 CONTEXT = "u:object_r:default_prop:s0"
+PROP_VALUE_MAX = 92
+PROP_NAME_MAX = 32
+PROP_INFO_SIZE = 96
+LONG_FLAG = 1 << 16
+LONG_OFFSET = 4 + 56
+LONG_LEGACY_VALUE = b"Must use __system_property_read_callback() to read"
+
+
+def legacy_value(key, value):
+    if len(value) < PROP_VALUE_MAX:
+        return value
+    if not key.startswith("ro."):
+        raise ArtifactError("mutable Android property value exceeds PROP_VALUE_MAX: " + key)
+    return LONG_LEGACY_VALUE
+
+
+def encode_prop_info(key, text):
+    name, value = key.encode() + b"\0", text.encode()
+    inline = legacy_value(key, value)
+    serial = len(inline) << 24
+    if len(value) < PROP_VALUE_MAX:
+        return struct.pack("<I92s", serial, inline) + name
+    # Long values follow the variable-length name at an aligned, prop_info-relative offset.
+    offset = (PROP_INFO_SIZE + len(name) + 3) & ~3
+    info = bytearray(struct.pack("<I92s", serial | LONG_FLAG, inline) + name)
+    struct.pack_into("<I", info, LONG_OFFSET, offset)
+    return bytes(info).ljust(offset, b"\0") + value + b"\0"
 
 
 def property_info():
@@ -49,16 +76,16 @@ def property_area(properties, *, serial=None):
             pointer = 128 + node + (8 if (len(token), token) < (length, current) else 12)
 
     for key in sorted(properties):
-        name, value = key.encode(), properties[key].encode()
-        if not name or len(value) > 91:
-            raise ArtifactError("Android property area requires names and values up to 91 bytes")
+        if not key:
+            raise ArtifactError("Android property name must be nonempty")
+        name = key.encode()
         node = 0
         for part in name.split(b"."):
             node = child(node, part)
-        offset = allocate(97 + len(name))
+        info = encode_prop_info(key, properties[key])
+        offset = allocate(len(info))
         struct.pack_into("<I", data, 128 + node + 4, offset)
-        struct.pack_into("<I92s", data, 128 + offset, len(value) << 24, value)
-        data[224 + offset:224 + offset + len(name)] = name
+        data[128 + offset:128 + offset + len(info)] = info
     struct.pack_into("<4I", data, 0, used, len(properties) if serial is None else serial, 0x504f5250, 0xfc6ed0ab)
     return bytes(data)
 

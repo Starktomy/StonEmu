@@ -75,6 +75,34 @@ class AndroidPlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
             Workspace(self.work)
 
+    def test_long_read_only_property_through_bionic_callbacks(self):
+        self.source.write_bytes(elf_image(needed=["libc.so"])[0])
+        create(self.work, self.source)
+        key = "ro.build.version.known_codenames"
+        text = ",".join(f"Release{version}" for version in range(33))
+        legacy = b"Must use __system_property_read_callback() to read"
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work).build(environment={"properties": {key: text}})
+            loader.initialize("primary")
+            libc = loader.images["libc.so"]
+            name = m.alloc(key.encode() + b"\0")
+            output = m.alloc(b"\xff" * 96)
+            callback = 0x100000
+            m.map(callback, 4096, 5, "property-callback")
+            m.write(callback, struct.pack("<3I", 0xA9000801, 0xB9001003, 0xD65F03C0), force=True)
+            for resolve in (libc.address, android.resolve):
+                pi = m.call(resolve("__system_property_find"), [name])
+                self.assertNotEqual(pi, 0)
+                m.call(resolve("__system_property_read_callback"), [pi, callback, output])
+                name_ptr, value_ptr, serial = struct.unpack("<QQI", m.read(output, 20))
+                self.assertEqual(m.cstr(name_ptr), key.encode())
+                self.assertEqual(m.cstr(value_ptr), text.encode())
+                self.assertEqual(serial, len(legacy) << 24 | (1 << 16))
+                m.write(output, b"\xff" * 96)
+                self.assertEqual(m.call(resolve("__system_property_get"), [name, output]), len(legacy))
+                self.assertEqual(m.cstr(output), legacy)
+                self.assertEqual(m.read(output + len(legacy) + 1, 1), b"\xff")
+
     def test_bionic_ld_environ_initializes_native_environ_and_getenv(self):
         self.source.write_bytes(elf_image(needed=["libc.so"])[0])
         create(self.work, self.source)
