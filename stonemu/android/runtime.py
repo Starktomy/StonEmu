@@ -239,6 +239,7 @@ class Android(SyscallHandler):
         self.jni = None
         self.loader = None
         self.linker = None
+        self.application_target_sdk = 33
         self.logcat = Logcat(self)
         self._real_free_address = 0
         self._install()
@@ -752,11 +753,11 @@ class Android(SyscallHandler):
         self._sub("__loader_android_get_LD_LIBRARY_PATH", self._get_ld_library_path)
         self._sub("__loader_android_create_namespace", self._create_namespace)
         self._sub("__loader_android_link_namespaces", self._link_namespaces)
+        self._sub("__loader_android_set_application_target_sdk_version", self._set_application_target_sdk)
+        self._sub("__loader_android_get_application_target_sdk_version", lambda m: self.application_target_sdk)
         for name in (
                 "__loader_cfi_fail",
-                "__loader_android_get_application_target_sdk_version",
                 "__loader_android_dlwarning", "__loader_android_init_anonymous_namespace",
-                "__loader_android_set_application_target_sdk_version",
                 "__loader_android_update_LD_LIBRARY_PATH",
                 "__loader_add_thread_local_dtor", "__loader_remove_thread_local_dtor"):
             def loader_service(m, name=name):
@@ -1788,6 +1789,20 @@ class Android(SyscallHandler):
             raise ExecutionError("android_get_LD_LIBRARY_PATH buffer is too small")
         m.write(m.reg(0), data)
         m.substitute("android-ld-library-path", paths=paths)
+        return 0
+
+    def _set_application_target_sdk(self, m):
+        sdk = m.reg(0) & 0xFFFFFFFF
+        if sdk >= 1 << 31:
+            sdk -= 1 << 32
+        self.application_target_sdk = sdk or 33
+        m.substitute("android-target-sdk", target_sdk=self.application_target_sdk)
+        # Bionic's libc_shared_globals places the target-SDK hook immediately
+        # before init_progname (0x630) and init_environ (0x638).
+        hook = m.rq(self.shared_globals + 0x628) if self.shared_globals is not None else 0
+        if hook:
+            m.set_reg(0, self.application_target_sdk)
+            m.tail_call(hook)
         return 0
 
     def _create_namespace(self, m):

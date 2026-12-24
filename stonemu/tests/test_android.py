@@ -71,6 +71,23 @@ class AndroidTests(unittest.TestCase):
         with self.assertRaises(ArtifactError):
             Android(Machine(), {"missing_property": "ignore"})
 
+    def test_linker_application_target_sdk_uses_guest_int(self):
+        get = "__loader_android_get_application_target_sdk_version"
+        set_ = "__loader_android_set_application_target_sdk_version"
+        self.assertEqual(self.call(get), 33)
+        self.call(set_, 0x100000021)
+        self.assertEqual(self.call(get), 33)
+        self.call(set_, 28)
+        self.assertEqual(self.call(get), 28)
+        shared = self.call("__loader_shared_globals")
+        hook, recorded = 0x100000, self.m.alloc(4)
+        self.m.map(hook, PAGE, 5, "sdk-version-hook")
+        self.m.write(hook, struct.pack("<IIIQ", 0x58000061, 0xB9000020, 0xD65F03C0, recorded), force=True)
+        self.m.wq(shared + 0x628, hook)
+        self.call(set_, 0)
+        self.assertEqual(self.call(get), 33)
+        self.assertEqual(struct.unpack("<I", self.m.read(recorded, 4)), (33,))
+
     def test_explicit_wall_time_boundary_preserves_monotonic_clock(self):
         m = Machine()
         android = Android(m, {"wall_time_ns": 1797785816000000000, "clocks_ns": {"1": 123456789000}})
