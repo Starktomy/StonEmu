@@ -5,6 +5,7 @@ from ..errors import ArtifactError, ExecutionError
 from ..runtime import ANDROID_API33_SDK, _platform
 from ..runtime.platform import platform_data_models, platform_overrides, select_libraries
 from ..runtime_patches import apply_library_patches
+from .apk import LIB
 
 # Keep 0xD1FF for global lookup and 0xD200 onward for modeled libraries.
 IMAGE_HANDLES = (*range(0xD100, 0xD1FF), 0xD0FF)
@@ -19,6 +20,12 @@ class AndroidLinker:
         self.catalog = catalog
         self.packages = assets.apk if assets else None
         self.platform_libraries = None
+        self.namespaces = None
+        self.apk_archive_paths = {name: archive + "!/" + LIB + name
+                                  for name, archive in self.packages.libraries.items()} if self.packages else {}
+        native_dir = (android.apk_metadata or {}).get("native_library_dir")
+        self.apk_library_paths = {name: native_dir + "/" + name
+                                  for name in self.apk_archive_paths} if native_dir else {}
         self.pending = []
         self.resume_stub = None
 
@@ -55,19 +62,40 @@ class AndroidLinker:
     def can_load(self, path, name):
         if self.platform_libraries and name in self.platform_libraries.libraries:
             return self.platform_libraries.accepts(path, name)
-        if self.packages and name in self.packages.libraries:
-            return path in (name, self.packages.libraries[name] + "!/lib/arm64-v8a/" + name)
+        if name in self.apk_archive_paths:
+            return path in (name, self.apk_archive_paths[name],
+                            self.apk_library_paths.get(name))
+        if self.platform_libraries:
+            return False
         return (path in (name, "/system/lib64/" + name, "/apex/com.android.runtime/lib64/bionic/" + name)
                 and any(row["soname"] == name and row.get("auto_load", True) for row in self.catalog["libraries"]))
 
-    def load(self, name):
+    def allows_namespace_load(self, namespace, path, name):
+        if not self.namespaces or namespace not in self.namespaces.names:
+            return False
+        aliases = self.platform_libraries.aliases
+        if name in self.apk_archive_paths:
+            aliases = {self.apk_archive_paths[name]}
+            if name in self.apk_library_paths:
+                aliases.add(self.apk_library_paths[name])
+        return self.namespaces.allows(self.namespaces.names[namespace], path, name, aliases)
+
+    def load(self, name, *, namespace=None):
         a = self.android
         loader = a.loader
         loaded = [(key, None, image.elf) for key, image in loader.images.items()]
-        packages = (self.platform_libraries if self.platform_libraries and name in self.platform_libraries.libraries
-                    else self.packages)
-        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], packages,
-                                         strict_elf=self.strict_elf)
+        extra, matched = select_libraries(ANDROID_API33_SDK, self.catalog, loaded, [name], self.packages,
+                                         strict_elf=self.strict_elf, platform=self.platform_libraries)
+        if namespace is not None:
+            for key, _, elf in extra:
+                if key not in self.apk_archive_paths:
+                    continue
+                for dep in elf.needed:
+                    if not self.allows_namespace_load(namespace, dep, dep):
+                        a._set_dlerror_text(f"{key}: dependency {dep} is not visible in the requested namespace")
+                        a.m.substitute("android-namespace-denied", name=dep, requester=key,
+                                       namespace=self.namespaces.names[namespace])
+                        return 0
         new = {key for key, _, _ in extra if key in matched}
         profile = (_platform(ANDROID_API33_SDK, self.catalog, replay=True) if new
                    else {"overrides": {}, "runtime_library_patches": []})

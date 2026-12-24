@@ -234,12 +234,8 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
                      environment=environment, system_files=platform_files, art_bundle=bundle_info,
                      apk=apk, splits=splits, package_name=None)
         work = Workspace(stage)
-        if work.packages:
-            if not work.packages.dex_paths():
-                raise ArtifactError("headless APK needs at least one classes.dex")
-            conflicts = work.art.libraries.keys() & work.packages.libraries.keys()
-            if conflicts:
-                raise ArtifactError("APK and ART libraries share SONAMEs: " + ", ".join(sorted(conflicts)))
+        if work.packages and not work.packages.dex_paths():
+            raise ArtifactError("headless APK needs at least one classes.dex")
         if directory.exists():
             raise ArtifactError("workspace directory appeared during import")
         stage.rename(directory)
@@ -261,6 +257,10 @@ class ArtLibraries:
         self.libraries = self.info.get("libraries")
         if not isinstance(self.libraries, dict) or not 1 <= len(self.libraries) <= MAX_IMAGES:
             raise ArtifactError("invalid ART library catalog")
+        if work.packages:
+            conflicts = self.libraries.keys() & work.packages.libraries.keys()
+            if conflicts:
+                raise ArtifactError("APK and ART libraries share SONAMEs: " + ", ".join(sorted(conflicts)))
         file_rows = {row["path"]: row for row in work.vfs_files if row.get("readonly")}
         self.files = {}
         for name, path in self.libraries.items():
@@ -318,8 +318,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
         vm_options = (*vm_options, "-Djava.class.path=" + classpath)
         if work.packages.libraries:
             native_path = work.apk_metadata["native_library_dir"]
-            default_path = work.art.namespaces.search_paths("default")
-            vm_options = (*vm_options, "-Djava.library.path=" + ":".join(filter(None, (native_path, default_path))))
+            vm_options = (*vm_options, "-Djava.library.path=" + native_path)
     instructions = integer(instructions, "ART instruction budget", maximum=4_000_000_000)
     if not 0 < timeout <= 3600 or instructions < 1:
         raise ArtifactError("invalid ART probe execution budget")

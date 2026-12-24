@@ -67,9 +67,13 @@ def resolve_runtime(name, loaded, packages=None):
     return extra, platform
 
 
-def select_libraries(root, bundle, loaded, pending, packages=None, *, strict_elf=False):
+def select_libraries(root, bundle, loaded, pending, packages=None, *, strict_elf=False, platform=None):
     available = {row["soname"]: row for row in bundle["libraries"]}
-    app = packages.libraries if packages else {}
+    sources = {}
+    for provider in (packages, platform):
+        if provider is not None:
+            sources.update(dict.fromkeys(provider.libraries, provider))
+    bundled = {} if platform is not None else available
     provided = {elf.soname for _, _, elf in loaded}
     keys = {key for key, _, _ in loaded}
     selected = {}
@@ -77,20 +81,20 @@ def select_libraries(root, bundle, loaded, pending, packages=None, *, strict_elf
         dep = pending.pop()
         if dep in provided:
             continue
-        if dep not in app and (dep not in available or not available[dep].get("auto_load", True)):
+        if dep not in sources and (dep not in bundled or not bundled[dep].get("auto_load", True)):
             continue
         if dep in keys:
             raise ArtifactError("explicit dependency filename conflicts with runtime SONAME: " + dep)
         if len(loaded) + len(selected) >= MAX_IMAGES:
             raise ArtifactError(f"workspace exceeds {MAX_IMAGES} ELF images")
-        if dep in app:
-            source, elf = packages.library(dep, strict_dynamic=strict_elf)
+        if dep in sources:
+            source, elf = sources[dep].library(dep, strict_dynamic=strict_elf)
         else:
-            source, elf = _verified_elf(root, available[dep], strict_dynamic=strict_elf)
+            source, elf = _verified_elf(root, bundled[dep], strict_dynamic=strict_elf)
         selected[dep] = (dep, source, elf)
         provided.add(dep)
         pending.extend(elf.needed)
-    extra = [selected[dep] for dep in dict.fromkeys([*app, *available]) if dep in selected]
+    extra = [selected[dep] for dep in dict.fromkeys([*sources, *bundled]) if dep in selected]
     # A caller may already supply the exact bundled binary under another filename.
     # Never apply SDK patches or import overrides to a different build by name alone.
     identities = {(elf.soname, elf.sha256) for _, _, elf in loaded + extra}

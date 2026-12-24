@@ -747,11 +747,12 @@ class Android(SyscallHandler):
         self._sub("__loader_android_dlopen_ext", self._android_dlopen_ext)
         self._sub("__loader_android_get_exported_namespace", self._exported_namespace)
         self._sub("__loader_android_get_LD_LIBRARY_PATH", self._get_ld_library_path)
+        self._sub("__loader_android_create_namespace", self._create_namespace)
+        self._sub("__loader_android_link_namespaces", self._link_namespaces)
         for name in (
                 "__loader_cfi_fail",
                 "__loader_android_get_application_target_sdk_version",
-                "__loader_android_create_namespace", "__loader_android_dlwarning",
-                "__loader_android_init_anonymous_namespace", "__loader_android_link_namespaces",
+                "__loader_android_dlwarning", "__loader_android_init_anonymous_namespace",
                 "__loader_android_set_application_target_sdk_version",
                 "__loader_android_update_LD_LIBRARY_PATH",
                 "__loader_add_thread_local_dtor", "__loader_remove_thread_local_dtor"):
@@ -1735,7 +1736,7 @@ class Android(SyscallHandler):
             m.wq(self.shared_globals + 0x470, 0x48)
         return self.shared_globals
 
-    def _dlopen(self, m):
+    def _dlopen(self, m, *, namespace=None):
         if self.loader is None:
             raise Unsupported("dlopen without explicit loaded dependencies")
         pointer = m.reg(0)
@@ -1744,6 +1745,9 @@ class Android(SyscallHandler):
         platform = self.linker.platform_libraries if self.linker else None
         if platform and leaf in platform.libraries and not platform.accepts(name, leaf):
             self._set_dlerror_text(name + ": path is absent from the workspace")
+            return 0
+        if platform and leaf in self.linker.apk_archive_paths and not self.linker.can_load(name, leaf):
+            self._set_dlerror_text(name + ": path is absent from the APK workspace")
             return 0
         if name == "":
             return 0xD1FF  # RTLD_DEFAULT-like handle for the manifest's global scope.
@@ -1756,23 +1760,23 @@ class Android(SyscallHandler):
             if name == library or leaf == library:
                 return 0xD200 + i
         if self.linker and self.linker.can_load(name, leaf) and not m.reg(1) & 4:  # RTLD_NOLOAD
-            return self.linker.start(self.linker.load(leaf))
+            return self.linker.start(self.linker.load(leaf, namespace=namespace))
         self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
         m.substitute("dlopen-missing", name=name, result="NULL")
         return 0
 
     def _exported_namespace(self, m):
-        platform = self.linker.platform_libraries if self.linker else None
-        if platform is None:
+        namespaces = self.linker.namespaces if self.linker else None
+        if namespaces is None:
             raise Unsupported("Android exported namespaces require a platform linker configuration")
         name = m.cstr(m.reg(0), 256).decode()
-        handle = platform.namespaces.handles.get(name, 0)
+        handle = namespaces.handles.get(name, 0)
         m.substitute("android-exported-namespace", name=name, found=bool(handle))
         return handle
 
     def _get_ld_library_path(self, m):
-        platform = self.linker.platform_libraries if self.linker else None
-        paths = platform.namespaces.search_paths("default") if platform else "/system/lib64"
+        namespaces = self.linker.namespaces if self.linker else None
+        paths = namespaces.search_paths("default") if namespaces else "/system/lib64"
         data = paths.encode() + b"\0"
         if len(data) > m.reg(1):
             raise ExecutionError("android_get_LD_LIBRARY_PATH buffer is too small")
@@ -1780,13 +1784,51 @@ class Android(SyscallHandler):
         m.substitute("android-ld-library-path", paths=paths)
         return 0
 
+    def _create_namespace(self, m):
+        if not self.linker or not self.linker.namespaces:
+            raise Unsupported("Android classloader namespaces need a pinned platform")
+
+        def arg(index, limit=4096):
+            return m.cstr(m.reg(index), limit).decode() if m.reg(index) else ""
+
+        try:
+            name = arg(0, 256)
+            handle = self.linker.namespaces.create(name, arg(1), arg(2), m.reg(3), arg(4), m.reg(5))
+        except UnicodeDecodeError:
+            self._set_dlerror_text("invalid UTF-8 in Android classloader namespace")
+            return 0
+        except ArtifactError as error:
+            self._set_dlerror_text(str(error))
+            return 0
+        namespace = self.linker.namespaces.names[handle]
+        m.substitute("android-namespace-create", name=name, handle=hex(handle),
+                     search_paths=self.linker.namespaces.search_paths(namespace))
+        return handle
+
+    def _link_namespaces(self, m):
+        if not self.linker or not self.linker.namespaces:
+            raise Unsupported("Android namespace links need a pinned platform")
+        source, target, libraries = m.reg(0), m.reg(1), m.reg(2)
+        if not libraries:
+            self._set_dlerror_text("missing Android namespace library list")
+            return 0
+        try:
+            self.linker.namespaces.link(source, target, m.cstr(libraries, 16384).decode())
+        except UnicodeDecodeError:
+            self._set_dlerror_text("invalid UTF-8 in Android namespace library list")
+            return 0
+        except ArtifactError as error:
+            self._set_dlerror_text(str(error))
+            return 0
+        m.substitute("android-namespace-link", source_namespace=hex(source), target_namespace=hex(target))
+        return 1
+
     def _android_dlopen_ext(self, m):
         ext = m.reg(2)
         if not ext or not m.rq(ext):
             return self._dlopen(m)
         flags = m.rq(ext)
-        platform = self.linker.platform_libraries if self.linker else None
-        if platform is None or flags & ~0x243:
+        if not self.linker or not self.linker.namespaces or flags & ~0x243:
             raise Unsupported(f"Android dlopen extension flags {flags:#x} not modeled")
         path = m.cstr(m.reg(0), 4096).decode()
         if flags & 0x43:  # RESERVED_ADDRESS, RESERVED_ADDRESS_HINT or FORCE_LOAD.
@@ -1797,14 +1839,13 @@ class Android(SyscallHandler):
             m.substitute("android-dlopen-ext-unavailable", name=path, flags=hex(flags), reason=reason)
             return 0
         handle = m.rq(ext + 40)
-        namespace = platform.namespaces.names.get(handle)
-        if namespace is None or not platform.namespaces.allows(
-                namespace, path, path.rsplit("/", 1)[-1], platform.aliases):
+        namespace = self.linker.namespaces.names.get(handle)
+        if not self.linker.allows_namespace_load(handle, path, path.rsplit("/", 1)[-1]):
             self._set_dlerror_text(path + ": library is not visible in the requested namespace")
             m.substitute("android-namespace-denied", name=path, namespace=namespace)
             return 0
         m.substitute("android-namespace-load", name=path, namespace=namespace)
-        return self._dlopen(m)
+        return self._dlopen(m, namespace=handle)
 
     def _dlerror(self, m):
         if self.dlerror_text is None:

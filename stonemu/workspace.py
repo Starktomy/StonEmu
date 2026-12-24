@@ -1,6 +1,7 @@
 """Portable artifact bundles: SHA256 binds the ELF, companions, handlers and dumps."""
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 import posixpath
 
@@ -292,10 +293,6 @@ class Workspace:
             self._vfs_data[row["path"]] = data
             seen_vfs.add(row["path"])
             self.vfs_files.append(row)
-        self.art = None
-        if "art_bundle" in self.doc:
-            from .runtime.art import ArtLibraries
-            self.art = ArtLibraries(self)
         self.apk_metadata = None
         if "apk_metadata" in self.doc:
             self.apk_metadata = _validate_apk_metadata(self.doc["apk_metadata"])
@@ -308,6 +305,10 @@ class Workspace:
                     len(set(paths)) != len(paths)):
                 raise ArtifactError("invalid workspace APK paths")
             self.packages = ApkSet({p: self._vfs_data[p] for p in paths})
+        self.art = None
+        if "art_bundle" in self.doc:
+            from .runtime.art import ArtLibraries
+            self.art = ArtLibraries(self)
         if self.doc.get("java_model"):
             from .android.javamodel import load_model
             row = self.doc["java_model"]
@@ -389,6 +390,7 @@ class Workspace:
                       sdk_data_models="data_symbol_models" not in settings)
         if self.art is not None:
             android.linker.platform_libraries = self.art
+            android.linker.namespaces = deepcopy(self.art.namespaces)
             for image in loader.images.values():
                 image.guest_path = self.art.libraries[image.elf.soname]
         if self.adapter and self.adapter.get("runtime_hooks") is not None:
