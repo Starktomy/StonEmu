@@ -199,6 +199,7 @@ class Android(SyscallHandler):
         self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
         self.symbols, self.functions = {}, {}
         self._next_tls_key = 1
+        self._key_destructors = {}
         self.tls_keys = {}
         self.zstreams = {}
         self.dladdr_names = {}
@@ -211,6 +212,7 @@ class Android(SyscallHandler):
         self._active_tid = self.pid
         self._next_tid = self.pid
         self.deferred_threads = []
+        self._ready_threads = {}
         self._threads = {}
         self._thread_results = {}
         self._thread_states = {}
@@ -689,8 +691,11 @@ class Android(SyscallHandler):
                 self._sub(name, lambda m: 0)
             self._sub("pthread_self", lambda m: self._thread_calls[-1] if self._thread_calls else self.pid)
             self._sub("pthread_key_create", self._key_create)
-            self._sub("pthread_setspecific", lambda m: self.tls_keys.__setitem__(m.reg(0), m.reg(1)) or 0)
-            self._sub("pthread_getspecific", lambda m: self.tls_keys.get(m.reg(0), 0))
+            self._sub("pthread_key_delete", self._key_delete)
+            self._sub("pthread_setspecific", self._set_specific)
+            self._sub("pthread_getspecific", lambda m: self.tls_keys.get(m.reg(0), 0)
+                      if m.reg(0) in self._key_destructors else 0)
+            self._sub("sched_yield", self._yield_thread)
             self._sub("pthread_create", self._pthread_create)
             self._sub("pthread_join", self._pthread_join)
             self._sub("pthread_detach", self._pthread_detach)
@@ -1269,13 +1274,43 @@ class Android(SyscallHandler):
         return self.loader.tls_address(*struct.unpack("<QQ", m.read(m.reg(0), 16)))
 
     def _key_create(self, m):
-        if m.reg(1):
-            raise Unsupported("pthread TLS destructor lifecycle")
+        if len(self._key_destructors) >= 128:
+            return 11
+        if m.reg(1) and (m.reg(1) % 4 or not m.contains(m.reg(1), 4, 4)):
+            return 22
         key = self._next_tls_key
         self._next_tls_key += 1
-        self.tls_keys[key] = 0
         m.write(m.reg(0), struct.pack("<I", key))
+        self._key_destructors[key] = m.reg(1)
         return 0
+
+    def _key_delete(self, m):
+        if m.reg(0) not in self._key_destructors:
+            return 22
+        del self._key_destructors[m.reg(0)]
+        self.tls_keys.pop(m.reg(0), None)
+        return 0
+
+    def _set_specific(self, m):
+        if m.reg(0) not in self._key_destructors:
+            return 22
+        self.tls_keys[m.reg(0)] = m.reg(1)
+        return 0
+
+    def _destroy_thread_keys(self, m, sp, timeout, count):
+        # POSIX clears a slot before its destructor. A destructor can repopulate
+        # it for the next pass, up to PTHREAD_DESTRUCTOR_ITERATIONS.
+        for _ in range(4):
+            invoked = False
+            for key in tuple(self.tls_keys):
+                destructor, value = self._key_destructors.get(key), self.tls_keys.get(key)
+                if destructor and value:
+                    self.tls_keys[key] = 0
+                    m.call_nested(destructor, [value], stack_pointer=sp,
+                                  timeout=timeout, max_instructions=count)
+                    invoked = True
+            if not invoked:
+                break
 
     def _zlib(self, m, name):
         pointer = m.reg(0)
@@ -1357,6 +1392,7 @@ class Android(SyscallHandler):
         entry = {"handle": handle, "start_routine": start, "arg": arg, "attr": attr, "executed": False}
         self.deferred_threads.append(entry)
         self._threads[handle] = entry
+        self._ready_threads[handle] = entry
         m.event("deferred-thread", handle=hex(handle), start=hex(start), arg=hex(arg),
                 attr=hex(attr), scheduling="serially deferred; no concurrent execution")
         return 0
@@ -1410,12 +1446,11 @@ class Android(SyscallHandler):
             if self.loader is not None:
                 self.loader.attach_tls(context["tls"])
             stack_pointer = stack + self.thread_stack_size - 0x100
-            result = m.call_nested(
-                start, [entry["arg"]],
-                timeout=self.thread_timeout if timeout is None else timeout,
-                max_instructions=(self.thread_instructions if max_instructions is None
-                                  else max_instructions),
-                stack_pointer=stack_pointer)
+            seconds = self.thread_timeout if timeout is None else timeout
+            count = self.thread_instructions if max_instructions is None else max_instructions
+            result = m.call_nested(start, [entry["arg"]], timeout=seconds, max_instructions=count,
+                                   stack_pointer=stack_pointer)
+            self._destroy_thread_keys(m, stack_pointer, seconds, count)
             completed = True
         finally:
             if self.loader is not None:
@@ -1441,6 +1476,7 @@ class Android(SyscallHandler):
             resolver = getattr(self.vfs, "resolver", None)
             if resolver is not None and getattr(resolver, "proc", None) is not None:
                 resolver.proc.remove_thread(tid)
+        self._ready_threads.pop(handle, None)
         entry.update(executed=True, trigger=trigger, return_value=hex(result))
         self._thread_results[handle] = result
         m.event("deferred-thread-run", handle=hex(handle), start=hex(entry["start_routine"]),
@@ -1453,19 +1489,31 @@ class Android(SyscallHandler):
             if name in state and self.m._reservation(state[name], size):
                 self.m.unmap(state[name], size)
 
-    def run_deferred_threads(self, machine=None, *, timeout=None, max_instructions=None):
-        """Deterministically execute pending deferred start routines serially."""
+    def _yield_thread(self, m):
+        # Cooperative scheduling only. Limit nested clones when workers yield recursively.
+        if len(self._thread_calls) < 2:
+            for handle, entry in self._ready_threads.items():
+                if not self._thread_states.get(handle, {}).get("running"):
+                    self._execute_deferred_thread(m, entry, "sched_yield")
+                    break
+        return 0
+
+    def run_deferred_threads(self, machine=None, *, timeout=None, max_instructions=None, limit=None):
+        """Execute at most limit ready tasks, in creation order, once per scheduling turn."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 65536):
+            raise ArtifactError("invalid deferred thread limit")
         m = self.m if machine is None else machine
+        if m is not self.m:
+            raise ArtifactError("thread belongs to a different machine")
         results = []
-        for entry in list(self.deferred_threads):
-            handle = entry["handle"]
-            if handle not in self._threads or entry.get("executed"):
-                continue
-            if self._thread_states.get(handle, {}).get("running"):
+        for handle, entry in tuple(self._ready_threads.items()):
+            if handle not in self._ready_threads or self._thread_states.get(handle, {}).get("running"):
                 continue
             result = self._execute_deferred_thread(m, entry, "explicit", timeout=timeout,
                                                    max_instructions=max_instructions)
             results.append({"handle": hex(handle), "return_value": hex(result)})
+            if len(results) == limit:
+                break
         return results
 
     def _start_deferred_thread(self, m, trigger, retval):
@@ -1752,6 +1800,8 @@ class Android(SyscallHandler):
         number = m.reg(0) if explicit else m.reg(8)
         args = [m.reg(i + (1 if explicit else 0)) for i in range(6)]
         m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
+        if number == 124 and self.env.get("single_thread"):
+            return self._yield_thread(m)
         if number == 29:  # ioctl
             record = self.fds.get(args[0])
             if not record:
