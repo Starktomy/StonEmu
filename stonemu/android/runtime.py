@@ -158,6 +158,7 @@ class Android(SyscallHandler):
                           mode=int(value.get("mode", 0o100600)))
         self.fds = {}
         self.next_fd = 10
+        self.fd_flags = {}
         self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
         self.symbols, self.functions = {}, {}
         self.tls_keys = {}
@@ -974,6 +975,8 @@ class Android(SyscallHandler):
                 return self.error(20 if self.vfs.is_file(path) else 2)
             fd = self.next_fd
             self.next_fd += 1
+            while self.next_fd in self.fds:
+                self.next_fd += 1
             pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755,
                       "inode": self.inodes.get(path, 0)}
             self.fds[fd] = {"path": path, "file": pseudo, "flags": flags, "position": 0, "eof": False,
@@ -1003,6 +1006,8 @@ class Android(SyscallHandler):
             file["content"] = b""
         fd = self.next_fd
         self.next_fd += 1
+        while self.next_fd in self.fds:
+            self.next_fd += 1
         self.fds[fd] = {"path": path, "file": file, "flags": flags, "position": 0, "eof": False, "error": 0}
         return fd
 
@@ -1105,19 +1110,38 @@ class Android(SyscallHandler):
         record["position"] = at + size
         return size
 
+    def _duplicate(self, fd, low=10, *, fixed=False, cloexec=False):
+        if fd not in self.fds:
+            return -9
+        if low >= 1 << 20:
+            return -9 if fixed else -22
+        if fixed:
+            if low == fd:
+                return -22
+            if low in self.fds:
+                self._close(low)
+        else:
+            low = max(low, 10)
+            while low in self.fds:
+                low += 1
+            if low >= 1 << 20:
+                return -24
+        self.fds[low] = self.fds[fd]
+        self.fd_flags[low] = int(cloexec)
+        while self.next_fd in self.fds:
+            self.next_fd += 1
+        self.m.substitute("fd-dup3" if fixed else "fd-dup", oldfd=fd, newfd=low, cloexec=cloexec)
+        return low
+
     def _close(self, fd):
         if fd not in self.fds:
             return self.error(9)
         record = self.fds[fd]
-        if "pipe" in record:
-            if record["read"]:
-                record["pipe"]["read_closed"] = True
-            else:
-                record["pipe"]["write_closed"] = True
-            del self.fds[fd]
-            return 0
         self._sync_file_mmaps(fd=fd)
         del self.fds[fd]
+        self.fd_flags.pop(fd, None)
+        if "pipe" in record and not any(r is record for r in self.fds.values()):
+            record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
         return 0
 
     def _sync_file_mmaps(self, *, path=None, fd=None, start=0, end=1 << 64):
@@ -1713,15 +1737,19 @@ class Android(SyscallHandler):
                 return -22
             if pointer == 0:
                 return -14
-            read_fd, write_fd = self.next_fd, self.next_fd + 1
-            self.next_fd += 2
+            read_fd = self.next_fd
+            write_fd = read_fd + 1
+            while write_fd in self.fds:
+                write_fd += 1
+            self.next_fd = write_fd + 1
+            while self.next_fd in self.fds:
+                self.next_fd += 1
             pipe = {"buffer": bytearray(), "read_closed": False, "write_closed": False}
             nonblock = flags & 0x800
             for fd, is_read in ((read_fd, True), (write_fd, False)):
                 self.fds[fd] = {
                     "pipe": pipe, "read": is_read,
-                    "flags": (0 if is_read else 1) | nonblock,
-                    "fd_flags": 1 if flags & 0x80000 else 0,
+                    "flags": (0 if is_read else 1) | nonblock | (flags & 0x80000),
                     "file": {"content": bytearray(), "mtime": self.now // 10**9,
                              "mode": 0o010600, "inode": 0},
                 }
@@ -1916,6 +1944,14 @@ class Android(SyscallHandler):
             return total
         if number == 57:
             return self._close(args[0])
+        if number == 23:  # dup
+            return self._duplicate(args[0])
+        if number == 24:  # dup3
+            if args[0] not in self.fds:
+                return -9
+            if args[2] & ~0x80000:
+                return -22
+            return self._duplicate(args[0], args[1], fixed=True, cloexec=bool(args[2]))
         if number == 56 and args[0] & 0xFFFFFFFF == 0xFFFFFF9C:
             return self._open(self._vfs_path(m, args[1]), args[2])
         if number == 98:  # AArch64 futex; wake is truthful for one modeled thread.
@@ -1946,11 +1982,11 @@ class Android(SyscallHandler):
                 return -9
             record = self.fds[fd]
             if command == 1:  # F_GETFD
-                return record.get("fd_flags", 0)
+                return self.fd_flags.get(fd, int(bool(record.get("flags", 0) & 0x80000)))
             if command == 2:  # F_SETFD
                 if args[2] & ~1:
                     return -22
-                record["fd_flags"] = args[2]
+                self.fd_flags[fd] = args[2]
                 return 0
             if command == 3:  # F_GETFL
                 return record["flags"] & (3 | 0x400 | 0x800)
@@ -1962,6 +1998,8 @@ class Android(SyscallHandler):
             if command in (6, 7):  # F_SETLK / F_SETLKW.
                 m.substitute("fcntl-lock", fd=fd, command=command, result=0)
                 return 0
+            if command in (0, 1030):  # F_DUPFD / F_DUPFD_CLOEXEC.
+                return self._duplicate(fd, args[2], cloexec=command == 1030)
             raise Unsupported(f"fcntl command {command:#x} not modeled")
         if number == 132:  # AArch64 sigaltstack: record requested stack metadata only.
             current = m.read(args[0], 24) if args[0] else self.altstack
@@ -2000,6 +2038,9 @@ class Android(SyscallHandler):
                 return -13
             fd = self.next_fd
             self.next_fd += 1
+            while self.next_fd in self.fds:
+                self.next_fd += 1
+            self.fd_flags[fd] = int(bool(stype & 0x80000))
             self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
                             "flags": 2, "position": 0, "eof": False, "error": 0, "local_log": local_log,
                             "file": {"content": b"", "mode": 0o140777, "mtime": self.now // 10**9}}

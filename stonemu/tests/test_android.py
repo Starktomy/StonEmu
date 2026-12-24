@@ -654,6 +654,58 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(raw(64, write_fd, m.alloc(b"q"), 1), -32)  # EPIPE when read end closed
         self.assertEqual(raw(57, write_fd), 0)
 
+    def test_dup_and_dup3_syscalls_share_open_description(self):
+        m = self.m
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return self.android.syscall(m)
+
+        pipefd = m.alloc(8)
+        self.assertEqual(raw(59, pipefd, 0), 0)
+        read_fd, write_fd = struct.unpack("<ii", m.read(pipefd, 8))
+        self.assertEqual(raw(23, 9999), -9)
+        dup_fd = raw(23, read_fd)
+        self.assertGreaterEqual(dup_fd, 10)
+        self.assertEqual(raw(64, write_fd, m.alloc(b"abcdef"), 6), 6)
+        out = m.alloc(2)
+        self.assertEqual(raw(63, dup_fd, out, 2), 2)
+        self.assertEqual(m.read(out, 2), b"ab")
+        self.assertEqual(raw(63, read_fd, out, 2), 2)  # shared open description offset
+        self.assertEqual(m.read(out, 2), b"cd")
+        self.assertEqual(raw(24, read_fd, read_fd, 0), -22)
+        self.assertEqual(raw(24, 9999, 78, 0), -9)
+        self.assertEqual(raw(24, read_fd, 77, 0), 77)
+        self.assertEqual(raw(63, 77, out, 2), 2)
+        self.assertEqual(m.read(out, 2), b"ef")
+        fcntl_fd = raw(25, read_fd, 0, 0)
+        cloexec_fd = raw(25, read_fd, 1030, 0)
+        self.assertGreaterEqual(fcntl_fd, 10)
+        self.assertGreater(cloexec_fd, fcntl_fd)
+        self.assertEqual(raw(57, cloexec_fd), 0)
+        self.assertEqual(raw(57, write_fd), 0)
+        self.assertEqual(raw(63, dup_fd, out, 2), 0)  # write end closed: EOF
+        self.assertEqual(raw(63, fcntl_fd, out, 2), 0)
+        self.assertEqual(raw(57, read_fd), 0)
+        self.assertEqual(raw(57, 77), 0)
+        self.assertEqual(raw(24, 9999, 78, 0x100000), -9)
+        self.assertEqual(raw(25, dup_fd, 1), 0)
+        self.assertEqual(raw(24, dup_fd, 78, 0x80000), 78)
+        self.assertEqual(raw(25, 78, 1), 1)
+        self.assertEqual(raw(25, dup_fd, 1), 0)
+        self.assertEqual(raw(59, pipefd, 0x80800), 0)
+        reader, writer = struct.unpack("<ii", m.read(pipefd, 8))
+        second = raw(23, writer)
+        self.assertEqual(raw(25, second, 1), 0)
+        self.assertEqual(raw(25, writer, 1), 1)
+        self.assertEqual(raw(57, writer), 0)
+        self.assertEqual(raw(63, reader, out, 2), -11)
+        self.assertEqual(raw(24, reader, second, 0), second)
+        self.assertEqual(raw(63, reader, out, 2), 0)
+        self.assertEqual(raw(24, reader, -1, 0), -9)
+
     def test_example_environment_override_names_are_modeled(self):
         env = load_json(Path(__file__).resolve().parents[1] / "examples" / "environment.synthetic.json")
         android = Android(Machine(), env)
