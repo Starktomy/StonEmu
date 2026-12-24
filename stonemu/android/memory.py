@@ -2,6 +2,7 @@
 from ..core.machine import MASK64, PAGE
 from ..errors import ExecutionError, Unsupported
 from . import ashmem
+from .vfs import O_PATH
 
 
 MREMAP_MAYMOVE = 1
@@ -225,7 +226,8 @@ def mmap(android, address, length, prot, flags, fd, offset):
         return base
 
     record = android.fds.get(fd)
-    if not record or record.get("directory") or record.get("socket") or "file" not in record:
+    if (not record or record.get("directory") or record.get("socket")
+            or "file" not in record or record.get("flags", 0) & O_PATH):
         return -9
     file = record["file"]
     if "ashmem" in file:

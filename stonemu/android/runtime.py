@@ -16,7 +16,7 @@ from ..io import integer
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
-from .vfs import MemoryVFS
+from .vfs import MemoryVFS, O_PATH
 from .logcat import LOG_DEVICES, LOGD, Logcat
 from . import ashmem, memory, mounts
 
@@ -975,6 +975,8 @@ class Android(SyscallHandler):
         record = self.fds.get(fd)
         if record is None:
             return self.error(9)
+        if record["flags"] & O_PATH:
+            return self.error(9)
         if not record.get("directory"):
             return self.error(20)
         entries = self._directory_entries(record["path"])
@@ -1015,6 +1017,8 @@ class Android(SyscallHandler):
     def _open(self, raw_path, flags):
         path = raw_path
         self._sync_file_mmaps(path=path)
+        if flags & O_PATH:
+            return self._open_path_descriptor(path, flags)
         if flags & ~(3 | 0x40 | 0x80 | 0x4000 | 0x8000 | 0x200 | 0x400 | 0x800 | 0x80000 | 0x20000) or flags & 3 == 3:
             raise Unsupported(f"VFS open flags {flags:#x}")
         if flags & 0x20000 and self.vfs.readlink(path) is not None:
@@ -1026,15 +1030,9 @@ class Android(SyscallHandler):
                 return self.error(21)
             if path not in self.directories:
                 return self.error(20 if self.vfs.is_file(path) else 2)
-            fd = self.next_fd
-            self.next_fd += 1
-            while self.next_fd in self.fds:
-                self.next_fd += 1
             pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755,
                       "inode": self.inodes.get(path, 0)}
-            self.fds[fd] = {"path": path, "file": pseudo, "flags": flags, "position": 0, "eof": False,
-                            "error": 0, "directory": True, "dir_index": 0}
-            return fd
+            return self._store_open_file(path, pseudo, flags, directory=True)
         if path in self.directories:
             return self.error(21)  # EISDIR for a regular open.
         file = self.vfs.lookup(path)
@@ -1058,15 +1056,40 @@ class Android(SyscallHandler):
                 return self.error(22)
             memory.trim_cache(file, 0)
             file["content"] = b""
+        return self._store_open_file(path, file, flags)
+
+    def _open_path_descriptor(self, path, flags):
+        flags &= O_PATH | 0x4000 | 0x20000 | 0x80000
+        target = self.vfs.readlink(path) if flags & 0x20000 else None
+        if target is not None:
+            file = {"content": target.encode(), "mtime": self.now // 10**9, "mode": 0o120777}
+            directory = False
+        elif self.vfs.is_dir(path):
+            file = {"content": b"", "mtime": self.now // 10**9, "mode": 0o040755,
+                    "inode": self.inodes.get(path, 0)}
+            directory = True
+        else:
+            file = self.vfs.lookup(path)
+            if file is None:
+                return self.error(2)
+            directory = False
+        if flags & 0x4000 and not directory:
+            return self.error(20)
+        return self._store_open_file(path, file, flags, directory=directory)
+
+    def _store_open_file(self, path, file, flags, *, directory=False):
         fd = self.next_fd
         self.next_fd += 1
         while self.next_fd in self.fds:
             self.next_fd += 1
-        self.fds[fd] = {"path": path, "file": file, "flags": flags, "position": 0, "eof": False, "error": 0}
+        entry = {"path": path, "file": file, "flags": flags, "position": 0, "eof": False, "error": 0}
+        if directory:
+            entry.update(directory=True, dir_index=0)
+        self.fds[fd] = entry
         return fd
 
     def _read(self, fd, pointer, size):
-        if fd not in self.fds:
+        if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
             return self.error(9)
         if size > 16 * 1024 * 1024:
             raise ExecutionError("VFS read budget")
@@ -1116,13 +1139,15 @@ class Android(SyscallHandler):
     def _write(self, fd, pointer, size):
         if size > 16 * 1024 * 1024:
             raise ExecutionError("VFS write budget")
+        record = self.fds.get(fd)
+        if record is not None and record["flags"] & O_PATH:
+            return self.error(9)
         if fd in (1, 2):
             self.m.read(pointer, size)
             self.m.event("target-output", fd=fd, bytes=size)  # No secret payloads in default logs.
             return size
-        if fd not in self.fds:
+        if record is None:
             return self.error(9)
-        record = self.fds[fd]
         if record.get("socket"):
             if not record.get("logd"):
                 return self.error(89)
@@ -1848,7 +1873,7 @@ class Android(SyscallHandler):
             return self._yield_thread(m)
         if number == 29:  # ioctl
             record = self.fds.get(args[0])
-            if not record:
+            if not record or record.get("flags", 0) & O_PATH:
                 return -9
             area = record.get("file", {}).get("ashmem")
             if area is None:
@@ -1977,10 +2002,9 @@ class Android(SyscallHandler):
             return self.pid if number == 172 else self._active_tid
         if number == 32:  # AArch64 flock: uncontended single-process advisory lock.
             fd, operation = args[0], args[1]
-            if fd not in self.fds:
+            if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
                 return -9
-            base, flags = operation & 3, operation & ~3
-            if base not in (1, 2) and operation != 8 or flags & ~4:
+            if (operation & ~4) not in (1, 2, 8):  # LOCK_SH / LOCK_EX / LOCK_UN plus optional LOCK_NB.
                 return -22
             m.substitute("flock", fd=fd, operation=operation, result=0)
             return 0
@@ -2062,7 +2086,7 @@ class Android(SyscallHandler):
             fd, length = args[0], args[1]
             if length >= 1 << 63:
                 length -= 1 << 64
-            if fd not in self.fds:
+            if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
                 return -9
             record = self.fds[fd]
             if record.get("directory"):
@@ -2100,7 +2124,7 @@ class Android(SyscallHandler):
         if number == 62:  # AArch64 lseek.
             fd, offset, whence = args[:3]
             record = self.fds.get(fd)
-            if record is None:
+            if record is None or record["flags"] & O_PATH:
                 return -9
             if "pipe" in record:
                 return -29  # ESPIPE
@@ -2127,7 +2151,7 @@ class Android(SyscallHandler):
         if number == 67:  # pread64 leaves the open description offset unchanged
             fd, pointer, size, offset = args[:4]
             entry = self.fds.get(fd)
-            if not entry or entry["flags"] & 3 == 1:
+            if not entry or entry["flags"] & O_PATH or entry["flags"] & 3 == 1:
                 return -9
             if "pipe" in entry or "file" not in entry:
                 return -29
@@ -2142,7 +2166,7 @@ class Android(SyscallHandler):
             fd, iov, count = args[:3]
             record = self.fds.get(fd, {})
             channel = LOG_DEVICES.get(record.get("file", {}).get("device"))
-            if fd not in (1, 2) and not record.get("logd") and channel is None:
+            if record.get("flags", 0) & O_PATH or (fd not in (1, 2) and not record.get("logd") and channel is None):
                 return -9
             if count > 1024:
                 raise ExecutionError("writev iovec budget")
@@ -2207,7 +2231,13 @@ class Android(SyscallHandler):
                 self.fd_flags[fd] = args[2]
                 return 0
             if command == 3:  # F_GETFL
+                if record["flags"] & O_PATH:
+                    return record["flags"] & (O_PATH | 0x4000 | 0x20000)
                 return record["flags"] & (3 | 0x400 | 0x800)
+            if command in (0, 1030):  # F_DUPFD / F_DUPFD_CLOEXEC.
+                return self._duplicate(fd, args[2], cloexec=command == 1030)
+            if record["flags"] & O_PATH:
+                return -9
             if command == 4:  # F_SETFL
                 if args[2] & ~(0x400 | 0x800):
                     return -22
@@ -2216,8 +2246,6 @@ class Android(SyscallHandler):
             if command in (6, 7):  # F_SETLK / F_SETLKW.
                 m.substitute("fcntl-lock", fd=fd, command=command, result=0)
                 return 0
-            if command in (0, 1030):  # F_DUPFD / F_DUPFD_CLOEXEC.
-                return self._duplicate(fd, args[2], cloexec=command == 1030)
             raise Unsupported(f"fcntl command {command:#x} not modeled")
         if number == 132:  # AArch64 sigaltstack: record requested stack metadata only.
             current = m.read(args[0], 24) if args[0] else self.altstack

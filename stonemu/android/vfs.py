@@ -8,6 +8,9 @@ from ..interfaces import VFSProvider
 from ..io import integer
 
 
+O_PATH = 0x200000
+
+
 class MemoryVFS(VFSProvider):
     def __init__(self, *, now=0):
         self.now = now

@@ -152,6 +152,40 @@ class PlatformIOTests(unittest.TestCase):
             self.assertEqual(m.call(libc.address("fstatfs"), [-1, out]), MASK64)
             self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 9)
 
+    def test_guest_path_descriptor_supports_metadata_and_duplication(self):
+        m = self.m
+        svc = 0x100000
+        m.map(svc, 4096, 5, "svc")
+        m.write(svc, bytes.fromhex("010000d4c0035fd6"), force=True)
+
+        def call(number, *args):
+            return m.call(svc, args, registers={UC_ARM64_REG_X8: number})
+
+        path = m.alloc(b"/system/build.prop\0")
+        fd = call(56, -100, path, 0x280242)  # O_PATH | O_CLOEXEC; ignore O_RDWR/O_CREAT/O_TRUNC
+        self.assertLess(fd, 100)
+        self.assertEqual(call(25, fd, 1), 1)
+        self.assertEqual(call(25, fd, 3), 0x200000)
+        self.assertEqual(call(80, fd, self.buf), 0)
+        self.assertGreater(m.rq(self.buf + 48), 0)
+        self.assertEqual(call(44, fd, self.buf), 0)
+        self.assertEqual(call(63, fd, self.buf, 1), (-9) & MASK64)
+        self.assertEqual(call(222, 0, 4096, 1, 2, fd, 0), (-9) & MASK64)
+        dup = call(23, fd)
+        self.assertLess(dup, 100)
+        self.assertEqual(call(25, dup, 1), 0)
+        self.assertEqual(call(57, fd), 0)
+        self.assertEqual(call(80, dup, self.buf), 0)
+        self.assertEqual(call(32, dup, 8), (-9) & MASK64)
+        regular = call(56, -100, path, 0)
+        self.assertLess(regular, 100)
+        self.assertEqual(call(32, regular, 2), 0)
+        self.assertEqual(call(32, regular, 8), 0)
+        fd = call(56, -100, m.alloc(b"/proc/self\0"), 0x220000)
+        self.assertLess(fd, 100)
+        self.assertEqual(call(80, fd, self.buf), 0)
+        self.assertEqual(int.from_bytes(m.read(self.buf + 16, 4), "little") & 0o170000, 0o120000)
+
     def test_generated_resource_protection(self):
         path = self.m.alloc(b"/system/build.prop\0")
         self.assertEqual(self.raw(48, -100, path, 2, 0), -13)
