@@ -1,6 +1,7 @@
 # Java/JNI 声明式边界
 
-StonEMU 不执行 DEX/ART 字节码，也不把 App 的 Java 方法硬编码进核心。JNI 基础表模型在
+普通 SO 工作区通过显式 Java 模型提供 JNI 行为。`art-probe` 使用独立的 Android 13 ART 工作区和客体 JNI 表。
+此文说明普通 SO 工作区的接口。JNI 基础表模型在
 `android/jni.py`，具体构建用到的 Java 类、命名对象和方法返回值由工作区的外部 JSON
 （`--java-model`）声明，并在 `init` 时复制到工作区、按 SHA256 校验。未知方法、未知
 对象或非法参数都会停止，不会返回猜测的零值/null。

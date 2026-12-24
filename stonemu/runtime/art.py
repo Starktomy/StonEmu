@@ -15,6 +15,7 @@ from ..io import checked_bytes, child_path, digest, integer, parse_json, read_by
 
 ART_ROOT = "/apex/com.android.art"
 ART_ELF = ART_ROOT + "/lib64/libart.so"
+FRAMEWORK_RUNTIME = "libandroid_runtime.so"
 LINKER_CONFIG = "/linkerconfig/ld.config.txt"
 ROOTS = ("ANDROID_ART_ROOT", "ANDROID_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT")
 CLASSPATHS = ("BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH")
@@ -293,13 +294,15 @@ class ArtLibraries:
 
 
 def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_INSTRUCTIONS,
-          vm_options=None, environment=None, entry=None, expected=None):
+          vm_options=None, environment=None, entry=None, expected=None, framework=False):
     from ..batch import timer_period
     from ..workspace import Workspace
 
     work = Workspace(directory)
     if work.art is None:
         raise ArtifactError("art-probe requires a workspace created by art-init")
+    if framework and (query_only or FRAMEWORK_RUNTIME not in work.art.libraries):
+        raise ArtifactError("Framework initialization needs VM creation and a pinned " + FRAMEWORK_RUNTIME)
     if entry is not None:
         if query_only or not work.packages or not work.packages.dex_paths():
             raise ArtifactError("ART entry execution requires a prepared APK workspace")
@@ -358,6 +361,8 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                 raise ExecutionError("ART VM query returned an unexpected result")
             if not query_only:
                 jni = _create_and_check_vm(machine, image, call, result, vm_options)
+                if framework:
+                    _prepare_framework(machine, loader, jni, call, result)
                 if entry is not None:
                     _run_entry(machine, jni, entry, expected, result)
             result["ok"] = True
@@ -403,6 +408,34 @@ def _create_and_check_vm(machine, image, call, result, vm_options):
         raise ExecutionError("ART could not resolve java/lang/String without an exception")
     result["string_class"] = hex(string)
     return jni
+
+
+def _prepare_framework(machine, loader, jni, call, result):
+    framework = result["framework"] = {"library": FRAMEWORK_RUNTIME, "main_looper_prepared": False}
+    if FRAMEWORK_RUNTIME not in loader.images:
+        address, _ = loader.resolve("dlopen")
+        path = machine.alloc(FRAMEWORK_RUNTIME.encode() + b"\0")
+        if address is None or not call("dlopen(" + FRAMEWORK_RUNTIME + ")", address, (path, 2)):
+            raise ExecutionError("ART could not load " + FRAMEWORK_RUNTIME)
+    image = loader.images[FRAMEWORK_RUNTIME]
+    _check_jni(jni, jni("PushLocalFrame", 200) & 0xFFFFFFFF == 0, "allocate framework JNI local frame", result)
+    status = call("registerFrameworkNatives", image.address("registerFrameworkNatives"), (int(result["jni_env"], 16),))
+    framework["registration_status"], = struct.unpack("<i", struct.pack("<I", status & 0xFFFFFFFF))
+    _check_jni(jni, not framework["registration_status"], "register Android Framework natives", result)
+    jni("PopLocalFrame", 0)
+
+    looper = jni("FindClass", machine.alloc(b"android/os/Looper\0"))
+    _check_jni(jni, looper, "find android.os.Looper", result)
+    prepare = jni("GetStaticMethodID", looper, machine.alloc(b"prepareMainLooper\0"), machine.alloc(b"()V\0"))
+    _check_jni(jni, prepare, "resolve Looper.prepareMainLooper", result)
+    jni("CallStaticVoidMethodA", looper, prepare, 0)
+    _check_jni(jni, True, "prepare the Android main Looper", result)
+    get = jni("GetStaticMethodID", looper, machine.alloc(b"getMainLooper\0"),
+              machine.alloc(b"()Landroid/os/Looper;\0"))
+    _check_jni(jni, get, "resolve Looper.getMainLooper", result)
+    main_looper = jni("CallStaticObjectMethodA", looper, get, 0)
+    _check_jni(jni, main_looper, "get the Android main Looper", result)
+    framework["main_looper_prepared"] = True
 
 
 def _run_entry(machine, jni, entry, expected, result):

@@ -129,8 +129,8 @@ py -3.10 -m stonemu init workspace/example --apk base.apk --library libexample.s
 py -3.10 -m stonemu boot workspace/example --report reports/example.json
 ```
 
-- 显式提供基础包和各分包。虚拟路径是 `/data/app/<package-name>/base.apk` 和同目录下的分包原文件名。
-  默认名称为 `stonemu`。不解析包管理器的安装记录，也不执行 DEX 或校验应用签名。
+- 普通 SO 工作区显式提供基础包和各分包。虚拟路径是 `/data/app/<package-name>/base.apk` 和同目录下的分包原文件名。
+  默认名称为 `stonemu`。DEX 执行使用独立的 [ART 工作区](../../README.md#验证真实-art)。
 - 工作区按 SHA256 固定输入。APK 最多 32 个，合计最多 512 MiB。读取基础包二进制清单的包名、版本、SDK 与应用元数据，并访问 `lib/arm64-v8a/` 与
   `assets/` 的选中条目，支持 ZIP 存储和 Deflate。重复库名报错，同路径资源后指定的分包优先。
   单库上限 128 MiB，单个资源上限 16 MiB，打开资源的总上限 64 MiB。

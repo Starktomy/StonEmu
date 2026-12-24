@@ -66,6 +66,7 @@ def parser():
     art_probe.add_argument("--instructions", type=int, default=ART_INSTRUCTIONS)
     art_probe.add_argument("--report", type=Path)
     art_probe.add_argument("--environment", type=Path, help="override ART workspace environment fields")
+    art_probe.add_argument("--framework", action="store_true", help="register guest Framework natives and prepare the main Looper")
     art_probe.add_argument("--entry", help="execute an APK's static ()I method, for example demo.Main#run")
     art_probe.add_argument("--expect", type=int, help="expected signed integer from the APK entry")
     art_probe.add_argument("--quiet", action="store_true", help="print a summary when writing a report")
@@ -461,10 +462,10 @@ def main(argv=None):
             result = probe(args.workspace, query_only=args.query_only, timeout=args.timeout,
                            instructions=args.instructions, vm_options=args.vm_option,
                            environment=load_json(args.environment) if args.environment else None,
-                           entry=args.entry, expected=args.expect)
+                           entry=args.entry, expected=args.expect, framework=args.framework)
             if args.report is not None and args.quiet:
                 write_json(args.report, result)
-                emit({key: result[key] for key in ("ok", "stage", "vm_created", "entry", "error") if key in result})
+                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "entry", "error") if key in result})
             else:
                 emit(result, args.report)
             return 0 if result["ok"] else 1

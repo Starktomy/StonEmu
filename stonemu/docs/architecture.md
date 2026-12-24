@@ -53,18 +53,20 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `reversing.py` | 通用 ELF/AArch64 逆向：字符串、原生反汇编、xref、wildcard 扫描、构建差分、报告摘要 |
 | `runtime/__init__.py` | Android 资源清单、文件校验、ELF 身份检查和库路径查询 |
 | `runtime/platform.py` | 按 SONAME 解析依赖，保存并重放平台配置，合并运行环境和挂载 SDK 文件 |
+| `runtime/collect_art.py`、`runtime/art.py` | 采集并导入 Android 13 ARM64 平台，在真实 ART 中执行 APK 入口和初始化 Framework |
+| `kernel/tasks.py`、`kernel/eventpoll.py` | 客体线程上下文、futex、信号等待及 Looper 使用的 eventfd 和 epoll |
 | `resources/android/sdk33/` | API 33 的 `lib64/`、`system/build.prop`、`platform.json` 与 `manifest.json` |
 | `verify.py` | 通用离线自检与外部回归插件加载 |
 
-## 四条运行路径
+## 运行路径
 
-1. **冷启动诊断**：装载/重定位 → 构造函数 → 可选 JNI_OnLoad。缺依赖就报告。
-   不运行 ART，尚未模拟完整应用框架、文件系统、信号处理和抢占式调度。
-2. **快照函数探针**：相同哈希/基址的 ELF → 明确映射的快照 → 从已知 native 入口调用。
+1. **冷启动诊断**　普通 SO 工作区装载 ELF 并执行重定位、构造函数和可选的 `JNI_OnLoad`。执行报告包含缺失的依赖。
+2. **离线 ART**　使用采集的 API 33 平台创建 VM，初始化 Framework，并通过客体 JNI 表执行 APK 静态入口。
+3. **快照函数探针**：相同哈希/基址的 ELF → 明确映射的快照 → 从已知 native 入口调用。
    不是任意线程寄存器/Android 进程的透明恢复。
-3. **expanded VM 探针**：目标 ELF → 该构建 handler 表与约定 → runtime dump → 原始
+4. **expanded VM 探针**：目标 ELF → 该构建 handler 表与约定 → runtime dump → 原始
    handler 执行。未知 helper、间接边界、opcode 均停止。
-4. **JNI 边界调用**：构造函数/JNI_OnLoad → 按声明式计划调用已注册 native。参数按签名
+5. **JNI 边界调用**：构造函数/JNI_OnLoad → 按声明式计划调用已注册 native。参数按签名
    编码为 Java 字符串/命名对象/包装类型/Object 数组等；返回对象与 pending exception
    按类/字段汇总。`Jni.call_native` 是同一能力的 Python API，CLI 为 `jni-call`。
 

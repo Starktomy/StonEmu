@@ -160,6 +160,11 @@ namespace.vendor_only.visible = true
         with self.assertRaisesRegex(ArtifactError, "invalid Android public"):
             _preload_names("/system/lib64/other.so")
 
+    def test_framework_probe_requires_pinned_framework_runtime(self):
+        prepare(self.work, self.bundle)
+        with self.assertRaisesRegex(ArtifactError, "pinned libandroid_runtime.so"):
+            probe(self.work, framework=True)
+
     def test_apk_workspace_provides_pinned_code_without_a_primary_app_so(self):
         base = self.root / "input.apk"
         split = self.root / "feature.apk"

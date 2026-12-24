@@ -21,7 +21,12 @@ I18N = "/apex/com.android.i18n"
 TZDATA = "/apex/com.android.tzdata"
 PROPERTIES = (
     "ro.build.id", "ro.build.version.sdk", "ro.build.version.release", "ro.build.fingerprint",
-    "ro.product.cpu.abi", "ro.product.cpu.abilist64", "ro.zygote", "ro.debuggable", "ro.config.low_ram",
+    "ro.build.version.codename", "ro.build.version.all_codenames", "ro.build.version.known_codenames",
+    "ro.build.version.incremental", "ro.build.version.release_or_codename",
+    "ro.build.version.release_or_preview_display", "ro.build.version.preview_sdk",
+    "ro.build.version.preview_sdk_fingerprint", "ro.build.version.security_patch", "ro.product.first_api_level",
+    "ro.product.cpu.abi", "ro.product.cpu.abilist", "ro.product.cpu.abilist32", "ro.product.cpu.abilist64",
+    "ro.zygote", "ro.debuggable", "ro.config.low_ram",
     "debug.atrace.tags.enableflags", "dalvik.vm.heapstartsize", "dalvik.vm.heapgrowthlimit",
     "dalvik.vm.heapsize", "dalvik.vm.heaptargetutilization", "dalvik.vm.heapminfree", "dalvik.vm.heapmaxfree",
 )

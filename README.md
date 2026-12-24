@@ -96,7 +96,7 @@ py -3.10 -m stonemu art-probe workspace/art --report reports/art-create.json --q
 `JNI_CreateJavaVM`，成功后通过 ART 返回的 JNI 函数表查找 `java/lang/String`。
 报告记录首次失败的阶段、客体日志、加载的镜像和系统调用。每次运行请使用新的报告路径。
 
-可以给 `art-init` 提供 APK 及可选分包。ART 从 APK 的 DEX 查找指定的静态 `()I` 方法。
+可以给 `art-init` 提供 APK 及可选分包。ART 从 APK 的 DEX 查找指定的静态 `()I` 方法，支持在应用类加载器中通过 `System.loadLibrary` 加载随包提供的 ARM64 库，并通过真实 JNI 函数表回调 Java。
 
 ```powershell
 py -3.10 -m stonemu art-init workspace/app-art --bundle reports/art-api33 --apk example.apk
@@ -104,7 +104,7 @@ py -3.10 -m stonemu art-probe workspace/app-art --entry 'com.example.Entry#run' 
   --report reports/app-art.json --quiet
 ```
 
-这个入口适合无界面业务方法及 DEX 回归。它接受 Java 方法返回值作为验收条件，Android 应用生命周期仍待接入。
+`art-probe --framework` 还会调用设备版 `libandroid_runtime.so` 注册 Framework 原生方法，并准备真实的主 Looper。报告中的 `framework` 记录注册结果。
 
 ## 调用函数
 
@@ -206,7 +206,7 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
 
 默认采用严格模式。遇到未建模的系统调用、实际执行到的未解析函数或缺失的 Java 行为时会停止。环境文件可设置 `"mode": "compat"` 启用有限回退，报告会记录替代行为。默认情况下，超过 `max_events` 的事件只按类型计入 `events_overflow`。显式指定 `call(event_budget=...)` 时，超过调用预算或全局上限都会停止。详见[架构与执行限制](stonemu/docs/architecture.md)。
 
-StonEMU 默认串行执行客体线程。每个工作线程都有独立栈、TLS 和 JNIEnv。`sched_yield` 可调度一个就绪任务，`pthread_join` 和 `pthread_detach` 会执行尚未完成的入口并回收资源。Java 行为由平台和应用模型提供，当前不执行 ART/DEX。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
+普通 SO 工作区默认串行执行客体线程。每个工作线程都有独立栈、TLS 和 JNIEnv。`sched_yield` 可调度一个就绪任务，`pthread_join` 和 `pthread_detach` 会执行尚未完成的入口并回收资源。ART 工作区使用自己的客体线程调度器和真实 JNI 表。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
 
 ## 分析工具与扩展
 
