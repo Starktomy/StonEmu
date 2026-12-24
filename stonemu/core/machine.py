@@ -387,7 +387,7 @@ class Machine:
                 self._clear_pages(address, size)
             self._restore_mapped_spans(saved)
             raise
-        if item["backing"] != "anonymous" or backing != "anonymous":
+        if item["backing"] != "anonymous" or backing != "anonymous" or item.get("wipe_on_fork"):
             self._release_reservation(address, size)
             self.reservations.append(dict(address=address, size=size, label=label, backing=backing, max_prot=max_prot))
             self._reservation_index = None

@@ -5,7 +5,7 @@ from unicorn.arm64_const import UC_ARM64_REG_X8
 
 from stonemu.android import ashmem
 from stonemu.android.runtime import Android
-from stonemu.core.machine import Machine, PAGE
+from stonemu.core.machine import MASK64, Machine, PAGE
 from stonemu.core.loader import Loader
 from stonemu.snapshot import RuntimeCheckpoint
 from stonemu.errors import ExecutionError
@@ -313,6 +313,42 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(m.rq(base), 0)
         self.assertEqual(self.raw(215, tagged, 1), 0)
         self.assertIsNone(m._reservation(base, PAGE))
+
+    def test_madvise_validates_the_guest_int_before_the_range(self):
+        m = self.m
+        entry = 0x100000
+        m.map(entry, PAGE, 5, "madvise-svc")
+        m.write(entry, bytes.fromhex("010000d4c0035fd6"), force=True)
+        address = m.mmap_anonymous(PAGE, 3)
+        registers = {UC_ARM64_REG_X8: 233}
+        for args in ((address, PAGE, -1), (address, PAGE, 0xFFFFFFFF), (0, 0, 7)):
+            self.assertEqual(m.call(entry, args, registers=registers), (-22) & MASK64)
+        self.assertEqual(m.call(entry, (address, PAGE, 0x100000001), registers=registers), 0)
+
+    def test_madvise_wipe_on_fork_follows_anonymous_mapping_lifetime(self):
+        m = self.m
+        entry = 0x100000
+        m.map(entry, PAGE, 5, "madvise-svc")
+        m.write(entry, bytes.fromhex("010000d4c0035fd6"), force=True)
+
+        def syscall(number, *args):
+            return m.call(entry, args, registers={UC_ARM64_REG_X8: number})
+
+        base = syscall(222, 0, 3 * PAGE, 3, 0x22, -1, 0)
+        middle = base + PAGE
+        m.wq(middle, 19)
+        self.assertEqual(syscall(233, middle, PAGE, 18), 0)
+        self.assertEqual(m.rq(middle), 19)
+        self.assertTrue(m._reservation(middle, PAGE)["wipe_on_fork"])
+        self.assertFalse(m._reservation(base, PAGE).get("wipe_on_fork"))
+        moved = syscall(216, middle, PAGE, 2 * PAGE, 1, 0)
+        self.assertTrue(m._reservation(moved, 2 * PAGE)["wipe_on_fork"])
+        self.assertEqual(m.rq(moved), 19)
+        self.assertEqual(syscall(222, moved, PAGE, 3, 0x32, -1, 0), moved)
+        self.assertFalse(m._reservation(moved, PAGE).get("wipe_on_fork"))
+        self.assertTrue(m._reservation(moved + PAGE, PAGE)["wipe_on_fork"])
+        self.assertEqual(syscall(233, moved + PAGE, PAGE, 19), 0)
+        self.assertFalse(m._reservation(moved + PAGE, PAGE)["wipe_on_fork"])
 
     def test_tight_layout_reuses_holes_without_releasing_non_guest_mappings(self):
         m = self.m

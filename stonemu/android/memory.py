@@ -10,6 +10,8 @@ MREMAP_FIXED = 2
 MREMAP_DONTUNMAP = 4
 MAX_LENGTH = 1 << 40
 ADDRESS_MASK = (1 << 56) - 1
+# Linux 5.15 UAPI values, including advice which depends on kernel configuration.
+MADVISE_VALUES = frozenset((*range(5), *range(8, 24), 100, 101))
 
 
 def _page_size(length):
@@ -329,7 +331,8 @@ def msync(android, address, length, flags, *_):
 def madvise(android, address, length, advice, *_):
     m = android.m
     address &= ADDRESS_MASK
-    if address % PAGE or length > MAX_LENGTH:
+    advice &= 0xFFFFFFFF
+    if advice not in MADVISE_VALUES or address % PAGE or length > MAX_LENGTH:
         return -22
     if not length:
         return 0
@@ -346,6 +349,17 @@ def madvise(android, address, length, advice, *_):
         m.substitute("madvise-free-retained", address=hex(address), length=hex(size))
     elif advice in (0, 1, 2, 3):  # NORMAL, RANDOM, SEQUENTIAL, WILLNEED
         m.substitute("madvise-hint", advice=advice, address=hex(address), length=hex(size))
+    elif advice in (18, 19):  # MADV_WIPEONFORK and MADV_KEEPONFORK
+        wipe = advice == 18
+        if wipe and item["backing"] != "anonymous":
+            return -22
+        if wipe != item.get("wipe_on_fork", False):
+            if address != item["address"] or size != item["size"]:
+                m._release_reservation(address, size)
+                item = dict(item, address=address, size=size)
+                m.reservations.append(item)
+            item["wipe_on_fork"] = wipe
+        m.substitute("madvise-wipe-on-fork", address=hex(address), length=hex(size), enabled=wipe)
     else:
         raise Unsupported(f"madvise advice {advice} not modeled")
     return 0
