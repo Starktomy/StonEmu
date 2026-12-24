@@ -5,6 +5,7 @@ objects or returning successful zeroes. Table indices follow jni.h, not target o
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import struct
 
@@ -137,6 +138,11 @@ class Jni(JavaBridge):
         self.stack_trace_spec = dict(DEFAULT_STACK_TRACE)
         self.stack_trace = None
         self.pending_exception = 0
+        self.dispatch_listeners = []
+        self.main_thread = None
+        self.envs = set()
+        self.thread_env_stack = []
+        self.explicit_methods = set()
         self.table = machine.alloc(233 * 8)
         self.env = machine.alloc(struct.pack("<Q", self.table))
         self.vm_table = machine.alloc(8 * 8)
@@ -146,16 +152,50 @@ class Jni(JavaBridge):
         self._standard_methods()
 
     def _install_tables(self, machine):
-        def install(table, first, names, prefix, dispatch, provenance):
-            entries = [(prefix + name, lambda m, name=name: dispatch(name)) for name in names]
-            addresses = machine.stub_table(entries, provenance=provenance)
-            machine.write(table + first * 8, struct.pack(f"<{len(entries)}Q", *addresses))
+        entries = [("JNI." + INVERSE.get(i, f"unmodeled-slot-{i}"),
+                    lambda m, name=INVERSE.get(i, f"unmodeled-slot-{i}"): self.dispatch(name))
+                   for i in range(4, 233)]
+        addresses = machine.stub_table(entries, provenance="JNI 1.6 table model")
+        machine.write(self.table + 4 * 8, struct.pack(f"<{len(entries)}Q", *addresses))
+        vm_names = ["DestroyJavaVM", "AttachCurrentThread", "DetachCurrentThread",
+                    "GetEnv", "AttachCurrentThreadAsDaemon"]
+        vm_entries = [("JavaVM." + name, lambda m, name=name: self.vm_call(name))
+                      for name in vm_names]
+        addresses = machine.stub_table(vm_entries, provenance="JavaVM invocation ABI")
+        machine.write(self.vm_table + 3 * 8, struct.pack(f"<{len(addresses)}Q", *addresses))
+        self.envs.add(self.env)
 
-        install(self.table, 4, [INVERSE.get(i, f"unmodeled-slot-{i}") for i in range(4, 233)],
-                "JNI.", self.dispatch, "JNI 1.6 table model")
-        install(self.vm_table, 3, ["DestroyJavaVM", "AttachCurrentThread", "DetachCurrentThread",
-                                  "GetEnv", "AttachCurrentThreadAsDaemon"],
-                "JavaVM.", self.vm_call, "JavaVM invocation ABI")
+    def add_dispatch_listener(self, callback):
+        """Observe every dynamic JNI table dispatch with the current registers intact."""
+        if not callable(callback):
+            raise ArtifactError("JNI dispatch listener must be callable")
+        if callback not in self.dispatch_listeners:
+            self.dispatch_listeners.append(callback)
+        return callback
+
+    def remove_dispatch_listener(self, callback):
+        if callback in self.dispatch_listeners:
+            self.dispatch_listeners.remove(callback)
+
+    def clear_exception(self):
+        previous = self.pending_exception
+        self.pending_exception = 0
+        return previous
+
+    @contextmanager
+    def exception_scope(self):
+        """Save/restore pending_exception around independent boundary calls."""
+        saved = self.pending_exception
+        try:
+            yield self
+        finally:
+            self.pending_exception = saved
+
+    def new_env_cell(self):
+        """Allocate an independent JNIEnv pointer cell sharing the JNI function table."""
+        cell = self.m.alloc(struct.pack("<Q", self.table))
+        self.envs.add(cell)
+        return cell
 
     def object(self, class_name, value=None, *, model=None):
         handle = self.m.alloc(16)
@@ -297,6 +337,7 @@ class Jni(JavaBridge):
             self.known_classes.update(parents)
         self.static_fields = {}
         self.static_descriptors = {}
+        self.explicit_methods = set()
         for item in document.get("static_fields", []):
             self.static_descriptors[(item["class"], item["name"])] = item["signature"]
             self.static_fields[(item["class"], item["name"])] = self._decode_model_value(item["value"])
@@ -328,6 +369,7 @@ class Jni(JavaBridge):
                     return self._compat_default(result_descriptor)
                 raise ExecutionError("Java model method has no matching condition: " + repr(key))
             self.register(key[0], key[1], key[2], handler, static=key[3])
+            self.explicit_methods.add(key)
         self.model_meta = {"source": document["source"], "objects": len(self.object_specs),
                            "methods": len(document.get("methods", [])),
                            "class_hierarchy": len(self.class_hierarchy)}
@@ -528,22 +570,26 @@ class Jni(JavaBridge):
         values[key] = args[1]
         return old
 
+    def current_env(self):
+        return self.thread_env_stack[-1] if self.thread_env_stack else self.env
+
     def vm_call(self, name):
         m = self.m
         if m.reg(0) != self.vm:
             raise ExecutionError("JavaVM pointer does not match this harness")
         m.substitute("JavaVM", method=name)
+        attached = self.single_thread or bool(self.thread_env_stack)
         if name == "GetEnv":
             version = m.reg(2)
             if version not in (0x10001, 0x10002, 0x10004, 0x10006):
                 m.wq(m.reg(1), 0)
                 return -3
-            m.wq(m.reg(1), self.env)
+            m.wq(m.reg(1), self.current_env())
             return 0
-        if name in ("AttachCurrentThread", "AttachCurrentThreadAsDaemon") and self.single_thread:
-            m.wq(m.reg(1), self.env)
+        if name in ("AttachCurrentThread", "AttachCurrentThreadAsDaemon") and attached:
+            m.wq(m.reg(1), self.current_env())
             return 0
-        if name == "DetachCurrentThread" and self.single_thread:
+        if name == "DetachCurrentThread" and attached:
             return 0
         raise Unsupported("JavaVM lifecycle not modeled: " + name)
 
@@ -574,7 +620,9 @@ class Jni(JavaBridge):
     def dispatch(self, name):
         m = self.m
         m.substitute("JNI", method=name)
-        if m.reg(0) != self.env:
+        for listener in tuple(self.dispatch_listeners):
+            listener(self, name)
+        if m.reg(0) not in self.envs or (self.thread_env_stack and m.reg(0) != self.current_env()):
             raise ExecutionError("JNIEnv pointer does not match this harness")
         if name == "GetVersion":
             return 0x10006
@@ -970,6 +1018,20 @@ class Jni(JavaBridge):
             if depth >= 4:
                 raise ArtifactError("Java array argument nesting limit")
             return self.object_array([self._encode_reference(item, depth + 1) for item in payload])
+        if tag == "bytes":
+            if (not isinstance(payload, str) or len(payload) > 2 * 1024 * 1024 or len(payload) % 2):
+                raise ArtifactError("bytes argument needs bounded even-length hex")
+            try:
+                raw = bytes.fromhex(payload)
+            except ValueError as error:
+                raise ArtifactError("bytes argument needs valid hex") from error
+            if len(raw) * 2 != len(payload):
+                raise ArtifactError("bytes argument needs contiguous hex")
+            if len(raw) > 1024 * 1024:
+                raise ArtifactError("bytes argument exceeds 1 MiB")
+            handle = self.object("[B", bytearray(raw))
+            self.objects[handle]["width"] = 1
+            return handle
         raise ArtifactError("unknown Java reference argument tag: " + str(tag))
 
     def _json_float(self, value):

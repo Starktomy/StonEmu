@@ -1545,6 +1545,12 @@ class NativeCallTests(unittest.TestCase):
             with self.subTest(spec=str(spec)[:40]), self.assertRaises((ArtifactError, ExecutionError)):
                 jni.encode_argument("Ljava/lang/Object;", spec)
         self.assertEqual(jni.call_native("test/Native", "id", "(I)I", [41])["return_value"], 41)
+        raw_native = self.m.stub("test.native.bytes", lambda m: m.reg(2), provenance="synthetic bytes arg")
+        jni.natives[("test/Native", "bytes", "([B)[B")] = raw_native
+        bytes_result = jni.call_native("test/Native", "bytes", "([B)[B", [{"bytes": "00ff10"}])
+        self.assertEqual(jni.objects[jni.encode_argument("[B", {"bytes": "00ff10"})]["value"], bytearray(b"\x00\xff\x10"))
+        self.assertEqual(bytes_result["arguments"][0], bytes_result["return_value"])
+        self.assertEqual(bytes_result["return_value"]["class"], "[B")
 
     def test_external_entropy_stream_boundaries(self):
         m = Machine()
@@ -1635,3 +1641,104 @@ class NativeCallTests(unittest.TestCase):
         self.assertEqual(m.call(random), 7)
         self.assertEqual(m.substitutions[-1]["kind"], "entropy-stream")
         self.assertEqual(m.substitutions[-1]["value"], "0x7")
+
+    def test_dispatch_listener_dynamic_wrapper_env_cell_and_exception_scope(self):
+        m, jni = self.m, self.jni
+        seen = []
+        listener = jni.add_dispatch_listener(lambda instance, name: seen.append((instance is jni, name)))
+        original = jni.dispatch
+        calls = []
+
+        def wrapped(name):
+            calls.append(name)
+            return original(name)
+
+        jni.dispatch = wrapped
+        stub = m.rq(jni.table + 4 * 8)  # GetVersion slot
+        self.assertEqual(m.call(stub, registers={a.UC_ARM64_REG_X0: jni.env}), 0x10006)
+        self.assertEqual(calls, ["GetVersion"])
+        self.assertEqual(seen, [(True, "GetVersion")])
+        jni.remove_dispatch_listener(listener)
+        jni.dispatch = original
+        cell = jni.new_env_cell()
+        self.assertNotEqual(cell, jni.env)
+        self.assertEqual(m.call(stub, registers={a.UC_ARM64_REG_X0: cell}), 0x10006)
+        with self.assertRaisesRegex(ExecutionError, "JNIEnv pointer"):
+            m.call(stub, registers={a.UC_ARM64_REG_X0: 0x1234})
+        handle = jni.object("java/lang/RuntimeException", value="x")
+        jni.pending_exception = handle
+        self.assertEqual(jni.clear_exception(), handle)
+        self.assertEqual(jni.pending_exception, 0)
+        jni.pending_exception = handle
+        with jni.exception_scope():
+            self.assertEqual(jni.clear_exception(), handle)
+            jni.pending_exception = 123
+        self.assertEqual(jni.pending_exception, handle)
+        with self.assertRaises(ArtifactError):
+            jni.add_dispatch_listener(None)
+
+    def test_deferred_thread_explicit_run_stack_tls_and_env(self):
+        m = Machine()
+        android = Android(m, {"single_thread": True})
+        jni = Jni(m, single_thread=True)
+        android.jni = jni
+        m.map(0x100000, PAGE, 5, "thread.fixture")
+        m.write(0x100000, bytes.fromhex("40d03bd5c0035fd6"), force=True)  # mrs x0,tpidr_el0; ret
+        out, retval = m.alloc(8), m.alloc(8)
+        self.assertEqual(m.call(android.resolve("pthread_create"), [out, 0, 0x100000, 0]), 0)
+        handle = m.rq(out)
+        main_tp = m.thread_pointer()
+        results = android.run_deferred_threads(m)
+        self.assertEqual(len(results), 1)
+        thread_tp = int(results[0]["return_value"], 16)
+        self.assertNotEqual(thread_tp, main_tp)
+        self.assertEqual(m.thread_pointer(), main_tp)
+        self.assertTrue(m.contains(thread_tp, 8))
+        events = [event for event in m.events if event["kind"] == "deferred-thread-run"]
+        self.assertEqual(events[-1]["trigger"], "explicit")
+        self.assertEqual(len([r for r in m.regions if r.label.startswith("deferred-thread.stack@")]), 1)
+        self.assertEqual(len([r for r in m.regions if r.label.startswith("deferred-thread.tls@")]), 1)
+        self.assertEqual(m.call(android.resolve("pthread_join"), [handle, retval]), 0)
+        self.assertFalse(m.contains(thread_tp, 8))
+        self.assertEqual(m.rq(retval), thread_tp)
+        self.assertEqual(m.call(android.resolve("pthread_join"), [handle, retval]), 3)
+
+    def test_deferred_thread_worker_sees_independent_env_and_restores_caller(self):
+        m = Machine()
+        android = Android(m, {"single_thread": True})
+        jni = Jni(m, single_thread=True)
+        android.jni = jni
+        main_tp = m.thread_pointer()
+        seen = {}
+
+        def worker(machine):
+            seen["tp"] = machine.thread_pointer()
+            seen["env"] = jni.current_env()
+            seen["stack"] = jni.thread_env_stack[-1] if jni.thread_env_stack else None
+            seen["tid"] = android._active_tid
+            seen["pid"] = android.pid
+            for number in (172, 178):
+                machine.set_reg(8, number)
+                seen[number] = android.syscall(machine)
+            return 77
+
+        start = m.stub("thread.worker", worker)
+        out, retval = m.alloc(8), m.alloc(8)
+        self.assertEqual(m.call(android.resolve("pthread_create"), [out, 0, start, 0]), 0)
+        handle = m.rq(out)
+        self.assertEqual(m.call(android.resolve("pthread_join"), [handle, retval]), 0)
+        self.assertEqual(m.rq(retval), 77)
+        self.assertNotEqual(seen["tp"], main_tp)
+        self.assertIsNotNone(seen["env"])
+        self.assertNotEqual(seen["env"], jni.env)
+        self.assertEqual(seen["env"], seen["stack"])
+        self.assertNotEqual(seen["tid"], seen["pid"])
+        self.assertEqual(seen[172], seen["pid"])
+        self.assertEqual(seen[178], seen["tid"])
+        self.assertEqual(m.thread_pointer(), main_tp)
+        self.assertEqual(jni.thread_env_stack, [])
+        self.assertNotIn(seen["env"], jni.envs)
+        for bad in ({"thread_stack_size": 100}, {"thread_stack_size": 8192},
+                    {"thread_timeout": 0}, {"thread_instructions": 0}):
+            with self.subTest(bad=bad), self.assertRaises(ArtifactError):
+                Android(Machine(), bad)

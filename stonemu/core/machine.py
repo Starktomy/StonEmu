@@ -56,6 +56,11 @@ class Machine:
         self.failure = None
         self.instructions = 0
         self.last_report = None
+        self.last_nested_report = None
+        self.nested_reports = deque(maxlen=64)
+        self.event_policy = {"mute_kinds": frozenset(), "aggregate_kinds": frozenset(),
+                             "mute_imports": frozenset(), "aggregate_imports": frozenset()}
+        self.event_aggregates = {}
         if self.trace:
             self.backend.hook_add(u.UC_HOOK_CODE, self._code)
         self.backend.hook_add(u.UC_HOOK_MEM_INVALID, self._invalid)
@@ -112,6 +117,26 @@ class Machine:
             raise ArtifactError("thread pid must fit the bionic signed cached-pid field")
         self.write(self.thread + 0x10, struct.pack("<I", pid))
         self.write(self.thread + 0x14, struct.pack("<I", pid))
+
+    def thread_pointer(self):
+        return self.backend.reg_read(a.UC_ARM64_REG_TPIDR_EL0)
+
+    def set_thread_pointer(self, value):
+        self.backend.reg_write(a.UC_ARM64_REG_TPIDR_EL0, int(value) & MASK64)
+
+    def allocate_thread_context(self, label="harness.thread-tls"):
+        """Allocate an independent bionic TLS/pthread block for a deferred thread."""
+        base = self.mmap_anonymous(self.tls_region_size, 3, label=label)
+        tls = base + 0x1000
+        dtv = tls + 0x7000
+        bionic_tls = tls + 0x40
+        thread = tls + 0x9000
+        self.write(tls - 8, struct.pack("<Q", bionic_tls))
+        self.write(tls, struct.pack("<Q", dtv))
+        self.write(tls + 8, struct.pack("<Q", thread))
+        self.write(tls + 0x28, struct.pack("<Q", 0xF123456789ABCDEF))
+        self.write(thread + 0x2F8, struct.pack("<Q", bionic_tls))
+        return {"base": base, "tls": tls, "dtv": dtv, "bionic_tls": bionic_tls, "thread": thread}
 
     def map(self, address, size, permissions, label, *, shared=None, offset=0):
         if (type(address) is not int or type(size) is not int or address < 0 or size <= 0 or
@@ -625,10 +650,50 @@ class Machine:
         data = self.allocations.pop(address)
         self.free_blocks.append((address, data))
 
+    @staticmethod
+    def _name_set(values, label):
+        if isinstance(values, str):
+            values = (values,)
+        if not isinstance(values, (tuple, list, set, frozenset)):
+            raise ArtifactError(label + " must be a collection of names")
+        values = tuple(values)
+        if len(values) > 256 or any(not isinstance(v, str) or not v or len(v) > 128 for v in values):
+            raise ArtifactError(label + " must be bounded nonempty strings")
+        return frozenset(values)
+
+    def configure_events(self, *, mute_kinds=(), aggregate_kinds=(), mute_imports=(), aggregate_imports=()):
+        """Optionally suppress/aggregate noisy events while keeping event_total accounting."""
+        self.event_policy = {
+            "mute_kinds": self._name_set(mute_kinds, "mute_kinds"),
+            "aggregate_kinds": self._name_set(aggregate_kinds, "aggregate_kinds"),
+            "mute_imports": self._name_set(mute_imports, "mute_imports"),
+            "aggregate_imports": self._name_set(aggregate_imports, "aggregate_imports"),
+        }
+        return dict(self.event_policy)
+
+    def _event_aggregate_key(self, kind, fields):
+        policy = self.event_policy
+        if kind == "import":
+            name = fields.get("name")
+            if name in policy["mute_imports"] or name in policy["aggregate_imports"]:
+                return "import:" + str(name)
+        if kind in policy["mute_kinds"] or kind in policy["aggregate_kinds"]:
+            return "event:" + kind
+        return None
+
+    def _event_aggregate_delta(self, start):
+        return {key: count - start.get(key, 0)
+                for key, count in self.event_aggregates.items()
+                if count != start.get(key, 0)}
+
     def event(self, kind, **fields):
-        if self._event_budget is not None and len(self.events) >= self._event_budget:
+        if self._event_budget is not None and self.event_total >= self._event_budget:
             raise ExecutionError("event budget exceeded")
         self.event_total += 1
+        aggregate = self._event_aggregate_key(kind, fields)
+        if aggregate is not None:
+            self.event_aggregates[aggregate] = self.event_aggregates.get(aggregate, 0) + 1
+            return False
         if len(self.events) >= self.max_events:
             self.event_overflow[kind] = self.event_overflow.get(kind, 0) + 1
             return False
@@ -639,6 +704,38 @@ class Machine:
         item = {"kind": kind, **fields}
         if self.event("substitution", model=kind, **fields):
             self.substitutions.append(item)
+
+    def add_hook(self, kind, callback, *, begin=1, end=0, flush=True):
+        """Register a backend hook and invalidate cached translations by default."""
+        if not callable(callback):
+            raise ArtifactError("hook callback must be callable")
+        handle = self.backend.hook_add(kind, callback, begin=begin, end=end)
+        if flush:
+            self.flush()
+        return handle
+
+    def add_code_hook(self, callback, *, begin=1, end=0, flush=True):
+        return self.add_hook(u.UC_HOOK_CODE, callback, begin=begin, end=end, flush=flush)
+
+    def remove_hook(self, handle, *, flush=True):
+        self.backend.hook_del(handle)
+        if flush:
+            self.flush()
+
+    def enable_trace(self, *, max_recent=4096):
+        """Enable instruction hooks/recent PCs on an existing machine with a larger ring."""
+        if type(max_recent) is not int or not 1 <= max_recent <= 1_000_000:
+            raise ArtifactError("max_recent must be a bounded positive integer")
+        self.recent = deque(self.recent, maxlen=max_recent)
+        if not self.trace:
+            self.trace = True
+            self.backend.hook_add(u.UC_HOOK_CODE, self._code)
+            self.flush()
+
+    def set_recent_capacity(self, max_recent):
+        if type(max_recent) is not int or not 1 <= max_recent <= 1_000_000:
+            raise ArtifactError("max_recent must be a bounded positive integer")
+        self.recent = deque(list(self.recent)[-max_recent:], maxlen=max_recent)
 
     def flush(self):
         if self._flush_depth and not self._running:
@@ -759,12 +856,16 @@ class Machine:
             raise ArtifactError("nested callback stack arguments are not writable memory")
         if stack_pointer is None or not self.contains(stack_pointer, 16, 2) or stack_pointer % 16:
             raise ArtifactError("nested callback stack pointer is not aligned writable memory")
+        if self._running:
+            return self._call_nested_isolated(address, placed, stack, stack_pointer, timeout,
+                                              max_instructions)
         saved = self.backend.context_save()
         old_failure, old_instructions = self.failure, self.instructions
         old_report = self.last_report
         event_start = len(self.events)
         substitution_start = len(self.substitutions)
         overflow_start = dict(self.event_overflow)
+        aggregate_start = dict(self.event_aggregates)
         try:
             for tag, index, value in placed:
                 if tag == "x":
@@ -802,10 +903,140 @@ class Machine:
                     kind: count - overflow_start.get(kind, 0)
                     for kind, count in self.event_overflow.items()
                     if count != overflow_start.get(kind, 0)}
+            aggregates = self._event_aggregate_delta(aggregate_start)
+            if aggregates:
+                report["event_aggregates"] = aggregates
         finally:
             self.backend.context_restore(saved)
             self.failure, self.instructions = old_failure, old_instructions
             self.last_report = old_report
+        self.last_nested_report = report
+        self.nested_reports.append(report)
+        if not returned:
+            raise ExecutionError(report["error"], report)
+        return result
+
+    def _shared_backing(self, region):
+        for start, stop, data, offset in self.shared_views:
+            if start <= region.address and region.address + region.size <= stop:
+                return data, offset + region.address - start
+        return None
+
+    def _clone_backend_for_nested(self):
+        """Clone committed memory into a fresh Uc: Unicorn forbids nested emu_start."""
+        clone = UnicornBackend()
+        for region in self.regions:
+            shared = self._shared_backing(region)
+            if shared is not None:
+                clone.mem_map_shared(region.address, region.size, region.permissions,
+                                     shared[0], shared[1])
+                continue
+            clone.mem_map(region.address, region.size, region.permissions)
+            self._copy_region(self.backend, clone, region)
+        clone.reg_write(a.UC_ARM64_REG_TPIDR_EL0, self.thread_pointer())
+        if self.trace:
+            clone.hook_add(u.UC_HOOK_CODE, self._code)
+        clone.hook_add(u.UC_HOOK_MEM_INVALID, self._invalid)
+        clone.hook_add(u.UC_HOOK_INTR, self._interrupt)
+        if not self.trace:
+            for address in tuple(self.debugger.address_hooks):
+                def probe_hook(_uc, pc, _size, _user):
+                    self._dispatch_address(pc)
+                clone.hook_add(u.UC_HOOK_CODE, probe_hook, begin=address, end=address)
+            for lo, hi in tuple(self.debugger.range_hooks):
+                def range_hook(_uc, pc, _size, _user):
+                    if pc in self.debugger.probes:
+                        self._dispatch_address(pc)
+                clone.hook_add(u.UC_HOOK_CODE, range_hook, begin=lo, end=hi)
+        return clone
+
+    @staticmethod
+    def _copy_region(source, target, region):
+        # Host reads and writes also preserve contents of temporarily inaccessible pages.
+        for pos in range(0, region.size, 1 << 20):
+            addr = region.address + pos
+            target.mem_write(addr, source.mem_read(addr, min(1 << 20, region.size - pos)))
+
+    def _resync_nested_memory(self, clone, before_regions, before_views):
+        """Reconcile backing changes, including remaps with unchanged permissions."""
+        layout_changed = before_regions != self.regions or before_views is not self.shared_views
+        if layout_changed:
+            for region in before_regions:
+                self.backend.mem_unmap(region.address, region.size)
+            for region in self.regions:
+                self.restore_region(region)
+        for region in self.regions:
+            if self._shared_backing(region) is None:
+                self._copy_region(clone, self.backend, region)
+        self.flush()
+
+    def _call_nested_isolated(self, address, placed, stack, stack_pointer, timeout,
+                              max_instructions):
+        if self._running >= 8:
+            raise ExecutionError("nested callback depth limit")
+        outer = self.backend
+        before_views = self.shared_views
+        before_regions = list(self.regions)
+        clone = self._clone_backend_for_nested()
+        old_failure, old_instructions = self.failure, self.instructions
+        old_report = self.last_report
+        event_start = len(self.events)
+        substitution_start = len(self.substitutions)
+        overflow_start = dict(self.event_overflow)
+        aggregate_start = dict(self.event_aggregates)
+        report = None
+        returned = False
+        try:
+            self.backend = clone
+            for tag, index, value in placed:
+                if tag == "x":
+                    self.set_reg(index, value)
+                elif tag == "f":
+                    clone.reg_write(getattr(a, "UC_ARM64_REG_S" + str(index)), value)
+                else:
+                    clone.reg_write(getattr(a, "UC_ARM64_REG_D" + str(index)), value)
+            for slot, value in enumerate(stack):
+                self.wq(stack_pointer + slot * 8, value)
+            clone.reg_write(a.UC_ARM64_REG_SP, stack_pointer)
+            self.set_reg(29, stack_pointer)
+            self.set_reg(30, self.sentinel)
+            self.failure, self.instructions = None, 0
+            try:
+                self._execute(address, timeout, max_instructions)
+            except Exception as error:
+                if self.failure is None:
+                    self.failure = (f"{type(error).__name__}: {error} at pc="
+                                    f"{clone.reg_read(a.UC_ARM64_REG_PC):#x}")
+            pc = clone.reg_read(a.UC_ARM64_REG_PC)
+            returned = pc == self.sentinel and self.failure is None
+            if not returned and self.failure is None:
+                self.failure = "instruction budget or timeout reached before return"
+            result = self.reg(0)
+            report = {"ok": returned, "returned": returned, "return_value": hex(result),
+                      "entry": hex(address), "pc": hex(pc),
+                      "instructions": self.instructions if self.trace else None,
+                      "trace_enabled": self.trace,
+                      "error": self.failure, "events": self.events[event_start:],
+                      "substitutions": self.substitutions[substitution_start:],
+                      "environment_complete": False, "recent": list(self.recent),
+                      "isolated": True}
+            if self.event_overflow != overflow_start:
+                report["events_overflow"] = {
+                    kind: count - overflow_start.get(kind, 0)
+                    for kind, count in self.event_overflow.items()
+                    if count != overflow_start.get(kind, 0)}
+            aggregates = self._event_aggregate_delta(aggregate_start)
+            if aggregates:
+                report["event_aggregates"] = aggregates
+            self.backend = outer
+            self._resync_nested_memory(clone, before_regions, before_views)
+        finally:
+            self.backend = outer
+            clone.close()
+            self.failure, self.instructions = old_failure, old_instructions
+            self.last_report = old_report
+        self.last_nested_report = report
+        self.nested_reports.append(report)
         if not returned:
             raise ExecutionError(report["error"], report)
         return result
@@ -894,9 +1125,10 @@ class Machine:
         self.recent.clear()
         event_start = len(self.events)
         overflow_start = dict(self.event_overflow)
+        aggregate_start = dict(self.event_aggregates)
         old_budget = self._event_budget
         if event_budget is not None:
-            self._event_budget = min(self.max_events, event_start + event_budget)
+            self._event_budget = self.event_total + min(self.max_events - event_start, event_budget)
         try:
             try:
                 self._execute(address, timeout, max_instructions)
@@ -922,6 +1154,9 @@ class Machine:
                 kind: count - overflow_start.get(kind, 0)
                 for kind, count in self.event_overflow.items()
                 if count != overflow_start.get(kind, 0)}
+        aggregates = self._event_aggregate_delta(aggregate_start)
+        if aggregates:
+            report["event_aggregates"] = aggregates
         if self.compact_reports:
             report["substitutions_end"] = len(self.substitutions)
         else:

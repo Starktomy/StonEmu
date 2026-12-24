@@ -368,6 +368,113 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(m.last_report["instructions"], 2)
         self.assertEqual(len(m.last_report["recent"]), 2)
 
+    def test_call_nested_inside_stub_runs_isolated_and_propagates_memory(self):
+        from unicorn import arm64_const as arm
+        m = self.m
+        m.map(0x110000, PAGE, 3, "data")
+        # str x1,[x0]; mov w0,#42; ret
+        m.write(0x100000, bytes.fromhex("010000f940058052c0035fd6"), force=True)
+        # stp x29,x30,[sp,#-16]!; mov w0,#1; blr x1; ldp x29,x30,[sp],#16; add w0,w0,#1; ret
+        m.write(0x100200, bytes.fromhex("fd7bbfa92000805220003fd6fd7bc1a800040011c0035fd6"), force=True)
+        calls = []
+
+        def callback(machine):
+            sp = machine.backend.reg_read(arm.UC_ARM64_REG_SP)
+            value = machine.call_nested(0x100000, [0x110000, 0x99], max_instructions=50,
+                                        stack_pointer=(sp - 0x800) & ~0xF)
+            calls.append(value)
+            return value
+
+        stub = m.stub("nested-test", callback)
+        result = m.call(0x100200, registers={arm.UC_ARM64_REG_X1: stub}, max_instructions=100)
+        self.assertEqual(result, 43)
+        self.assertEqual(calls, [42])
+        self.assertEqual(m.rq(0x110000), 0x99)
+        self.assertTrue(m.last_report["ok"])
+        self.assertNotIn("isolated", m.last_report)
+        self.assertEqual(m.nested_reports[-1]["return_value"], "0x2a")
+        self.assertTrue(m.nested_reports[-1]["isolated"])
+        self.assertIs(m.last_nested_report, m.nested_reports[-1])
+
+    def test_add_code_hook_flushes_translation_cache_and_remove(self):
+        m = self.m
+        m.write(0x100000, bytes.fromhex("00040091c0035fd6"), force=True)
+        self.assertEqual(m.call(0x100000, [4]), 5)
+        hits = []
+        handle = m.add_code_hook(lambda uc, address, size, user: hits.append(address),
+                                 begin=0x100000, end=0x100000)
+        self.assertEqual(m.call(0x100000, [4]), 5)
+        self.assertEqual(hits, [0x100000])
+        m.remove_hook(handle)
+        hits.clear()
+        self.assertEqual(m.call(0x100000, [4]), 5)
+        self.assertEqual(hits, [])
+        with self.assertRaises(ArtifactError):
+            m.add_code_hook(None)
+
+    def test_nested_protection_changes_and_hidden_contents(self):
+        from unicorn import arm64_const as arm
+        m = self.m
+        page = m.mmap_anonymous(PAGE, 3)
+        m.wq(page, 19)
+        m.protect(page, PAGE, 0)
+
+        def child(machine):
+            machine.protect(page, PAGE, 3)
+            machine.wq(page, machine.rq(page) + 1)
+            machine.protect(page, PAGE, 1)
+            return 9
+
+        entry = m.stub("child", child)
+        outer = m.stub("parent", lambda vm: vm.call_nested(
+            entry, stack_pointer=vm.backend.reg_read(arm.UC_ARM64_REG_SP) - 4096))
+        self.assertEqual(m.call(outer), 9)
+        self.assertEqual(m.rq(page), 20)
+        self.assertFalse(m.contains(page, PAGE, 2))
+
+    def test_suppressed_events_still_consume_explicit_budget(self):
+        m = self.m
+        m.configure_events(mute_kinds="import", aggregate_kinds="other")
+        entry = m.stub("muted", lambda machine: machine.event("other"))
+        with self.assertRaisesRegex(ExecutionError, "event budget"):
+            m.call(entry, event_budget=1)
+
+    def test_enable_trace_recent_ring_and_capacity(self):
+        m = Machine(trace=False)
+        m.map(0x100000, PAGE, 5, "code")
+        m.write(0x100000, bytes.fromhex("00040091c0035fd6"), force=True)
+        self.assertEqual(m.call(0x100000, [4]), 5)
+        self.assertFalse(m.last_report["trace_enabled"])
+        m.enable_trace(max_recent=1)
+        self.assertEqual(m.call(0x100000, [4]), 5)
+        self.assertTrue(m.last_report["trace_enabled"])
+        self.assertEqual(m.last_report["instructions"], 2)
+        self.assertEqual(len(m.recent), 1)
+        m.set_recent_capacity(8)
+        self.assertEqual(m.recent.maxlen, 8)
+        with self.assertRaises(ArtifactError):
+            m.enable_trace(max_recent=0)
+        with self.assertRaises(ArtifactError):
+            m.set_recent_capacity(-1)
+
+    def test_event_mute_and_aggregate_policy(self):
+        m = self.m
+        m.write(0x100000, bytes.fromhex("c0035fd6"), force=True)
+        stub = m.stub("free", lambda machine: None)
+        m.configure_events(mute_imports=("free",), aggregate_kinds=("probe-event",))
+        m.event("probe-event", detail=1)
+        m.call(stub)
+        report = m.last_report
+        self.assertEqual(report["event_aggregates"], {"import:free": 1})
+        self.assertEqual([event for event in report["events"] if event["kind"] == "import"], [])
+        self.assertEqual(m.event_aggregates["event:probe-event"], 1)
+        self.assertEqual([event for event in m.events if event["kind"] == "probe-event"], [])
+        m.configure_events(mute_kinds=("probe-event",))
+        m.event("probe-event")
+        self.assertEqual(m.event_aggregates["event:probe-event"], 2)
+        with self.assertRaises(ArtifactError):
+            m.configure_events(mute_kinds=("",))
+
     def test_bionic_tls_slots_and_thread_fields(self):
         m = self.m
         m.configure_thread(4321)

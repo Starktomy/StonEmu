@@ -42,6 +42,17 @@ class Android(SyscallHandler):
             raise ArtifactError("invalid explicit environment integers")
         if self.pid >= 1 << 31:
             raise ArtifactError("explicit pid must fit the bionic signed cached-pid field")
+        self.thread_stack_size = integer(self.env.get("thread_stack_size", 256 * 1024),
+                                         "thread_stack_size", maximum=16 * 1024 * 1024)
+        if self.thread_stack_size < 0x4000 or self.thread_stack_size % 4096:
+            raise ArtifactError("thread_stack_size must be page aligned and at least 16 KiB")
+        self.thread_instructions = integer(self.env.get("thread_instructions", 20_000_000),
+                                           "thread_instructions", maximum=4_000_000_000)
+        if self.thread_instructions < 1:
+            raise ArtifactError("thread_instructions must be positive")
+        self.thread_timeout = self.env.get("thread_timeout", 30)
+        if type(self.thread_timeout) not in (int, float) or not 0 < self.thread_timeout <= 3600:
+            raise ArtifactError("thread_timeout must be between 0 and 3600 seconds")
         self.ifunc_hwcap = integer(self.env.get("ifunc_hwcap", 0), "ifunc hwcap")
         self.ifunc_hwcap2 = integer(self.env.get("ifunc_hwcap2", 0), "ifunc hwcap2")
         self.ifunc_hwcap_source = self.env.get("ifunc_hwcap_source", "explicit default zero (generic resolver selection)")
@@ -161,6 +172,7 @@ class Android(SyscallHandler):
         self.fd_flags = {}
         self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
         self.symbols, self.functions = {}, {}
+        self._next_tls_key = 1
         self.tls_keys = {}
         self.zstreams = {}
         self.dladdr_names = {}
@@ -170,10 +182,14 @@ class Android(SyscallHandler):
         self.sigmask = 0
         self.altstack = bytes(24)
         self.thread_name = b""
+        self._active_tid = self.pid
+        self._next_tid = self.pid
         self.deferred_threads = []
         self._threads = {}
+        self._thread_results = {}
+        self._thread_states = {}
         self._thread_calls = []
-        self._thread_return = None
+        self._thread_names = {}
         self.file_mmaps = []
         self._dl_phdr_cache = {}
         self._dl_iterate_states = []
@@ -575,7 +591,7 @@ class Android(SyscallHandler):
                 return f[target](m)
             f[alias] = checked
         self._sub("getpid", lambda m: self.pid)
-        self._sub("gettid", lambda m: self.pid)
+        self._sub("gettid", lambda m: self._active_tid)
         self._sub("getuid", lambda m: self.uid)
         self._sub("gettimeofday", lambda m: self._gettimeofday(m.reg(0), m.reg(1)))
         self._sub("clock_gettime", lambda m: self._clock(m.reg(0), m.reg(1)))
@@ -659,7 +675,7 @@ class Android(SyscallHandler):
                          "pthread_cond_signal", "pthread_cond_broadcast", "pthread_attr_init", "pthread_attr_destroy", "pthread_attr_setstacksize",
                          "pthread_attr_setdetachstate", "pthread_setname_np", "pthread_sigmask"):
                 self._sub(name, lambda m: 0)
-            self._sub("pthread_self", lambda m: self.pid)
+            self._sub("pthread_self", lambda m: self._thread_calls[-1] if self._thread_calls else self.pid)
             self._sub("pthread_key_create", self._key_create)
             self._sub("pthread_setspecific", lambda m: self.tls_keys.__setitem__(m.reg(0), m.reg(1)) or 0)
             self._sub("pthread_getspecific", lambda m: self.tls_keys.get(m.reg(0), 0))
@@ -1236,7 +1252,8 @@ class Android(SyscallHandler):
     def _key_create(self, m):
         if m.reg(1):
             raise Unsupported("pthread TLS destructor lifecycle")
-        key = len(self.tls_keys) + 1
+        key = self._next_tls_key
+        self._next_tls_key += 1
         self.tls_keys[key] = 0
         m.write(m.reg(0), struct.pack("<I", key))
         return 0
@@ -1325,42 +1342,128 @@ class Android(SyscallHandler):
                 attr=hex(attr), scheduling="serially deferred; no concurrent execution")
         return 0
 
+    def _execute_deferred_thread(self, m, entry, trigger, *, timeout=None, max_instructions=None):
+        """Run one deferred start routine with its own stack, bionic TLS and JNIEnv cell."""
+        handle = entry["handle"]
+        start = entry["start_routine"]
+        if start % 4 or not m.contains(start, 4, 4):
+            raise ExecutionError("deferred thread start routine is not executable")
+        state = self._thread_states.setdefault(handle, {})
+        stack = m.mmap_anonymous(self.thread_stack_size, 3, label=f"deferred-thread.stack@{handle:#x}")
+        try:
+            context = m.allocate_thread_context(label=f"deferred-thread.tls@{handle:#x}")
+        except Exception:
+            m.unmap(stack, self.thread_stack_size)
+            self._thread_states.pop(handle, None)
+            raise
+        state.update(stack=stack, tls_base=context["base"])
+        self._next_tid += 1
+        tid = self._next_tid
+        m.write(context["thread"] + 0x10, struct.pack("<I", self.pid))
+        m.write(context["thread"] + 0x14, struct.pack("<I", tid))
+        saved = {
+            "tls": m.tls, "dtv": m.dtv, "bionic_tls": m.bionic_tls, "thread": m.thread,
+            "errno": self.errno, "active_tid": self._active_tid, "thread_name": self.thread_name,
+            "tls_keys": self.tls_keys, "thread_pointer": m.thread_pointer(),
+        }
+        env_cell = None
+        if self.jni is not None:
+            saved["pending"] = self.jni.clear_exception()
+            saved["java_thread"] = self.jni.main_thread
+            self.jni.main_thread = None
+            env_cell = self.jni.new_env_cell()
+            self.jni.thread_env_stack.append(env_cell)
+        resolver = getattr(self.vfs, "resolver", None)
+        if resolver is not None and getattr(resolver, "proc", None) is not None:
+            resolver.proc.add_thread(tid)
+        self._thread_calls.append(handle)
+        self._thread_names[self._active_tid] = self.thread_name
+        state["running"] = True
+        completed = False
+        try:
+            m.tls, m.dtv, m.bionic_tls, m.thread = (context["tls"], context["dtv"],
+                                                    context["bionic_tls"], context["thread"])
+            self.errno = m.thread + 0x300
+            self._active_tid = tid
+            self.thread_name = b""
+            self.tls_keys = {}
+            m.set_thread_pointer(context["tls"])
+            stack_pointer = stack + self.thread_stack_size - 0x100
+            result = m.call_nested(
+                start, [entry["arg"]],
+                timeout=self.thread_timeout if timeout is None else timeout,
+                max_instructions=(self.thread_instructions if max_instructions is None
+                                  else max_instructions),
+                stack_pointer=stack_pointer)
+            completed = True
+        finally:
+            self._thread_calls.pop()
+            state.pop("running", None)
+            m.set_thread_pointer(saved["thread_pointer"])
+            m.tls, m.dtv, m.bionic_tls, m.thread = (saved["tls"], saved["dtv"],
+                                                    saved["bionic_tls"], saved["thread"])
+            self.errno = saved["errno"]
+            self._active_tid = saved["active_tid"]
+            self.thread_name = saved["thread_name"]
+            self.tls_keys = saved["tls_keys"]
+            if env_cell is not None:
+                self.jni.thread_env_stack.pop()
+                self.jni.envs.discard(env_cell)
+                self.jni.pending_exception = saved["pending"]
+                self.jni.main_thread = saved["java_thread"]
+                m.free(env_cell)
+            if not completed:
+                self._release_worker(handle)
+            resolver = getattr(self.vfs, "resolver", None)
+            if resolver is not None and getattr(resolver, "proc", None) is not None:
+                resolver.proc.remove_thread(tid)
+        entry.update(executed=True, trigger=trigger, return_value=hex(result))
+        self._thread_results[handle] = result
+        m.event("deferred-thread-run", handle=hex(handle), start=hex(entry["start_routine"]),
+                return_value=hex(result), trigger=trigger, scheduling="synchronous single-thread execution")
+        return result
+
+    def _release_worker(self, handle):
+        state = self._thread_states.pop(handle, {})
+        for name, size in (("stack", self.thread_stack_size), ("tls_base", self.m.tls_region_size)):
+            if name in state and self.m._reservation(state[name], size):
+                self.m.unmap(state[name], size)
+
+    def run_deferred_threads(self, machine=None, *, timeout=None, max_instructions=None):
+        """Deterministically execute pending deferred start routines serially."""
+        m = self.m if machine is None else machine
+        results = []
+        for entry in list(self.deferred_threads):
+            handle = entry["handle"]
+            if handle not in self._threads or entry.get("executed"):
+                continue
+            if self._thread_states.get(handle, {}).get("running"):
+                continue
+            result = self._execute_deferred_thread(m, entry, "explicit", timeout=timeout,
+                                                   max_instructions=max_instructions)
+            results.append({"handle": hex(handle), "return_value": hex(result)})
+        return results
+
     def _start_deferred_thread(self, m, trigger, retval):
-        """Run once on the current stack. pthread APIs return positive error numbers."""
+        """Run once on an independent thread stack/TLS. pthread APIs return positive errors."""
         handle = m.reg(0)
         entry = self._threads.get(handle)
         if entry is None:
             m.substitute("deferred-thread-missing", trigger=trigger, thread=hex(handle), result="ESRCH")
             return 3
-        if entry.get("running"):
+        if self._thread_states.get(handle, {}).get("running"):
             return 35 if trigger == "pthread_join" else 22  # EDEADLK / EINVAL
         if retval and not m.contains(retval, 8, 2):
             raise ExecutionError("pthread_join return slot is not writable")
-        start = entry["start_routine"]
-        if start % 4 or not m.contains(start, 4, 4):
-            raise ExecutionError("deferred thread start routine is not executable")
-        if self._thread_return is None:
-            self._thread_return = m.stub("pthread.thread-return", self._finish_deferred_thread,
-                                         provenance="deferred thread return trampoline")
-        self._thread_calls.append((handle, trigger, retval, m.reg(30)))
-        entry["running"] = True
-        m.set_reg(0, entry["arg"])
-        m.set_reg(30, self._thread_return)
-        m.tail_call(start)
-
-    def _finish_deferred_thread(self, m):
-        if not self._thread_calls:
-            raise ExecutionError("unexpected deferred thread return")
-        handle, trigger, retval, lr = self._thread_calls.pop()
-        entry = self._threads.pop(handle)
-        result = m.reg(0)
-        del entry["running"]
-        entry.update(executed=True, trigger=trigger, return_value=hex(result))
+        if entry.get("executed"):
+            result = self._thread_results.get(handle, 0)
+        else:
+            result = self._execute_deferred_thread(m, entry, trigger)
         if retval:
             m.wq(retval, result)
-        m.event("deferred-thread-run", handle=hex(handle), start=hex(entry["start_routine"]),
-                return_value=hex(result), trigger=trigger, scheduling="synchronous single-thread execution")
-        m.set_reg(30, lr)
+        self._release_worker(handle)
+        self._threads.pop(handle, None)
+        self._thread_results.pop(handle, None)
         return 0
 
     def _pthread_join(self, m):
@@ -1758,7 +1861,7 @@ class Android(SyscallHandler):
                          buffering="in-process byte queue, no kernel wait queue")
             return 0
         if number in (172, 178):
-            return self.pid
+            return self.pid if number == 172 else self._active_tid
         if number == 32:  # AArch64 flock: uncontended single-process advisory lock.
             fd, operation = args[0], args[1]
             if fd not in self.fds:

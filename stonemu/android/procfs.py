@@ -48,6 +48,7 @@ class ProcFS:
         self.roots = ("/proc/self", f"/proc/{android.pid}")
         self.nodes = {"/proc/stat", "/proc/uptime", "/proc/meminfo", "/proc/cpuinfo",
                       "/sys/devices/system/cpu/online"}
+        self.threads = {android.pid}
         for root in self.roots:
             for base in (root, root + f"/task/{android.pid}"):
                 android.directories.update((base, base + "/fd"))
@@ -56,6 +57,29 @@ class ProcFS:
             android.directories.add(root + "/task")
         android.directories.update(("/proc", "/sys", "/sys/devices", "/sys/devices/system",
                                     "/sys/devices/system/cpu"))
+
+    def add_thread(self, tid):
+        if not isinstance(tid, int) or tid <= 0 or tid in self.threads:
+            return
+        self.threads.add(tid)
+        a = self.android
+        for root in self.roots:
+            base = root + f"/task/{tid}"
+            a.directories.update((base, base + "/fd"))
+            self.nodes.update(base + "/" + key for key in
+                              ("maps", "cmdline", "stat", "status", "comm", "exe"))
+
+    def remove_thread(self, tid):
+        if tid not in self.threads or tid == self.android.pid:
+            return
+        self.threads.discard(tid)
+        a = self.android
+        for root in self.roots:
+            base = root + f"/task/{tid}"
+            for key in ("maps", "cmdline", "stat", "status", "comm", "exe"):
+                self.nodes.discard(base + "/" + key)
+            a.directories.discard(base + "/fd")
+            a.directories.discard(base)
 
     def fd(self, path):
         base, _, number = path.rpartition("/")
@@ -76,6 +100,12 @@ class ProcFS:
     def read(self, path):
         a = self.android
         pid, uid, n = a.pid, a.uid, a.cpus
+        parts = path.split("/")
+        if "task" in parts:
+            position = parts.index("task")
+            if position + 1 < len(parts) and parts[position + 1].isascii() and parts[position + 1].isdigit():
+                pid = int(parts[position + 1])
+        thread_name = a.thread_name if pid == a._active_tid else a._thread_names.get(pid, self.name.encode()[:15])
         key = path.rsplit("/", 1)[1]
         uptime = a.clocks.get(7, a.clocks.get(1, 0)) / 1e9
         if key == "maps":
@@ -83,7 +113,7 @@ class ProcFS:
         if key == "cmdline":
             return self.name.encode() + b"\0"
         if key == "comm":
-            return a.thread_name + b"\n"
+            return thread_name + b"\n"
         if key == "uptime":
             return f"{uptime:.2f} {uptime*n:.2f}\n".encode()
         if key == "online":
@@ -98,15 +128,15 @@ class ProcFS:
         if key == "meminfo":
             free = max(0, a.m.max_memory - used) // 1024
             return f"MemTotal: {a.m.max_memory//1024} kB\nMemFree: {free} kB\nMemAvailable: {free} kB\n".encode()
-        comm = a.thread_name.decode(errors="replace")
+        comm = thread_name.decode(errors="replace")
         if key == "status":
-            return (f"Name:\t{comm}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t0\n"
+            return (f"Name:\t{comm}\nState:\tR (running)\nTgid:\t{a.pid}\nPid:\t{pid}\nPPid:\t0\n"
                     f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
-                    f"Threads:\t1\nVmSize:\t{used//1024} kB\n").encode()
+                    f"Threads:\t{len(self.threads)}\nVmSize:\t{used//1024} kB\n").encode()
         if key == "stat":
             fields = ["0"] * 52
             fields[:3] = [str(pid), f"({comm})", "R"]
-            fields[19], fields[22], fields[23] = "1", str(used), str(used // 4096)
+            fields[19], fields[22], fields[23] = str(len(self.threads)), str(used), str(used // 4096)
             fields[27] = str(a.m.stack + a.m.stack_size)
             return (" ".join(fields) + "\n").encode()
         return b""
