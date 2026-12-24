@@ -1063,31 +1063,10 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
     register("java/security/MessageDigest", "digest", "()[B", message_digest_digest)
     register("java/security/MessageDigest", "digest", "([B)[B", message_digest_digest)
 
-    # ---- small collection/object helpers ----
-    def hashmap_contains(obj, args):
-        return int(jni._map_key(args[0]) in jni.get(obj)["value"])
-
-    def hashmap_remove(obj, args):
-        return jni.get(obj)["value"].pop(jni._map_key(args[0]), 0)
-
-    register("java/util/HashMap", "containsKey", "(Ljava/lang/Object;)Z", hashmap_contains)
-    register("java/util/HashMap", "isEmpty", "()Z", lambda obj, args: int(not jni.get(obj)["value"]))
-    register("java/util/HashMap", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", hashmap_remove)
-    register("java/util/HashMap", "toString", "()Ljava/lang/String;",
-                 lambda obj, args: jni.string(str({str(k[1] if isinstance(k, tuple) else k):
-                                                    jni.describe_handle(v) if type(v) is int and v in jni.objects else v
-                                                    for k, v in jni.get(obj)["value"].items()})))
-    register("java/util/ArrayList", "<init>", "()V", lambda obj, args: jni.get(obj).__setitem__("value", []))
-    register("java/util/ArrayList", "<init>", "(I)V", lambda obj, args: jni.get(obj).__setitem__("value", []))
-    register("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z",
-                 lambda obj, args: jni.get(obj)["value"].append(args[0]) is None)
-    register("java/util/ArrayList", "size", "()I", lambda obj, args: len(jni.get(obj)["value"]))
-    register("java/util/ArrayList", "get", "(I)Ljava/lang/Object;",
-                 lambda obj, args: jni.get(obj)["value"][int(args[0])])
-    register("java/util/ArrayList", "clear", "()V", lambda obj, args: jni.get(obj)["value"].clear())
-
     from .java_looper import install_looper
     on_main = install_looper(android, jni, register)
     from .preferences import install_preferences
     install_preferences(android, jni, register, data_dir, on_main, pkg_fields["targetSdkVersion"])
+    from .java_ui import install_ui
+    install_ui(jni, register, context_handle, package_manager, package_name, options, object_text, on_main)
     return state
