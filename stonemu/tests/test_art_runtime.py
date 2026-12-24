@@ -12,6 +12,7 @@ from stonemu.runtime.art import ART_ELF, ART_ROOT, LINKER_CONFIG, prepare, probe
 from stonemu.runtime.collect_art import _preload_names
 from stonemu.workspace import Workspace
 from .fixtures import elf_image
+from .test_builtin_models import build_axml
 
 
 class ArtWorkspaceTests(unittest.TestCase):
@@ -105,6 +106,28 @@ namespace.vendor_only.visible = true
         self.assertEqual(_preload_names(public), {"libandroid.so", "libz.so"})
         with self.assertRaisesRegex(ArtifactError, "invalid Android public"):
             _preload_names("/system/lib64/other.so")
+
+    def test_apk_workspace_provides_pinned_code_without_a_primary_app_so(self):
+        base = self.root / "input.apk"
+        split = self.root / "feature.apk"
+        manifest = build_axml(("manifest", [("package", "demo.art")], []))
+        with zipfile.ZipFile(base, "w") as archive:
+            archive.writestr("AndroidManifest.xml", manifest)
+            archive.writestr("classes.dex", b"test DEX placeholder")
+        with zipfile.ZipFile(split, "w") as archive:
+            archive.writestr("classes.dex", b"test split DEX placeholder")
+        prepare(self.work, self.bundle, apk=base, splits=[split])
+        base.unlink()
+        split.unlink()
+        work = Workspace(self.work)
+        self.assertEqual(work.main_elf.soname, "libart.so")
+        self.assertEqual(work.packages.dex_paths(), ["/data/app/demo.art/base.apk", "/data/app/demo.art/feature.apk"])
+        self.assertEqual(work.apk_metadata["package"], "demo.art")
+        self.assertEqual(work.doc["environment"]["process_name"], "demo.art")
+        result = probe(self.work, query_only=True)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["vm_options"][-1],
+                         "-Djava.class.path=/data/app/demo.art/base.apk:/data/app/demo.art/feature.apk")
 
     def test_import_stops_before_publish_on_hash_or_classpath_mismatch(self):
         (self.bundle / "rootfs" / ART_ELF[1:]).write_bytes(b"modified")

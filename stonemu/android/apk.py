@@ -58,6 +58,12 @@ class ApkSet:
 
     @classmethod
     def open(cls, apk, splits, package):
+        base_data = None
+        if package is None:
+            base_data = read_bytes(apk, limit=BUDGET)
+            package = cls({"/data/app/stonemu/base.apk": base_data}).manifest().get("package")
+            if not package:
+                raise ArtifactError("base APK manifest has no package name")
         if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", package):
             raise ArtifactError("invalid package name for APK guest path")
         if len(splits) >= MAX_ARCHIVES:
@@ -69,7 +75,7 @@ class ApkSet:
             guest = f"/data/app/{package}/{name}"
             if not safe_name(name) or guest in files:
                 raise ArtifactError("invalid or duplicate split APK name")
-            files[guest] = read_bytes(source, limit=remaining)
+            files[guest] = base_data if i == 0 and base_data is not None else read_bytes(source, limit=remaining)
             remaining -= len(files[guest])
         return cls(files)
 
@@ -113,3 +119,7 @@ class ApkSet:
             return {}
         from .axml import parse_axml
         return parse_axml(self._read(path, "AndroidManifest.xml", limit), limit=limit)
+
+    def dex_paths(self):
+        """Return the ordered APK paths with classes.dex, including code splits."""
+        return [path for path, archive in self._index.items() if "classes.dex" in archive.namelist()]

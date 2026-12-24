@@ -73,6 +73,8 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
     if apk is not None:
         from .android.apk import ApkSet
         packages = ApkSet.open(apk, splits, package_name)
+        if package_name is None:
+            package_name = posixpath.basename(posixpath.dirname(next(iter(packages.archives))))
     main_path, main = packages.library(library) if library is not None else (Path(so), Elf.open(so))
     loaded = [("primary", main_path, main), *[(Path(p).name, Path(p), Elf.open(p)) for p in dependencies]]
     if len({key for key, _, _ in loaded}) != len(loaded):
@@ -107,7 +109,7 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
             seen_vfs.add(path)
         library_dir = f"/data/app/{package_name}/lib/arm64"
         if len(packages.archives) + len(packages.libraries) > 256:
-            raise ArtifactError("too many workspace files")
+            raise ArtifactError("too many APK workspace files")
         remaining = 512 * 1024 * 1024
         for leaf in sorted(packages.libraries):
             vfs_path = library_dir + "/" + leaf

@@ -86,16 +86,25 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 采集命令需要设备序列号。采集完成后，`art-init` 和 `art-probe` 使用本地文件。
 
 ```powershell
-py -3.10 -m stonemu.runtime.collect_art reports/art-api33 --serial <device-serial>
+py -3.10 -m stonemu.runtime.collect_art reports/art-api33 --serial "DEVICE_SERIAL"
 py -3.10 -m stonemu art-init workspace/art --bundle reports/art-api33
 py -3.10 -m stonemu art-probe workspace/art --query-only --report reports/art-query.json --quiet
-py -3.10 -m stonemu art-probe workspace/art --vm-option=-Xint --vm-option=-Xms16m --vm-option=-Xmx64m `
-  --timeout 60 --instructions 600000000 --report reports/art-create.json --quiet
+py -3.10 -m stonemu art-probe workspace/art --report reports/art-create.json --quiet
 ```
 
 `--query-only` 初始化 ELF 后调用真实的 `JNI_GetCreatedJavaVMs`。创建测试接着调用
 `JNI_CreateJavaVM`，成功后通过 ART 返回的 JNI 函数表查找 `java/lang/String`。
 报告记录首次失败的阶段、客体日志、加载的镜像和系统调用。每次运行请使用新的报告路径。
+
+可以给 `art-init` 提供 APK 及可选分包。ART 从 APK 的 DEX 查找指定的静态 `()I` 方法。
+
+```powershell
+py -3.10 -m stonemu art-init workspace/app-art --bundle reports/art-api33 --apk example.apk
+py -3.10 -m stonemu art-probe workspace/app-art --entry 'com.example.Entry#run' --expect 42 `
+  --report reports/app-art.json --quiet
+```
+
+这个入口适合无界面业务方法及 DEX 回归。它接受 Java 方法返回值作为验收条件，Android 应用生命周期仍待接入。
 
 ## 调用函数
 

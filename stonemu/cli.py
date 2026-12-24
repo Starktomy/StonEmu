@@ -11,6 +11,7 @@ from . import __version__
 from .errors import ArtifactError, ExecutionError, ResearchError
 from .io import digest, integer, load_json, read_bytes, write_json
 from .runtime.platform import DEFAULT_RUNTIME, RUNTIMES
+from .runtime.art import ART_TIMEOUT, ART_INSTRUCTIONS
 
 if TYPE_CHECKING:
     from .android.runtime import Android
@@ -55,14 +56,18 @@ def parser():
     art_init.add_argument("directory", type=Path)
     art_init.add_argument("--bundle", required=True, type=Path, help="directory with manifest.json and rootfs")
     art_init.add_argument("--framework-cache", type=Path, help="matching platform library cache, when required by the bundle")
+    art_init.add_argument("--apk", type=Path, help="base APK for headless execution")
+    art_init.add_argument("--split-apk", type=Path, action="append", default=[])
     art_probe = sub.add_parser("art-probe", help="call the guest ART VM APIs and check the real JNI function table")
     art_probe.add_argument("workspace", type=Path)
     art_probe.add_argument("--query-only", action="store_true", help="initialize ELF and query existing VM count")
-    art_probe.add_argument("--vm-option", action="append", default=[], help="repeat a JNI VM option, e.g. --vm-option=-Xint")
-    art_probe.add_argument("--timeout", type=float, default=30.0)
-    art_probe.add_argument("--instructions", type=int, default=40_000_000)
+    art_probe.add_argument("--vm-option", action="append", help="replace the defaults with JNI VM options")
+    art_probe.add_argument("--timeout", type=float, default=ART_TIMEOUT)
+    art_probe.add_argument("--instructions", type=int, default=ART_INSTRUCTIONS)
     art_probe.add_argument("--report", type=Path)
     art_probe.add_argument("--environment", type=Path, help="override ART workspace environment fields")
+    art_probe.add_argument("--entry", help="execute an APK's static ()I method, for example demo.Main#run")
+    art_probe.add_argument("--expect", type=int, help="expected signed integer from the APK entry")
     art_probe.add_argument("--quiet", action="store_true", help="print a summary when writing a report")
     handler = sub.add_parser("handlers", help="validate/import original handler disassembly against an ELF")
     handler.add_argument("--so", type=Path, required=True)
@@ -442,22 +447,24 @@ def main(argv=None):
                   "has_adapter": "adapter" in result, "has_handlers": "handlers" in result})
         elif args.command == "art-init":
             from .runtime.art import prepare
-            result = prepare(args.directory, args.bundle, args.framework_cache)
+            result = prepare(args.directory, args.bundle, args.framework_cache, apk=args.apk, splits=args.split_apk)
             emit({"ok": True, "manifest": str(args.directory / "workspace.json"),
                   "initial_images": len(result["images"]),
                   "catalog_libraries": len(result["art_bundle"]["libraries"]),
                   "platform_files": len(result["vfs_files"]),
-                  "art_apex_version": result["art_bundle"]["art_apex_version"]})
+                  "art_apex_version": result["art_bundle"]["art_apex_version"],
+                  "apk": result.get("apk_metadata")})
         elif args.command == "art-probe":
             from .runtime.art import probe
             if args.report is not None and args.report.exists():
                 raise ArtifactError("report must be a new file")
             result = probe(args.workspace, query_only=args.query_only, timeout=args.timeout,
                            instructions=args.instructions, vm_options=args.vm_option,
-                           environment=load_json(args.environment) if args.environment else None)
+                           environment=load_json(args.environment) if args.environment else None,
+                           entry=args.entry, expected=args.expect)
             if args.report is not None and args.quiet:
                 write_json(args.report, result)
-                emit({key: result[key] for key in ("ok", "stage", "vm_created", "error") if key in result})
+                emit({key: result[key] for key in ("ok", "stage", "vm_created", "entry", "error") if key in result})
             else:
                 emit(result, args.report)
             return 0 if result["ok"] else 1

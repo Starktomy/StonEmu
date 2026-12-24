@@ -193,15 +193,19 @@ def _library_graph(files, available):
     return initial, all_libraries
 
 
-def prepare(directory, bundle, framework_cache=None):
+def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
     """Validate platform inputs and publish a portable workspace after it reopens."""
     from ..workspace import Workspace, create
 
     directory = Path(directory)
     if directory.exists():
         raise ArtifactError("workspace must be a new directory")
+    if apk is None and splits:
+        raise ArtifactError("split APKs require a base APK")
     manifest, bundle_sha, files, available = _read_catalog(bundle, framework_cache)
     environment = _environment(manifest, files)
+    if apk is not None:
+        environment.pop("process_name")
     initial, libraries = _library_graph(files, available)
     platform_files = dict(files)
     for path in libraries.values():
@@ -227,8 +231,15 @@ def prepare(directory, bundle, framework_cache=None):
         stage = Path(temp) / "workspace"
         doc = create(stage, available[ART_ELF][0],
                      dependencies=[available[path][0] for path in list(initial.values())[1:]],
-                     environment=environment, system_files=platform_files, art_bundle=bundle_info)
-        Workspace(stage)
+                     environment=environment, system_files=platform_files, art_bundle=bundle_info,
+                     apk=apk, splits=splits, package_name=None)
+        work = Workspace(stage)
+        if work.packages:
+            if not work.packages.dex_paths():
+                raise ArtifactError("headless APK needs at least one classes.dex")
+            conflicts = work.art.libraries.keys() & work.packages.libraries.keys()
+            if conflicts:
+                raise ArtifactError("APK and ART libraries share SONAMEs: " + ", ".join(sorted(conflicts)))
         if directory.exists():
             raise ArtifactError("workspace directory appeared during import")
         stage.rename(directory)
@@ -281,24 +292,50 @@ class ArtLibraries:
         return PurePosixPath(path), elf
 
 
-def probe(directory, *, query_only=False, timeout=30, instructions=40_000_000, vm_options=(), environment=None):
+def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_INSTRUCTIONS,
+          vm_options=None, environment=None, entry=None, expected=None):
     from ..batch import timer_period
     from ..workspace import Workspace
 
     work = Workspace(directory)
     if work.art is None:
         raise ArtifactError("art-probe requires a workspace created by art-init")
-    if len(vm_options) > 64 or any(not option or "\0" in option or len(option) > 4096 for option in vm_options):
+    if entry is not None:
+        if query_only or not work.packages or not work.packages.dex_paths():
+            raise ArtifactError("ART entry execution requires a prepared APK workspace")
+        if not re.fullmatch(r"[a-zA-Z_$][a-zA-Z0-9_$]*(?:[.][a-zA-Z_$][a-zA-Z0-9_$]*)*#[a-zA-Z_$][a-zA-Z0-9_$]*", entry):
+            raise ArtifactError("ART entry must be a Java class and static ()I method, for example demo.Main#run")
+    if expected is not None and (entry is None or type(expected) is not int or not -(1 << 31) <= expected < 1 << 31):
+        raise ArtifactError("expected result needs an ART entry and a signed 32-bit integer")
+    vm_options = DEFAULT_VM_OPTIONS if vm_options is None else vm_options
+    if len(vm_options) > 64 or any(not isinstance(option, str) or not option or "\0" in option or len(option) > 4096
+                                   for option in vm_options):
         raise ArtifactError("invalid ART VM options")
+    if work.packages:
+        if any(option.startswith(("-Djava.class.path=", "-Djava.library.path=")) for option in vm_options):
+            raise ArtifactError("APK workspace determines the ART class and native library paths")
+        classpath = ":".join(work.packages.dex_paths())
+        vm_options = (*vm_options, "-Djava.class.path=" + classpath)
+        if work.packages.libraries:
+            native_path = work.apk_metadata["native_library_dir"]
+            default_path = work.art.namespaces.search_paths("default")
+            vm_options = (*vm_options, "-Djava.library.path=" + ":".join(filter(None, (native_path, default_path))))
     instructions = integer(instructions, "ART instruction budget", maximum=4_000_000_000)
     if not 0 < timeout <= 3600 or instructions < 1:
         raise ArtifactError("invalid ART probe execution budget")
     if environment is not None and not isinstance(environment, dict):
         raise ArtifactError("ART probe environment must be an object")
-    settings = {**work.doc["environment"], **(environment or {})}
+    settings = dict(work.doc["environment"])
+    if "native_threads" not in settings:
+        settings.update(native_threads=True, single_thread=False)
+    settings.update(environment or {})
     result = {"ok": False, "stage": "constructors", "art_bundle_sha256": work.art.info["manifest_sha256"],
               "vm_options": list(vm_options), "calls": [], "vm_created": False,
               "environment_sha256": digest(json.dumps(settings, sort_keys=True, allow_nan=False).encode())}
+    if work.packages:
+        result["apk"] = work.apk_metadata
+        result["apk_files"] = [{"path": row["path"], "sha256": row["sha256"]} for row in work.vfs_files
+                               if row["path"] in work.packages.archives]
     with timer_period(sys.platform == "win32"):
         machine, android, loader = work.build(environment=settings, compact_reports=True)
         image = loader.images[work.target]
@@ -321,7 +358,9 @@ def probe(directory, *, query_only=False, timeout=30, instructions=40_000_000, v
             if status & 0xFFFFFFFF or result["initial_vm_count"]:
                 raise ExecutionError("ART VM query returned an unexpected result")
             if not query_only:
-                _create_and_check_vm(machine, image, call, result, vm_options)
+                jni = _create_and_check_vm(machine, image, call, result, vm_options)
+                if entry is not None:
+                    _run_entry(machine, jni, entry, expected, result)
             result["ok"] = True
         except (ResearchError, OSError) as error:
             result["error"] = str(error)
@@ -329,10 +368,14 @@ def probe(directory, *, query_only=False, timeout=30, instructions=40_000_000, v
                       substitutions=machine.substitutions, logcat=list(android.logcat.records),
                       deferred_threads=android.deferred_threads, committed_guest_bytes=sum(r.size for r in machine.regions),
                       memory_budget=machine.max_memory, event_overflow=machine.event_overflow)
+        if android.scheduler:
+            result["tasks"] = android.scheduler.summary()
     return result
 
 
 def _create_and_check_vm(machine, image, call, result, vm_options):
+    from ..android.jni import JNI
+
     options = [machine.alloc(option.encode() + b"\0") for option in vm_options]
     rows = machine.alloc(b"".join(struct.pack("<QQ", ptr, 0) for ptr in options)) if options else 0
     args = machine.alloc(struct.pack("<iiQB7x", 0x10006, len(options), rows, 0))
@@ -347,15 +390,40 @@ def _create_and_check_vm(machine, image, call, result, vm_options):
         raise ExecutionError("ART returned an invalid JavaVM or JNIEnv pointer")
     functions = machine.rq(env)
 
-    def jni(name, slot, *args):
+    def jni(name, *args):
+        slot = JNI[name]
         address = machine.rq(functions + slot * 8)
-        if not image.elf.contains(address - image.base, 4) or not machine.contains(address, 4, 4):
+        if not image.elf.contains(address - image.base, 4, 1) or not machine.contains(address, 4, 4):
             raise ExecutionError("ART JNIEnv entry points outside libart.so: " + name)
-        return call(name, address, (env, *args))
+        return call("JNIEnv." + name, address, (env, *args))
 
     result.update(vm_created=True, java_vm=hex(vm), jni_env=hex(env))
-    result["jni_version"] = hex(jni("JNIEnv.GetVersion", 4))
-    string = jni("JNIEnv.FindClass", 6, machine.alloc(b"java/lang/String\0"))
-    if not string or jni("JNIEnv.ExceptionCheck", 228) & 0xFF:
+    result["jni_version"] = hex(jni("GetVersion"))
+    string = jni("FindClass", machine.alloc(b"java/lang/String\0"))
+    if not string or jni("ExceptionCheck") & 0xFF:
         raise ExecutionError("ART could not resolve java/lang/String without an exception")
     result["string_class"] = hex(string)
+    return jni
+
+
+def _run_entry(machine, jni, entry, expected, result):
+    class_name, method = entry.split("#")
+    result["entry"] = {"class": class_name, "method": method, "signature": "()I"}
+    cls = jni("FindClass", machine.alloc(class_name.replace(".", "/").encode() + b"\0"))
+    _check_jni(jni, cls, "find " + class_name, result)
+    method_id = jni("GetStaticMethodID", cls, machine.alloc(method.encode() + b"\0"), machine.alloc(b"()I\0"))
+    _check_jni(jni, method_id, "resolve " + entry, result)
+    value = jni("CallStaticIntMethodA", cls, method_id, 0)
+    _check_jni(jni, True, "invoke " + entry, result)
+    value = struct.unpack("<i", struct.pack("<I", value & 0xFFFFFFFF))[0]
+    result["entry"]["return_value"] = value
+    if expected is not None and value != expected:
+        raise ExecutionError(f"APK entry returned {value}, expected {expected}")
+
+
+def _check_jni(jni, nonnull, operation, result):
+    if jni("ExceptionCheck") & 0xFF:
+        result["java_exception"] = hex(jni("ExceptionOccurred"))
+        raise ExecutionError("ART raised a Java exception while trying to " + operation)
+    if not nonnull:
+        raise ExecutionError("ART could not " + operation)
