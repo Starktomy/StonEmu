@@ -763,13 +763,16 @@ class Android(SyscallHandler):
         else:
             raise Unsupported("clock value not supplied for id " + str(clock))
         self.m.write(pointer, struct.pack("<qq", value // 10**9, value % 10**9))
+        self.step_clock(clock, value)
+        return 0
+
+    def step_clock(self, clock, value):
         if clock in (1, 4, 6, 7) and self.clock_step_ns:
             self.clocks[clock] = min(value + self.clock_step_ns, (1 << 63) - 1)
             if clock not in self._clock_stepped:
                 self._clock_stepped.add(clock)
                 self.m.substitute("clock-advance", clock=clock, step_ns=self.clock_step_ns,
-                                  source="deterministic monotonic step per clock_gettime call")
-        return 0
+                                  source="deterministic monotonic step per clock read")
 
     def _auxval(self, m):
         key = m.reg(0)

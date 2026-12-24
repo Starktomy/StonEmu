@@ -16,8 +16,6 @@ import re
 from ..errors import ArtifactError, Unsupported
 from .jni import signed
 
-DEFAULT_CLOCK_MILLIS = 1_700_000_000_000
-DEFAULT_CLOCK_NANOS = 1_700_000_000_000_000_000
 DEFAULT_WALL_MILLIS = 1_700_000_000_000
 
 
@@ -497,24 +495,39 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
                  static=True)
 
     # ---- Clock / UUID / properties ----
-    clock = state.setdefault("clock", {"millis": DEFAULT_CLOCK_MILLIS, "nanos": DEFAULT_CLOCK_NANOS})
-    clock.setdefault("millis", DEFAULT_CLOCK_MILLIS)
-    clock.setdefault("nanos", DEFAULT_CLOCK_NANOS)
+    from .events import MAX_TIME
     uuid_state = state.setdefault("uuid", {"next": 0})
     uuid_state.setdefault("next", 0)
+    events = android.event_loop
+    android.clocks.setdefault(1, events.now())
 
     def current_time_millis(obj, args):
-        clock = jni.builtin_state["clock"]
-        clock["millis"] += 1
-        return clock["millis"]
+        value = android.now
+        # Preserve the legacy 1 ms tick only for sessions without a supplied wall clock.
+        if "wall_time_ns" not in android.env:
+            android.set_wall_time_ns(min(MAX_TIME, value + 1_000_000), source="System.currentTimeMillis")
+        return value // 1_000_000
 
-    def nano_time(obj, args):
-        clock = jni.builtin_state["clock"]
-        clock["nanos"] += 1_000_000
-        return clock["nanos"]
+    def clock_ns(clock):
+        if clock == 7 and clock not in android.clocks:
+            clock = 1
+        value = android.clocks.get(clock, 0)
+        android.step_clock(clock, value)
+        return value
+
+    def system_clock_sleep(obj, args):
+        duration = signed(args[0], 64) * 1_000_000
+        if duration > 0:
+            events.advance(min(MAX_TIME, events.now() + duration))
+            android.set_wall_time_ns(min(MAX_TIME, android.now + duration), source="SystemClock.sleep")
 
     register("java/lang/System", "currentTimeMillis", "()J", current_time_millis, static=True)
-    register("java/lang/System", "nanoTime", "()J", nano_time, static=True)
+    register("java/lang/System", "nanoTime", "()J", lambda obj, args: clock_ns(1), static=True)
+    for name, clock, divisor in (("uptimeMillis", 1, 1_000_000), ("elapsedRealtime", 7, 1_000_000),
+                                 ("elapsedRealtimeNanos", 7, 1), ("currentThreadTimeMillis", 3, 1_000_000)):
+        register("android/os/SystemClock", name, "()J",
+                 lambda obj, args, c=clock, d=divisor: clock_ns(c) // d, static=True)
+    register("android/os/SystemClock", "sleep", "(J)V", system_clock_sleep, static=True)
 
     def uuid_random(obj, args):
         uuid_state = jni.builtin_state["uuid"]
