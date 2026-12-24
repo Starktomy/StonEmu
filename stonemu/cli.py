@@ -85,6 +85,19 @@ def parser():
     apk_run.add_argument("--framework-cache", type=Path)
     apk_run.add_argument("--workspace", type=Path, help="retain the prepared inputs in a new workspace")
     _art_execution_options(apk_run)
+    ipc = sub.add_parser("art-ipc", help="exercise real Binder communication between two prepared ART APK processes")
+    ipc.add_argument("server", type=Path)
+    ipc.add_argument("client", type=Path)
+    ipc.add_argument("--service", required=True)
+    ipc.add_argument("--server-entry", required=True, help="static class#method returning IBinder")
+    ipc.add_argument("--client-entry", required=True, help="static class#method accepting IBinder and returning int")
+    ipc.add_argument("--expect", type=int)
+    ipc.add_argument("--timeout", type=float, default=ART_TIMEOUT)
+    ipc.add_argument("--instructions", type=int, default=ART_INSTRUCTIONS)
+    ipc.add_argument("--server-environment", type=Path)
+    ipc.add_argument("--client-environment", type=Path)
+    ipc.add_argument("--report", type=Path)
+    ipc.add_argument("--quiet", action="store_true")
     handler = sub.add_parser("handlers", help="validate/import original handler disassembly against an ELF")
     handler.add_argument("--so", type=Path, required=True)
     handler.add_argument("--source", type=Path, required=True)
@@ -470,6 +483,23 @@ def main(argv=None):
                   "platform_files": len(result["vfs_files"]),
                   "art_apex_version": result["art_bundle"]["art_apex_version"],
                   "apk": result.get("apk_metadata")})
+        elif args.command == "art-ipc":
+            from .runtime.ipc import probe_ipc
+            if args.report is not None and args.report.exists():
+                raise ArtifactError("report must be a new file")
+            result = probe_ipc(args.server, args.client, service=args.service, server_entry=args.server_entry,
+                               client_entry=args.client_entry, expected=args.expect, timeout=args.timeout,
+                               instructions=args.instructions,
+                               server_environment=load_json(args.server_environment) if args.server_environment else None,
+                               client_environment=load_json(args.client_environment) if args.client_environment else None)
+            if args.report is not None and args.quiet:
+                write_json(args.report, result)
+                emit({"ok": result["ok"], "service": result["service"],
+                      "server": result["server"].get("ipc_server"), "client": result["client"].get("ipc_client"),
+                      "errors": [row["error"] for row in (result["server"], result["client"]) if "error" in row]})
+            else:
+                emit(result, args.report)
+            return 0 if result["ok"] else 1
         elif args.command in ("art-probe", "run"):
             from .runtime.art import probe, run_apk
             if args.report is not None and args.report.exists():

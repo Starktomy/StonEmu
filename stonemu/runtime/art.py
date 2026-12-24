@@ -310,7 +310,7 @@ class ArtLibraries:
 
 def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_INSTRUCTIONS,
           vm_options=None, environment=None, entry=None, expected=None, framework=False,
-          start_application=False, main_messages=0):
+          start_application=False, main_messages=0, binder_domain=None, _after_start=None):
     from ..batch import timer_period
     from ..workspace import Workspace
 
@@ -366,7 +366,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
         result["apk_files"] = [{"path": row["path"], "sha256": row["sha256"]} for row in work.vfs_files
                                if row["path"] in work.packages.archives]
     with timer_period(sys.platform == "win32"):
-        machine, android, loader = work.build(environment=settings, compact_reports=True)
+        machine, android, loader = work.build(environment=settings, compact_reports=True, binder_domain=binder_domain)
         image = loader.images[work.target]
 
         def call(name, address, args):
@@ -397,6 +397,8 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                         dispatch_main_messages(android, jni, looper, main_messages, result)
                 if entry is not None:
                     _run_entry(machine, jni, entry, expected, result, app_loader=app_loader)
+                if _after_start is not None:
+                    _after_start(android, jni, app_loader, result)
             result["ok"] = True
         except (ResearchError, OSError) as error:
             result["error"] = str(error)
@@ -406,6 +408,13 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                       memory_budget=machine.max_memory, event_overflow=machine.event_overflow)
         if android.scheduler:
             result["tasks"] = android.scheduler.summary()
+        if android.binder_domain is not None:
+            if binder_domain is None:
+                result["binder"] = list(android.binder_domain.events)
+            else:
+                for process in tuple(binder_domain.processes):
+                    if process.android is android:
+                        process.close()
     return result
 
 
