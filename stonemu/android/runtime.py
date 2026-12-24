@@ -250,6 +250,10 @@ class Android(SyscallHandler):
                 normalized.append(symbol)
             self.model_libraries[library] = frozenset(normalized)
             model_symbols.extend(normalized)
+        if "binder_services" in self.env:
+            symbols = self.binder.symbols
+            self.model_libraries["libbinder_ndk.so"] = frozenset(symbols)
+            model_symbols.extend(symbols)
         if len(model_symbols) > 4096:
             raise ArtifactError("model_libraries total symbol budget exceeded")
         overrides = self.env.get("runtime_import_overrides", [])
@@ -676,6 +680,10 @@ class Android(SyscallHandler):
         self._sub("__android_log_write", lambda m: self.logcat.native(m))
         from .events import EventLoop
         self.event_loop = EventLoop(self)
+        self.binder = None
+        if "binder_services" in self.env:
+            from .binder import Binder
+            self.binder = Binder(self, self.env["binder_services"])
         for name in ("__cxa_atexit", "__cxa_finalize"):
             self._sub(name, lambda m: 0)
         for name in ("abort", "exit", "_exit", "__stack_chk_fail"):

@@ -30,6 +30,8 @@ class RuntimeCheckpoint:
             if getattr(runtime, "_thread_calls", None):
                 raise ArtifactError("cannot checkpoint an incomplete deferred thread")
             owners.extend([runtime, runtime.vfs, runtime.jni, getattr(runtime, "runtime_hooks", None)])
+            if getattr(runtime, "binder", None):
+                owners.append(runtime.binder)
             if getattr(runtime, "event_loop", None):
                 owners.append(runtime.event_loop)
             if getattr(runtime, "assets", None):
