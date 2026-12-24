@@ -70,3 +70,16 @@ class NestedJniTests(unittest.TestCase):
         self.assertEqual(j._invoke(mid, obj, []), 2)
         nonvirtual = m.rq(j.table + JNI["CallNonvirtualIntMethodA"] * 8)
         self.assertEqual(m.call(nonvirtual, [j.env, obj, j.class_handle("Base"), mid, 0]), 1)
+
+    def test_method_ids_and_new_object_require_matching_constructor(self):
+        m, j = self.m, self.j
+        new = m.rq(j.table + JNI["NewObjectA"] * 8)
+        cls = j.class_handle("Child")
+        j.register("Child", "<init>", "()V", lambda obj, args: None)
+        constructor = j.method("Child", "<init>", "()V")
+        self.assertEqual(constructor, j.method("Child", "<init>", "()V"))
+        self.assertEqual(j.get(m.call(new, [j.env, cls, constructor, 0]))["class"], "Child")
+        for bad in (0, j.method("Base", "<init>", "()V"), j.method("Child", "run", "()V"),
+                    j.method("Child", "<init>", "()I"), j.method("Child", "<init>", "()V", static=True)):
+            with self.assertRaisesRegex(ExecutionError, "constructor"):
+                m.call(new, [j.env, cls, bad, 0])

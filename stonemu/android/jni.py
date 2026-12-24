@@ -133,6 +133,7 @@ class Jni(JavaBridge):
             raise ArtifactError("mode must be 'strict' or 'compat'")
         self.m, self.single_thread, self.mode = machine, single_thread, mode
         self.objects, self.methods, self.fields = {}, {}, {}
+        self._method_ids, self._method_signatures = {}, {}
         self.initializers = {}
         self.instance_descriptors = {}
         self.classes, self.handlers, self.natives = {}, {}, {}
@@ -476,13 +477,16 @@ class Jni(JavaBridge):
         return 0
 
     def method(self, cls, name, desc, *, static=False):
-        signature(desc)
+        if not isinstance(desc, str):
+            raise ArtifactError("JNI method descriptor must be a string")
         key = (cls, name, desc, static)
-        for pointer, value in self.methods.items():
-            if value == key:
-                return pointer
+        if key in self._method_ids:
+            return self._method_ids[key]
+        params, result = signature(desc)
         handle = self.m.alloc(16)
         self.methods[handle] = key
+        self._method_ids[key] = handle
+        self._method_signatures[handle] = tuple(params), result
         return handle
 
     def field(self, cls, name, desc, *, static=False):
@@ -624,8 +628,8 @@ class Jni(JavaBridge):
             return 0
         raise Unsupported("JavaVM lifecycle not modeled: " + name)
 
-    def _args(self, descriptor, mode, *, first=3):
-        params, _ = signature(descriptor)
+    def _args(self, method, mode, *, first=3):
+        params, _ = self._method_signatures[method]
         if mode == "A":
             pointer = self.m.reg(first)
             result = []
@@ -736,10 +740,16 @@ class Jni(JavaBridge):
             m.event("java-method-id", class_name=cls_name, method=member, signature=desc, static=static)
             return self.method(cls_name, member, desc, static=static)
         if name in ("AllocObject", "NewObject", "NewObjectV", "NewObjectA"):
-            obj = self.object(self.get(m.reg(1), "java/lang/Class")["value"])
-            if name != "AllocObject":
-                self._invoke(m.reg(2), obj, self._args(self.methods[m.reg(2)][2], name[-1] if name[-1] in "VA" else ""))
-            return obj
+            cls = self.get(m.reg(1), "java/lang/Class")["value"]
+            if name == "AllocObject":
+                return self.object(cls)
+            method = m.reg(2)
+            key = self.methods.get(method)
+            if not key or key[:2] != (cls, "<init>") or key[3] or self._method_signatures[method][1] != "V":
+                raise ExecutionError("NewObject requires a matching instance constructor")
+            obj = self.object(cls)
+            self._invoke(method, obj, self._args(method, name[-1] if name[-1] in "VA" else ""))
+            return 0 if self.pending_exception else obj
         if name in ("GetFieldID", "GetStaticFieldID"):
             cls_name = self.get(m.reg(1), "java/lang/Class")["value"]
             member = m.cstr(m.reg(2)).decode()
@@ -824,7 +834,7 @@ class Jni(JavaBridge):
             key = self.methods[method]
             if static != key[3]:
                 raise ExecutionError("JNI static/instance mismatch")
-            descriptor = signature(key[2])[1]
+            descriptor = self._method_signatures[method][1]
             expected_type = "Object" if descriptor.startswith(("L", "[")) else {
                 "Z": "Boolean", "B": "Byte", "C": "Char", "S": "Short", "I": "Int", "J": "Long", "F": "Float", "D": "Double", "V": "Void"}[descriptor]
             call_type = name[len(prefix):].split("Method", 1)[0]
@@ -836,7 +846,7 @@ class Jni(JavaBridge):
                     raise ExecutionError("JNI nonvirtual declaring class mismatch")
             first = 4 if nonvirtual else 3
             result = self._invoke(method, m.reg(1),
-                                  self._args(key[2], name[-1] if name[-1] in "VA" else "", first=first),
+                                  self._args(method, name[-1] if name[-1] in "VA" else "", first=first),
                                   nonvirtual=nonvirtual)
             if descriptor in ("F", "D"):
                 encoded = struct.pack("<f" if descriptor == "F" else "<d", float(result))
@@ -1119,7 +1129,17 @@ class Jni(JavaBridge):
             for key in sorted(value, key=str)[:64]:
                 item = value[key]
                 label = key[1] if isinstance(key, tuple) and len(key) == 2 and key[0] == "string" else str(key)
-                if type(item) is int and item in self.objects:
+                if isinstance(item, tuple) and len(item) == 2 and record["class"] in (
+                        "android/os/Bundle", "android/content/SharedPreferences"):
+                    kind, payload = item
+                    if kind.startswith(("L", "[")):
+                        payload = self.describe_handle(payload, depth + 1)
+                    elif isinstance(payload, float):
+                        payload = self._json_float(payload)
+                    elif isinstance(payload, str):
+                        payload = payload[:4096]
+                    entries[str(label)] = {"type": kind, "value": payload}
+                elif type(item) is int and item in self.objects:
                     entries[str(label)] = self.describe_handle(item, depth + 1)
                 elif isinstance(item, (bool, int, str, float)) or item is None:
                     entries[str(label)] = item if not isinstance(item, float) else self._json_float(item)
@@ -1255,9 +1275,9 @@ class Jni(JavaBridge):
             "machine_report": report,
         }
 
-    def _event_argument(self, value):
+    def _event_argument(self, value, param):
         if value is None or isinstance(value, (bool, int, float)):
-            if type(value) is int and value in self.objects:
+            if param.startswith(("L", "[")) and type(value) is int and value in self.objects:
                 record = self.objects[value]
                 if record["class"] == "java/lang/String":
                     return {"class": "java/lang/String", "text": record["value"][:120]}
@@ -1305,13 +1325,15 @@ class Jni(JavaBridge):
         key = self.methods[method]
         if not key[3]:
             self.get(obj)
+        params, result_type = self._method_signatures[method]
+        if len(params) != len(args):
+            raise ExecutionError("JNI argument count does not match method descriptor")
         if self.references:
             obj = self._canonical(obj)
-            params, _ = signature(key[2])
             args = [self._canonical(value) if param.startswith(("L", "[")) else value
                     for param, value in zip(params, args)]
         self.m.event("java-call", class_name=key[0], method=key[1], signature=key[2], static=key[3],
-                     arguments=[self._event_argument(arg) for arg in args])
+                     arguments=[self._event_argument(arg, param) for param, arg in zip(params, args)])
         lookup = key
         if not key[3] and not nonvirtual and key[1] != "<init>":
             actual = self.get(obj)["class"]
@@ -1322,4 +1344,4 @@ class Jni(JavaBridge):
             result = self.handlers[handler_key](obj, args)
         else:
             result = self._builtin_invoke(key, obj, args)
-        return 0 if result is None or key[2].endswith(")V") else result
+        return 0 if result is None or result_type == "V" else result

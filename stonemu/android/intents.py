@@ -53,6 +53,7 @@ def install_intents(jni, register, package_name, meta_handle):
              lambda obj, args: jni.string(component_tuple(obj)[1]))
     register("android/content/ComponentName", "flattenToString", "()Ljava/lang/String;",
              lambda obj, args: jni.string("/".join(component_tuple(obj))))
+
     def short_name(obj, args):
         package, name = component_tuple(obj)
         if name.startswith(package + "."):
@@ -104,7 +105,7 @@ def install_intents(jni, register, package_name, meta_handle):
 
     def get(values, args, desc):
         item = values.get(jni.text(args[0]))
-        if item is None or item[0] != desc:
+        if item is None or item[0] != desc or (desc == STRING and not item[1]):
             return args[1] if len(args) > 1 else 0
         return item[1]
 
