@@ -5,18 +5,13 @@ import struct
 from xml.etree import ElementTree as ET
 
 from ..errors import ArtifactError, ExecutionError
-from .jni import BOXED_PRIMITIVES
+from .jni import BOXED_PRIMITIVES, signed
 from .memory import read_file, trim_cache, write_cache
 
 PREF = "android/content/SharedPreferences"
 EDITOR = PREF + "$Editor"
 TYPES = {"string": "Ljava/lang/String;", "int": "I", "long": "J", "float": "F", "boolean": "Z"}
 LIMIT = 1 << 20
-
-
-def signed(value, width):
-    sign = 1 << (width - 1)
-    return (int(value) + sign) % (2 * sign) - sign
 
 
 def _value(kind, raw):

@@ -121,6 +121,12 @@ def signature(text):
     return params, result
 
 
+def signed(value, width):
+    """Interpret the low bits of a JNI argument as a signed Java integer."""
+    sign = 1 << (width - 1)
+    return (int(value) + sign) % (2 * sign) - sign
+
+
 class Jni(JavaBridge):
     def __init__(self, machine, *, single_thread=False, mode=STRICT):
         if not isinstance(mode, str) or mode not in MODES:

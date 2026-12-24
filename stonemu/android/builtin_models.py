@@ -14,6 +14,7 @@ import posixpath
 import re
 
 from ..errors import ArtifactError, Unsupported
+from .jni import signed
 
 DEFAULT_CLOCK_MILLIS = 1_700_000_000_000
 DEFAULT_CLOCK_NANOS = 1_700_000_000_000_000_000
@@ -182,40 +183,8 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
                  "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                  system_properties_get, static=True)
 
-    # ---- Bundle (manifest meta-data) ----
-    def bundle_value(handle):
-        return jni.get(handle, "android/os/Bundle")["value"]
-
-    def bundle_get_string(obj, args):
-        data = bundle_value(obj)
-        key = jni.text(args[0])
-        if key not in data:
-            return 0
-        value = data[key]
-        return jni.string(str(value))
-
-    def bundle_contains(obj, args):
-        return int(jni.text(args[0]) in bundle_value(obj))
-
-    def bundle_get(obj, args):
-        data = bundle_value(obj)
-        key = jni.text(args[0])
-        if key not in data:
-            return 0
-        value = data[key]
-        if isinstance(value, str):
-            return jni.string(value)
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, int):
-            return value
-        return 0
-
-    register("android/os/Bundle", "getString", "(Ljava/lang/String;)Ljava/lang/String;", bundle_get_string)
-    register("android/os/Bundle", "containsKey", "(Ljava/lang/String;)Z", bundle_contains)
-    register("android/os/Bundle", "get", "(Ljava/lang/String;)Ljava/lang/Object;", bundle_get)
-    register("android/os/Bundle", "getBoolean", "(Ljava/lang/String;)Z",
-                 lambda obj, args: int(bool(bundle_value(obj).get(jni.text(args[0]), False))))
+    from .intents import install_intents
+    install_intents(jni, register, package_name, meta_handle)
 
     # ---- Object basics ----
     register("java/lang/Object", "<init>", "()V", lambda obj, args: None)
@@ -307,6 +276,8 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
                  lambda obj, args: jni.string(jni.text(obj).strip()))
     register("java/lang/String", "startsWith", "(Ljava/lang/String;)Z",
                  lambda obj, args: int(jni.text(obj).startswith(jni.text(args[0]))))
+    register("java/lang/String", "endsWith", "(Ljava/lang/String;)Z",
+                 lambda obj, args: int(jni.text(obj).endswith(jni.text(args[0]))))
     register("java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z",
                  lambda obj, args: int(jni.text(args[0]) in jni.text(obj)))
     register("java/lang/String", "toString", "()Ljava/lang/String;", lambda obj, args: obj)
@@ -316,10 +287,6 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
         if not 0 <= lo <= hi <= len(raw) // 2:
             raise ArtifactError("String substring outside UTF-16 range")
         return jni.string(raw[lo * 2:hi * 2].decode("utf-16-le", "surrogatepass"))
-
-    def signed(value, width):
-        sign = 1 << (width - 1)
-        return (int(value) + sign) % (2 * sign) - sign
 
     register("java/lang/String", "intern", "()Ljava/lang/String;",
              lambda obj, args: jni.builtin_state.setdefault("intern", {}).setdefault(jni.text(obj), obj))
@@ -385,7 +352,17 @@ def install_builtin_models(machine, android, jni, *, options=None, state=None):
         if descriptor == "Ljava/lang/String;":
             text = jni.text(args[0]) if args[0] else "null"
         elif descriptor == "Ljava/lang/Object;":
-            text = object_text(args[0]) if args[0] else "null"
+            value = args[0]
+            text = None
+            if value and value in jni.objects:
+                record_cls = jni.objects[value]["class"]
+                handler_key = jni._resolve_handler_key(
+                    (record_cls, "toString", "()Ljava/lang/String;", False))
+                if handler_key is not None:
+                    rendered = jni._invoke(jni.method(*handler_key[:3]), value, [])
+                    text = jni.text(rendered) if rendered else "null"
+            if text is None:
+                text = object_text(value) if value else "null"
         elif descriptor == "C":
             text = chr(int(args[0]) & 0xFFFF)
         elif descriptor == "Z":
