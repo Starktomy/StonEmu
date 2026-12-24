@@ -207,6 +207,7 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
     environment = _environment(manifest, files)
     if apk is not None:
         environment.pop("process_name")
+        environment["uid"] = 10000
     initial, libraries = _library_graph(files, available)
     platform_files = dict(files)
     for path in libraries.values():
@@ -241,6 +242,17 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
             raise ArtifactError("workspace directory appeared during import")
         stage.rename(directory)
     return doc
+
+
+def run_apk(apk, bundle, *, splits=(), framework_cache=None, workspace=None, **options):
+    """Import and cold-start an APK with an explicitly supplied Android 13 bundle."""
+    if workspace is not None:
+        prepare(workspace, bundle, framework_cache, apk=apk, splits=splits)
+        return probe(workspace, start_application=True, **options)
+    with TemporaryDirectory(prefix="stonemu-apk-") as temp:
+        directory = Path(temp) / "workspace"
+        prepare(directory, bundle, framework_cache, apk=apk, splits=splits)
+        return probe(directory, start_application=True, **options)
 
 
 class ArtLibraries:
@@ -294,13 +306,21 @@ class ArtLibraries:
 
 
 def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_INSTRUCTIONS,
-          vm_options=None, environment=None, entry=None, expected=None, framework=False):
+          vm_options=None, environment=None, entry=None, expected=None, framework=False,
+          start_application=False, main_messages=0):
     from ..batch import timer_period
     from ..workspace import Workspace
 
     work = Workspace(directory)
     if work.art is None:
         raise ArtifactError("art-probe requires a workspace created by art-init")
+    main_messages = integer(main_messages, "ART main message limit", maximum=10_000)
+    if main_messages and not start_application:
+        raise ArtifactError("ART main message dispatch requires application startup")
+    if start_application:
+        if not work.packages or not work.apk_metadata or not work.packages.dex_paths():
+            raise ArtifactError("ART application startup requires a prepared APK workspace")
+        framework = True
     if framework and (query_only or FRAMEWORK_RUNTIME not in work.art.libraries):
         raise ArtifactError("Framework initialization needs VM creation and a pinned " + FRAMEWORK_RUNTIME)
     if entry is not None:
@@ -330,6 +350,10 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
     settings = dict(work.doc["environment"])
     if "native_threads" not in settings:
         settings.update(native_threads=True, single_thread=False)
+    if start_application:
+        from .application import dispatch_main_messages, process_name, start_application as launch
+
+        settings.update(uid=10000, process_name=process_name(work.apk_metadata))
     settings.update(environment or {})
     result = {"ok": False, "stage": "constructors", "art_bundle_sha256": work.art.info["manifest_sha256"],
               "vm_options": list(vm_options), "calls": [], "vm_created": False,
@@ -361,10 +385,15 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                 raise ExecutionError("ART VM query returned an unexpected result")
             if not query_only:
                 jni = _create_and_check_vm(machine, image, call, result, vm_options)
+                app_loader = None
                 if framework:
-                    _prepare_framework(machine, loader, jni, call, result)
+                    looper = _prepare_framework(machine, loader, jni, call, result)
+                if start_application:
+                    app_loader = launch(work, android, jni, result)
+                    if main_messages:
+                        dispatch_main_messages(android, jni, looper, main_messages, result)
                 if entry is not None:
-                    _run_entry(machine, jni, entry, expected, result)
+                    _run_entry(machine, jni, entry, expected, result, app_loader=app_loader)
             result["ok"] = True
         except (ResearchError, OSError) as error:
             result["error"] = str(error)
@@ -436,12 +465,20 @@ def _prepare_framework(machine, loader, jni, call, result):
     main_looper = jni("CallStaticObjectMethodA", looper, get, 0)
     _check_jni(jni, main_looper, "get the Android main Looper", result)
     framework["main_looper_prepared"] = True
+    return main_looper
 
 
-def _run_entry(machine, jni, entry, expected, result):
+def _run_entry(machine, jni, entry, expected, result, *, app_loader=None):
     class_name, method = entry.split("#")
     result["entry"] = {"class": class_name, "method": method, "signature": "()I"}
-    cls = jni("FindClass", machine.alloc(class_name.replace(".", "/").encode() + b"\0"))
+    if app_loader is None:
+        cls = jni("FindClass", machine.alloc(class_name.replace(".", "/").encode() + b"\0"))
+    else:
+        from .application import _FrameworkJNI
+
+        j = _FrameworkJNI(machine, jni, result)
+        cls = j.call(j.cls("java/lang/ClassLoader"), app_loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;",
+                     j.string(class_name))
     _check_jni(jni, cls, "find " + class_name, result)
     method_id = jni("GetStaticMethodID", cls, machine.alloc(method.encode() + b"\0"), machine.alloc(b"()I\0"))
     _check_jni(jni, method_id, "resolve " + entry, result)

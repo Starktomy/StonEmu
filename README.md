@@ -1,6 +1,6 @@
 # StonEMU
 
-StonEMU 是一个基于 Unicorn 的离线 Android ARM64 原生代码模拟器。可以直接加载 `.so`，也可以从 APK 和 Split APK 中选择原生库，执行构造函数、调用导出函数或已注册的 JNI 方法，查看依赖解析和执行报告。
+StonEMU 是一个基于 Unicorn 的离线 Android ARM64 模拟器。可以直接加载 `.so`，也可以从 APK 和 Split APK 中选择原生库，执行构造函数、调用导出函数或已注册的 JNI 方法。提供 Android 13 API 33 的真实 ART 运行环境后，还可以无界面启动 APK 的应用进程。
 
 默认环境为 **Android 13 · API 33 · arm64-v8a**。StonEMU 提供系统库、虚拟文件系统和可重放的进程状态。应用提供自己的库、资源及所需的 Java 行为。运行过程无需连接设备。
 
@@ -106,6 +106,20 @@ py -3.10 -m stonemu art-probe workspace/app-art --entry 'com.example.Entry#run' 
 ```
 
 `art-probe --framework` 还会调用设备版 `libandroid_runtime.so` 注册 Framework 原生方法，并准备真实的主 Looper。报告中的 `framework` 记录注册结果。
+
+### 无界面启动 APK
+
+```powershell
+py -3.10 -m stonemu run example.apk --headless --bundle reports/art-api33 `
+  --report reports/app-start.json --quiet
+```
+
+`run` 从固定版本的本地 ART 导出包准备应用工作区，创建 Framework 的 `ActivityThread`、`LoadedApk` 和 `ContextImpl`，执行 `Application.attachBaseContext`、当前进程中按 `initOrder` 排序的 Provider 以及 `Application.onCreate`。
+可以用 `--main-messages N` 派发最多 N 条已就绪的主 Looper 消息，再用 `--entry` 和 `--expect` 检查业务方法。默认在应用初始化完成时结束。`--workspace` 可保留新建的工作区，后续使用 `art-probe --start-application` 重放。
+
+当前适用范围为 Android 13 ARM64 单应用进程、真实 DEX/JNI、APK 资源及应用私有 VFS。应用默认使用合成 UID 10000，可通过 `--environment` 配置。客体 Binder 提供离线服务查询，当前服务注册表为空。Activity 启动、多进程、完整系统服务和持续事件循环待扩展。
+
+可用 `py -3.10 -m stonemu.tests.art_api33 --help` 查看真实 ART 回归样例的构建参数。样例覆盖 Provider 顺序、资源、文件读写、主线程消息、`JNI_OnLoad` 及 Native 回调 Java。
 
 ## 调用函数
 

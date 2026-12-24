@@ -28,6 +28,19 @@ class _Session(NamedTuple):
     initial: dict
 
 
+def _art_execution_options(command):
+    command.add_argument("--vm-option", action="append", help="replace the defaults with JNI VM options")
+    command.add_argument("--timeout", type=float, default=ART_TIMEOUT)
+    command.add_argument("--instructions", type=int, default=ART_INSTRUCTIONS)
+    command.add_argument("--report", type=Path)
+    command.add_argument("--environment", type=Path, help="override ART workspace environment fields")
+    command.add_argument("--main-messages", type=int, default=0,
+                         help="dispatch at most this many ready main Looper messages after startup")
+    command.add_argument("--entry", help="execute an APK's static ()I method, for example demo.Main#run")
+    command.add_argument("--expect", type=int, help="expected signed integer from the APK entry")
+    command.add_argument("--quiet", action="store_true", help="print a summary when writing a report")
+
+
 def parser():
     root = argparse.ArgumentParser(description="StonEMU: hash-bound offline ARM64 / VM research; no device or production I/O")
     sub = root.add_subparsers(dest="command", required=True)
@@ -61,15 +74,17 @@ def parser():
     art_probe = sub.add_parser("art-probe", help="call the guest ART VM APIs and check the real JNI function table")
     art_probe.add_argument("workspace", type=Path)
     art_probe.add_argument("--query-only", action="store_true", help="initialize ELF and query existing VM count")
-    art_probe.add_argument("--vm-option", action="append", help="replace the defaults with JNI VM options")
-    art_probe.add_argument("--timeout", type=float, default=ART_TIMEOUT)
-    art_probe.add_argument("--instructions", type=int, default=ART_INSTRUCTIONS)
-    art_probe.add_argument("--report", type=Path)
-    art_probe.add_argument("--environment", type=Path, help="override ART workspace environment fields")
     art_probe.add_argument("--framework", action="store_true", help="register guest Framework natives and prepare the main Looper")
-    art_probe.add_argument("--entry", help="execute an APK's static ()I method, for example demo.Main#run")
-    art_probe.add_argument("--expect", type=int, help="expected signed integer from the APK entry")
-    art_probe.add_argument("--quiet", action="store_true", help="print a summary when writing a report")
+    art_probe.add_argument("--start-application", action="store_true", help="bind the APK, initialize providers and call Application.onCreate")
+    _art_execution_options(art_probe)
+    apk_run = sub.add_parser("run", help="cold-start an Android 13 ARM64 APK in a local headless process")
+    apk_run.add_argument("apk", type=Path)
+    apk_run.add_argument("--headless", action="store_true", help="select headless execution (default)")
+    apk_run.add_argument("--bundle", required=True, type=Path, help="pinned Android 13 ARM64 export")
+    apk_run.add_argument("--split-apk", type=Path, action="append", default=[])
+    apk_run.add_argument("--framework-cache", type=Path)
+    apk_run.add_argument("--workspace", type=Path, help="retain the prepared inputs in a new workspace")
+    _art_execution_options(apk_run)
     handler = sub.add_parser("handlers", help="validate/import original handler disassembly against an ELF")
     handler.add_argument("--so", type=Path, required=True)
     handler.add_argument("--source", type=Path, required=True)
@@ -455,17 +470,23 @@ def main(argv=None):
                   "platform_files": len(result["vfs_files"]),
                   "art_apex_version": result["art_bundle"]["art_apex_version"],
                   "apk": result.get("apk_metadata")})
-        elif args.command == "art-probe":
-            from .runtime.art import probe
+        elif args.command in ("art-probe", "run"):
+            from .runtime.art import probe, run_apk
             if args.report is not None and args.report.exists():
                 raise ArtifactError("report must be a new file")
-            result = probe(args.workspace, query_only=args.query_only, timeout=args.timeout,
-                           instructions=args.instructions, vm_options=args.vm_option,
+            options = dict(timeout=args.timeout, instructions=args.instructions, vm_options=args.vm_option,
                            environment=load_json(args.environment) if args.environment else None,
-                           entry=args.entry, expected=args.expect, framework=args.framework)
+                           entry=args.entry, expected=args.expect, main_messages=args.main_messages)
+            if args.command == "run":
+                result = run_apk(args.apk, args.bundle, splits=args.split_apk, workspace=args.workspace,
+                                 framework_cache=args.framework_cache, **options)
+            else:
+                result = probe(args.workspace, query_only=args.query_only, framework=args.framework,
+                               start_application=args.start_application, **options)
             if args.report is not None and args.quiet:
                 write_json(args.report, result)
-                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "entry", "error") if key in result})
+                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "application", "entry", "error")
+                      if key in result})
             else:
                 emit(result, args.report)
             return 0 if result["ok"] else 1

@@ -169,6 +169,10 @@ namespace.vendor_only.visible = true
         prepare(self.work, self.bundle)
         with self.assertRaisesRegex(ArtifactError, "pinned libandroid_runtime.so"):
             probe(self.work, framework=True)
+        with self.assertRaisesRegex(ArtifactError, "prepared APK workspace"):
+            probe(self.work, start_application=True)
+        with self.assertRaisesRegex(ArtifactError, "requires application startup"):
+            probe(self.work, main_messages=1)
 
     def test_binder_driver_service_lookup_through_arm64_abi(self):
         prepare(self.work, self.bundle)
