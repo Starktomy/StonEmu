@@ -31,6 +31,9 @@ class ExportedNamespaces:
                         if self.rules[name].get("visible") == "true"}
         self.names = {handle: name for name, handle in self.handles.items()}
 
+    def search_paths(self, namespace):
+        return self.rules.get(namespace, {}).get("search.paths", "").replace("${LIB}", "lib64")
+
     def allows(self, namespace, path, soname, aliases):
         rules = self.rules[namespace]
         absolute = path.startswith("/")

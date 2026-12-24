@@ -738,9 +738,10 @@ class Android(SyscallHandler):
         self._sub("__loader_dladdr", self._dladdr)
         self._sub("__loader_android_dlopen_ext", self._android_dlopen_ext)
         self._sub("__loader_android_get_exported_namespace", self._exported_namespace)
+        self._sub("__loader_android_get_LD_LIBRARY_PATH", self._get_ld_library_path)
         for name in (
                 "__loader_cfi_fail",
-                "__loader_android_get_LD_LIBRARY_PATH", "__loader_android_get_application_target_sdk_version",
+                "__loader_android_get_application_target_sdk_version",
                 "__loader_android_create_namespace", "__loader_android_dlwarning",
                 "__loader_android_init_anonymous_namespace", "__loader_android_link_namespaces",
                 "__loader_android_set_application_target_sdk_version",
@@ -1760,6 +1761,16 @@ class Android(SyscallHandler):
         m.substitute("android-exported-namespace", name=name, found=bool(handle))
         return handle
 
+    def _get_ld_library_path(self, m):
+        platform = self.linker.platform_libraries if self.linker else None
+        paths = platform.namespaces.search_paths("default") if platform else "/system/lib64"
+        data = paths.encode() + b"\0"
+        if len(data) > m.reg(1):
+            raise ExecutionError("android_get_LD_LIBRARY_PATH buffer is too small")
+        m.write(m.reg(0), data)
+        m.substitute("android-ld-library-path", paths=paths)
+        return 0
+
     def _android_dlopen_ext(self, m):
         ext = m.reg(2)
         if not ext or not m.rq(ext):
@@ -1925,6 +1936,13 @@ class Android(SyscallHandler):
         m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
         if number == 124 and self.env.get("single_thread"):
             return self._yield_thread(m)
+        if number == 17:  # AArch64 getcwd. The guest process has a fixed cwd of /.
+            if args[1] < 2:
+                return -34  # ERANGE
+            if not m.contains(args[0], 2, 2):
+                return -14
+            m.write(args[0], b"/\0")
+            return 2
         if number == 29:  # ioctl
             record = self.fds.get(args[0])
             if not record or record.get("flags", 0) & O_PATH:
@@ -2054,6 +2072,15 @@ class Android(SyscallHandler):
             return 0
         if number in (172, 178):
             return self.pid if number == 172 else self._active_tid
+        if number == 160:  # AArch64 uname, six 65-byte UTS fields.
+            if not m.contains(args[0], 6 * 65, 2):
+                return -14
+            release = self.env.get("kernel_release", "5.15.0")
+            if not isinstance(release, str) or len(release.encode()) > 64 or "\0" in release:
+                raise ArtifactError("invalid guest kernel release")
+            fields = ("Linux", "localhost", release, "#1 SMP PREEMPT", "aarch64", "(none)")
+            m.write(args[0], b"".join(value.encode().ljust(65, b"\0") for value in fields))
+            return 0
         if number in (140, 141):  # AArch64 setpriority / getpriority.
             which, who = (value & 0xffffffff for value in args[:2])
             if which > 2:

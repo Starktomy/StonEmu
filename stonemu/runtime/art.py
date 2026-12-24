@@ -137,6 +137,7 @@ def _environment(manifest, files):
         "process_name": "stonemu-art",
         "environ": dict(variables, ANDROID_DATA="/data"),
         "properties": manifest["properties"],
+        "kernel_release": manifest.get("kernel", "5.15.0"),
         "missing_property": "empty",
         "clocks_ns": {"2": 0, "3": 0},
         "rlimits": rlimits,

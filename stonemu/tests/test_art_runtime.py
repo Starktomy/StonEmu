@@ -27,7 +27,8 @@ class ArtWorkspaceTests(unittest.TestCase):
             archive.writestr("classes.dex", b"fixture DEX entry")
         extras = {
             ART_ELF: elf_image(soname="libart.so", export="JNI_GetCreatedJavaVMs",
-                               imports=["__loader_android_get_exported_namespace", "__loader_android_dlopen_ext"],
+                               imports=["__loader_android_get_exported_namespace", "__loader_android_dlopen_ext",
+                                        "__loader_android_get_LD_LIBRARY_PATH"],
                                code=bytes.fromhex("5f0000b900008052c0035fd6"))[0],
             ART_ROOT + "/lib64/libextra.so": elf_image(soname="libextra.so", constructors=True)[0],
             "/system/lib64/libhidden.so": elf_image(soname="libhidden.so")[0],
@@ -79,7 +80,10 @@ namespace.vendor_only.visible = true
         self.assertEqual(list(loader.images), ["primary"])
         main = loader.images["primary"]
         got = sorted(r.offset for r in main.elf.relocations if r.symbol)
-        get_namespace, dlopen_ext = [m.rq(main.base + slot) for slot in got]
+        get_namespace, dlopen_ext, get_path = [m.rq(main.base + slot) for slot in got]
+        path = m.alloc(128)
+        m.call(get_path, [path, 128])
+        self.assertEqual(m.cstr(path), b"/system/lib64")
 
         def pointer(value):
             return m.alloc(value.encode() + b"\0")

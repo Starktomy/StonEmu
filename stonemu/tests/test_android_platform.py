@@ -117,6 +117,26 @@ class AndroidPlatformTests(unittest.TestCase):
             self.assertEqual(m.call(libc.address("sched_getscheduler"), [-1]) & 0xffffffff, 0xffffffff)
             self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 22)
 
+    def test_bionic_uname_and_getcwd_report_guest_environment(self):
+        self.source.write_bytes(elf_image(needed=["libc.so"])[0])
+        create(self.work, self.source)
+        with timer_period(sys.platform == "win32"):
+            m, android, loader = Workspace(self.work).build(environment={"kernel_release": "5.15.180-test"})
+            loader.initialize("primary")
+            uname = loader.images["libc.so"].address("uname")
+            out = m.alloc(b"\xaa" * 400)
+            self.assertEqual(m.call(uname, [out]), 0)
+            self.assertEqual([m.cstr(out + 65 * i) for i in range(6)],
+                             [b"Linux", b"localhost", b"5.15.180-test", b"#1 SMP PREEMPT", b"aarch64", b"(none)"])
+            self.assertEqual(m.read(out + 390, 10), b"\xaa" * 10)
+            self.assertEqual(m.call(uname, [0]) & 0xffffffff, 0xffffffff)
+            self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 14)
+            getcwd = loader.images["libc.so"].address("getcwd")
+            self.assertEqual(m.call(getcwd, [out, 400]), out)
+            self.assertEqual(m.cstr(out), b"/")
+            self.assertEqual(m.call(getcwd, [out, 1]), 0)
+            self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 34)
+
     def test_libandroid_auto_loads_with_real_dependencies_and_platform_overrides(self):
         raw, at = elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])
         self.source.write_bytes(raw)

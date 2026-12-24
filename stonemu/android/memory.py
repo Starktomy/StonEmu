@@ -344,7 +344,7 @@ def madvise(android, address, length, advice, *_):
         m.substitute("madvise-dontneed", address=hex(address), length=hex(size))
     elif advice == 8:  # MADV_FREE can retain content until memory pressure.
         m.substitute("madvise-free-retained", address=hex(address), length=hex(size))
-    elif advice in (0, 3):
+    elif advice in (0, 1, 2, 3):  # NORMAL, RANDOM, SEQUENTIAL, WILLNEED
         m.substitute("madvise-hint", advice=advice, address=hex(address), length=hex(size))
     else:
         raise Unsupported(f"madvise advice {advice} not modeled")

@@ -281,6 +281,9 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(self.raw(222, 0, 4, 3, 1, fd), -13)
         shared = self.raw(222, 0, 4, 1, 1, fd)
         private = self.raw(222, 0, 4, 3, 2, fd)
+        for advice in (1, 2):
+            self.assertEqual(self.raw(233, shared, PAGE, advice), 0)
+            self.assertEqual(self.m.read(shared, 4), b"text")
         self.assertEqual(self.raw(226, shared, PAGE, 3), -13)
         self.assertEqual(self.raw(226, shared, 2 * PAGE, 3), -13)
         self.assertEqual(self.raw(233, shared, PAGE, 4), -95)
