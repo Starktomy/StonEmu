@@ -84,6 +84,7 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 
 从可通过 ADB 读取的 Android 13 ARM64 设备采集活动 ART APEX、启动类路径、启动镜像和递归依赖。
 采集命令需要设备序列号。采集完成后，`art-init` 和 `art-probe` 使用本地文件。
+ADB 转发连接可用 `--shell-transfer` 通过 `adb exec-out` 复制文件，`--reuse` 会复用哈希匹配的旧导出文件。
 
 ```powershell
 py -3.10 -m stonemu.runtime.collect_art reports/art-api33 --serial "DEVICE_SERIAL"

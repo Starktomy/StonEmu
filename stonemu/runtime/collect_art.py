@@ -65,7 +65,12 @@ class Device:
         return subprocess.run([*self.command, "shell", command], check=True, capture_output=True,
                               encoding="utf-8", timeout=60).stdout.strip()
 
-    def pull(self, path, destination):
+    def pull(self, path, destination, *, shell_transfer=False):
+        if shell_transfer:
+            with destination.open("xb") as out:
+                subprocess.run([*self.command, "exec-out", "cat", path], check=True,
+                               stdout=out, stderr=subprocess.PIPE, timeout=180)
+            return
         subprocess.run([*self.command, "pull", path, str(destination)], check=True,
                        capture_output=True, timeout=180)
 
@@ -119,7 +124,7 @@ def _rlimits(device):
             "7": [bound(value, 1) for value in (file_soft, file_hard)]}
 
 
-def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None):
+def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None, shell_transfer=False):
     directory = Path(directory)
     if directory.exists():
         raise ArtifactError("ART export must use a new directory")
@@ -144,6 +149,7 @@ def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None):
         required.append(CONSCRYPT + "/lib64/libjavacrypto.so")
     optional = (
         ART_ROOT + "/bin/dalvikvm64", PUBLIC_LIST, "/system/lib64/libartpalette-system.so",
+        *(CONSCRYPT + "/lib64/" + name for name in ("libcrypto.so", "libssl.so", "libc++.so")),
         *(root + "/apex_manifest.pb" for root in (ART_ROOT, RUNTIME, I18N, TZDATA, CONSCRYPT)),
     )
     command += '; for p in ' + " ".join(optional) + '; do if [ -f "$p" ]; then printf "%s\\n" "$p"; fi; done'
@@ -201,7 +207,7 @@ def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None):
                 shutil.copyfile(candidate, output)
             else:
                 resolved = guest_path(device.shell("readlink -f " + path))
-                device.pull(resolved, output)
+                device.pull(resolved, output, shell_transfer=shell_transfer)
             data = read_bytes(output)
             if digest(data) != sha:
                 raise ArtifactError("copied platform file differs from the device inventory: " + path)
@@ -246,12 +252,13 @@ def main(argv=None):
     parser.add_argument("directory", type=Path)
     parser.add_argument("--serial", required=True, help="serial of the Android 13 ARM64 device to read")
     parser.add_argument("--adb", default="adb", help="ADB executable")
+    parser.add_argument("--shell-transfer", action="store_true", help="copy files through adb exec-out cat")
     parser.add_argument("--reuse", type=Path, help="reuse matching bytes from an older ART export")
     parser.add_argument("--framework-cache", type=Path, help="reuse matching bytes from a framework dependency cache")
     args = parser.parse_args(argv)
     try:
         result = collect(args.directory, serial=args.serial, adb=args.adb, reuse=args.reuse,
-                         framework_cache=args.framework_cache)
+                         framework_cache=args.framework_cache, shell_transfer=args.shell_transfer)
     except (ArtifactError, OSError, ValueError, KeyError, subprocess.SubprocessError, ElementTree.ParseError) as error:
         if isinstance(error, subprocess.CalledProcessError):
             detail = error.stderr or error.stdout or "ADB command failed"
