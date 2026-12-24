@@ -96,6 +96,16 @@ def build_axml(tree=MANIFEST_TREE):
 
 
 class AxmlTests(unittest.TestCase):
+    def test_manifest_preserves_provider_attributes_and_scoped_metadata(self):
+        tags = [("name", ".Init"), ("authorities", "demo.init"), ("initOrder", 7), ("exported", False)]
+        child = ("meta-data", [("name", "key"), ("value", "provider")], [])
+        base = ("meta-data", [("name", "key"), ("value", "application")], [])
+        app = ("application", [], [base, ("provider", tags, [child])])
+        result = parse_axml(build_axml(("manifest", [("package", "demo"), ("split", "feature")], [app])))
+        self.assertEqual(result["split"], "feature")
+        self.assertEqual(result["metadata"], {"key": "application"})
+        self.assertEqual(result["providers"], [{"attributes": dict(tags), "metadata": {"key": "provider"}}])
+
     def test_manifest_scopes_metadata_and_validates_end_tag(self):
         nested = ("meta-data", [("name", "component"), ("value", "child")], [])
         raw = build_axml(("manifest", [], [("application", [], [("activity", [], [nested])])]))

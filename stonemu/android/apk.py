@@ -107,11 +107,12 @@ class ApkSet:
             return None
         return self._read(self.assets[name], "assets/" + name, 16 * 1024 * 1024)
 
-    def manifest(self, *, limit=8 * 1024 * 1024):
-        """Parse the base APK AndroidManifest.xml; synthetic APKs may have none."""
+    def manifest(self, path=None, *, limit=8 * 1024 * 1024):
+        """Parse one archive's AndroidManifest.xml, defaulting to the base APK."""
         if not self.archives:
             return {}
-        path = next(iter(self.archives))
+        if path is None:
+            path = next(iter(self.archives))
         z = self._index[path]
         try:
             z.getinfo("AndroidManifest.xml")

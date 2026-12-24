@@ -136,6 +136,7 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
     depth = 0
     elements = []
     metadata = {}
+    providers = []
     stack = []
     chunk_count = 0
     while position + 8 <= end:
@@ -192,14 +193,19 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
             if depth > 64:
                 raise ArtifactError("AXML element nesting limit")
             stack.append(name)
-            if stack == ["manifest", "application", "meta-data"]:
+            if stack == ["manifest", "application", "provider"]:
+                providers.append({"attributes": {key: value for key, value in attributes.items()
+                                                  if isinstance(value, (str, int, bool))}, "metadata": {}})
+            if stack in (["manifest", "application", "meta-data"],
+                         ["manifest", "application", "provider", "meta-data"]):
                 key = attributes.get("name")
                 if isinstance(key, str) and key:
                     value = attributes.get("value")
                     if value is None and "resource" in attributes:
                         value = attributes.get("resource")
                     if isinstance(value, (str, int, bool)):
-                        metadata[key] = value
+                        target = metadata if depth == 3 else providers[-1]["metadata"]
+                        target[key] = value
             if depth <= 2 and name in ("manifest", "application", "uses-sdk"):
                 elements.append({"name": name, "attrs": attributes, "depth": depth})
         elif chunk_type == RES_XML_END_ELEMENT_TYPE:
@@ -223,12 +229,15 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
     result = {
         "package": None, "version_code": None, "version_name": None,
         "min_sdk": None, "target_sdk": None, "application": {}, "metadata": metadata,
+        "providers": providers, "split": None,
     }
     for element in elements:
         attrs = element["attrs"]
         if element["name"] == "manifest" and element["depth"] == 1:
             if isinstance(attrs.get("package"), str):
                 result["package"] = attrs["package"]
+            if isinstance(attrs.get("split"), str):
+                result["split"] = attrs["split"]
             if isinstance(attrs.get("versionCode"), int) and not isinstance(attrs.get("versionCode"), bool):
                 result["version_code"] = attrs["versionCode"]
             if isinstance(attrs.get("versionName"), str):
