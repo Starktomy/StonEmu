@@ -198,6 +198,8 @@ StonEMU 默认串行执行客体线程。每个工作线程都有独立栈、TLS
 
 ## 开发与验证
 
+**JNI 和 NDK 行为测试禁止直接调用 Python handler。** JNI 测试通过当前线程的 `JNIEnv` 函数表调用，NDK 测试通过客体函数入口执行。新增或修改测试时，请参考[测试规范与示例](stonemu/docs/jni-boundary.md#6-jni-与-ndk-测试规范)。
+
 ```powershell
 py -3.10 -B -X utf8 -m stonemu.verify
 py -3.10 -m pip wheel . --no-deps --wheel-dir dist

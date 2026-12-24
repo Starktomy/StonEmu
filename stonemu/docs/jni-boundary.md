@@ -239,3 +239,38 @@ Python 调用 `install_builtin_models(..., options=...)` 时，同名服务配�
 - Java model 的动作是显式边界值；修改模型会改变 native 分支结果，因此报告中始终保留
   model 的 SHA256、来源和 `environment_complete=false`。
 - 没有 ART/DEX、真实传感器/网络/ContentProvider 或并发线程调度。
+
+## 6. JNI 与 NDK 测试规范
+
+**测试 Java 模型或 NDK 接口的行为时，禁止直接调用 Python handler。**
+这条规则也适用于测试辅助函数、工作线程和嵌套回调。直接调用会跳过部分参数传递和返回值编码，
+即使函数表槽位、线程环境或浮点寄存器有误，测试也可能通过。
+
+| 测试目标 | 调用方式 |
+|---|---|
+| Java 实例方法或静态方法 | 使用 [JavaCalls](../tests/java_calls.py) 的 `self.call()`、`self.static()`，已有 JNI 会话可用 `call_java()`。这些工具通过 `FindClass`、`GetMethodID` 或 `GetStaticMethodID` 查找方法，再调用 `Call*MethodA` |
+| 非虚调用、普通变参、`va_list` 或特定 JNI 槽位 | 使用 `method_id()` 和 `table_call()`，或直接从当前线程的 `JNIEnv` 读取函数地址并执行。按待测路径检查寄存器、栈参数或异常 |
+| 已注册的 native 方法 | 使用 `jni.call_native()` 调用客体入口 |
+| NDK 接口 | 用 `android.resolve(name)` 等方式解析客体入口，再用 `machine.call()` 执行。已在客体回调中时使用 `machine.call_nested()` 和 `machine.nested_stack_pointer()` |
+
+测试可以用 `jni.object()`、`jni.string()` 准备数据，用 `jni.register()` 注册回调，也可以在调用后检查模型状态。
+执行待测行为时，不得从 `jni.handlers` 或 `android.functions` 取出函数直接执行，也不得直接调用
+`jni._invoke()`、`jni.dispatch()` 或 `jni._builtin_invoke()`。代码审查时，遇到这类调用应要求改用上表中的入口。
+
+下面的测试通过 JNI 写入并读回负整数，同时检查类型不匹配时返回的默认值。
+
+```python
+from stonemu.tests.java_calls import JavaCalls
+
+
+class BundleTests(JavaCalls):
+    def test_signed_int_and_long_default(self):
+        bundle = self.j.object("android/os/Bundle")
+        key = self.s("count")
+        self.call(bundle, "putInt", "(Ljava/lang/String;I)V", key, -7)
+        self.assertEqual(self.call(bundle, "getInt", "(Ljava/lang/String;)I", key), -7)
+        self.assertEqual(self.call(bundle, "getLong", "(Ljava/lang/String;J)J", key, 42), 42)
+```
+
+涉及参数布局或浮点返回时，参照 [test_java_calls.py](../tests/test_java_calls.py) 覆盖受影响的调用形式。
+预期 Java 异常时，可用 `self.assert_java_exception("java/lang/ClassCastException")` 核对异常类型并清除异常。
