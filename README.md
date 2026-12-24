@@ -59,6 +59,8 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 - `--split-apk` 可省略或重复指定。分包内同名资源按参数顺序覆盖，多个包提供同名原生库时会报错。
 - `--package-name` 设置虚拟安装路径和默认进程名，默认值为 `stonemu`。上例的基础包位于客体的 `/data/app/com.example.app/base.apk`。
 
+工作区会读取基础包 `AndroidManifest.xml` 中可解析的包名、版本、SDK 和应用元数据，保存到 `apk_metadata`。虚拟安装路径仍由 `--package-name` 控制。
+
 ### 系统依赖与工作区
 
 `init` 递归解析 ELF 的 `DT_NEEDED`，按 SONAME 优先使用已提供的镜像，再查找 APK，最后从 SDK 按需加载系统库。
@@ -67,7 +69,7 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 |---|---|
 | `libc.so`、`libm.so`、`libdl.so`、`ld-android.so`、`libz.so`、`libc++.so`、`liblog.so` | 按需加载 |
 | `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、`libnativewindow.so`、`libvulkan.so`、`libsqlite.so` | 按需加载。部分框架依赖缺失，未提供 GPU 驱动 |
-| `libandroid.so`、`libactivitymanager_aidl.so`、`libutils.so` | 按需加载真实 ELF。StonEMU 继续提供 Looper、传感器和 APK 资源模型，详见[框架依赖与限制](stonemu/docs/android-platform.md#libandroidso-与框架依赖) |
+| `libandroid.so`、`libactivitymanager_aidl.so`、`libutils.so` | 按需加载真实 ELF。StonEMU 提供 Looper、传感器回放、Choreographer 和 APK 资源模型，详见[框架依赖与限制](stonemu/docs/android-platform.md#libandroidso-与框架依赖) |
 
 工作区保存选中的 ELF、APK、时区数据及平台配置，并在重新打开时核对大小和 SHA256。运行中的 `dlopen` 还可按需加载未预载的 APK 或 SDK 库。后者需要安装包中与工作区记录的哈希一致的 SDK 文件。
 
@@ -126,6 +128,15 @@ entry = loader.images[work.target].address("android_get_device_api_level")
 print(machine.call(entry))  # 33
 ```
 
+### 定位构造函数超时
+
+```powershell
+py -3.10 -m stonemu boot workspace/app --constructor-instructions 2000000 --constructor-timeout 10 `
+  --initialization-timeout 60 --profile-constructors --report workspace/app/startup.json --quiet
+```
+
+在报告的 `constructors` 中按 `image` 和 `rva` 定位入口。`stop_reason` 区分指令耗尽、单次超时和整批超时。`--profile-constructors` 额外记录每次耗时，会影响报告的逐字节复现。动态 `dlopen` 沿用调用方预算。
+
 ### JNI 与 Java 模型
 
 对于导出 `JNI_OnLoad` 的库，先用 `boot --jni` 查看注册结果。需要应用 Java 回调时，在 `init` 或运行时用 `--java-model` 提供模型。
@@ -137,6 +148,8 @@ py -3.10 -m stonemu boot workspace/app --jni --java-model java.json `
 py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-plan.json `
   --report workspace/app/jni-run.json --quiet
 ```
+
+`--builtin-models` 可配合 `--jni` 或 `jni-call` 启用内置的 Java 和 Android 方法。绑定 APK 后，`Context.getAssets()` 与 `AssetManager.close()` 由平台提供。
 
 `jni-call` 会执行构造函数和 `JNI_OnLoad`，再按类名、方法名和 JNI 签名调用已注册方法。模型与计划的格式见 [Java/JNI 指南](stonemu/docs/jni-boundary.md)。
 
@@ -167,7 +180,7 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
 
 默认采用严格模式。遇到未建模的系统调用、实际执行到的未解析函数或缺失的 Java 行为时会停止。环境文件可设置 `"mode": "compat"` 启用有限回退，报告会记录替代行为。默认情况下，超过 `max_events` 的事件只按类型计入 `events_overflow`。显式指定 `call(event_budget=...)` 时，超过调用预算或全局上限都会停止。详见[架构与执行限制](stonemu/docs/architecture.md)。
 
-StonEMU 默认使用单线程模型。`pthread_create` 将工作线程登记到 `deferred_threads`，`pthread_join` 或 `pthread_detach` 在当前线程上同步执行一次入口函数。Java 行为由声明式模型提供，当前不执行 ART/DEX。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
+StonEMU 默认串行执行客体线程。每个工作线程都有独立栈、TLS 和 JNIEnv。`sched_yield` 可调度一个就绪任务，`pthread_join` 和 `pthread_detach` 会执行尚未完成的入口并回收资源。Java 行为由平台和应用模型提供，当前不执行 ART/DEX。客体文件和网络请求不会转发给宿主。**一次调用成功只说明该输入在当前环境下完成，真机行为仍需独立验证。**
 
 ## 分析工具与扩展
 
@@ -176,6 +189,7 @@ StonEMU 默认使用单线程模型。`pthread_create` 将工作线程登记到 
 | 比较 ELF、查看字符串和 ARM64 指令 | `inspect`、`diff`、`strings`、`native-disasm`、`xrefs`、`scan-pattern` |
 | 研究字节码 VM | `extract`、`scan-dispatch`、`handlers-from-dispatch`、`disasm`、`vm` |
 | 接入新的 ELF 构建 | [构建适配与验证流程](stonemu/docs/new-build.md) |
+| 配置传感器回放、帧回调和离线 Binder 事务 | [Android 平台配置](stonemu/docs/android-platform.md#事件与离线服务) |
 | 分析 API 33 内存映射、框架依赖和初始化耗时 | [内核对照与五组 libandroid 回归](stonemu/docs/api33-memory.md) |
 | 保存、恢复或导入快照 | [快照格式与 Python API](stonemu/docs/snapshots.md) |
 | 扩展 CPU 后端、VFS、JNI 或调试器 | [接口定义](stonemu/interfaces.py) · [模块分工](stonemu/docs/architecture.md) |

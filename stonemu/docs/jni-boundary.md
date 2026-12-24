@@ -174,7 +174,18 @@ adapter 声明的 runtime hook（未知 hook 或 adapter 未提供时直接失�
 处理，不是 ART 的异常传播规则。`JNI_OnLoad` 若返回不支持的版本或留下 pending
 exception，CLI 会失败并保留 `jni_onload_pending_exception`。
 
-## 4. 限制
+## 4. 平台对象与内置模型
+
+`--builtin-models` 配合 `--jni` 或 `jni-call` 启用额外 Java 方法，包含应用上下文、包信息、
+字符串、集合和部分 JCA 行为。可选依赖用 `python -m pip install ".[jca]"` 安装。
+内置模型不执行 DEX。非虚调用会检查声明类，字段访问会校验实例或静态属性、类型和接收者。
+
+绑定 JNI 时，平台为 `android/content/res/AssetManager.mObject:J` 登记字段。
+同一个 Java 对象的不同引用共享字段和关闭状态。绑定 APK 后，`Context.getAssets()` 获取管理器，
+`AAssetManager_fromJava` 检查当前线程的 JNIEnv 和对象归属。字段 ID 和管理器令牌仅在模拟器会话内有效。
+详见 [APK 和资源](android-platform.md#apk-和资源)。
+
+## 5. 限制
 
 - 对象生命周期是会话级句柄，不模拟 ART 局部/全局引用计数或 GC。
 - 类层次只使用 `class_hierarchy` 显式声明的关系和上述内建规则。方法查找不做继承/重载解析，未注册方法直接停止。

@@ -33,6 +33,7 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `android/vfs.py` | `MemoryVFS`：`VFSProvider` 的内存虚拟文件系统实现 |
 | `android/resolver.py`、`procfs.py` | 动态虚拟文件、设备节点、进程和线程状态 |
 | `android/properties.py`、`logcat.py`、`ashmem.py` | 只读属性区、客体日志、共享页 |
+| `android/events.py`、`binder.py` | Looper、传感器和帧回调、可选 NDK Binder 事务回放 |
 | `android/linker.py` | 在客体调用栈上执行延迟装载的 IFUNC 与构造函数 |
 | `android/apk.py`、`assets.py` | 基础包与分包索引、NDK 资源句柄 |
 | `android/formatting.py` | printf 子集、AAPCS64 GP/FP 变参读取 |
@@ -56,7 +57,7 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 ## 四条运行路径
 
 1. **冷启动诊断**：装载/重定位 → 构造函数 → 可选 JNI_OnLoad。缺依赖就报告。
-   没有 ART、App framework、完整文件系统、信号处理器或工作线程调度器。
+   不运行 ART，尚未模拟完整应用框架、文件系统、信号处理和抢占式调度。
 2. **快照函数探针**：相同哈希/基址的 ELF → 明确映射的快照 → 从已知 native 入口调用。
    不是任意线程寄存器/Android 进程的透明恢复。
 3. **expanded VM 探针**：目标 ELF → 该构建 handler 表与约定 → runtime dump → 原始
@@ -120,7 +121,7 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 `malloc/calloc/realloc` 在加载内置 `libc.so` 时绑定真实 Scudo。为补偿 Unicorn 的
 AArch64 TBI 数据访问限制，平台通过 `runtime_library_patches` 对库 SHA256 和 24 条
 精确字节校验后，把内部 chunk header tag 的 ORR 指令在内存中替换为 `ADD #0`，并记录
-`runtime-code-patch`。匿名映射可用 `mremap` 扩缩和迁移，`MAP_FIXED` 可在预留区内替换页面。
+`runtime-code-patch`。匿名映射、VFS 文件和 ashmem 可用 `mremap` 扩缩和迁移，`MAP_FIXED` 可在预留区内替换页面。
 `madvise` 支持匿名页丢弃和惰性释放，`msync` 支持共享文件区间写回。
 具体限制见[内存映射与框架回归](api33-memory.md)。`free` 是显式 guard：`alloc_boundary`/
 harness 分配记审计事件并忽略，位于 mmap 预留区的真实分配指针尾调用解析到的真实 `free`；
@@ -150,17 +151,20 @@ VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进�
 命名 `PR_SET_VMA(0x53564d41)`（记录 `prctl-vma-name`）；其他选项停止。
 网络访问、DNS 和未建模信号默认失败。对已允许的套接字，`offline_network: true` 让带目标
 地址的 `sendto` 返回 `-ENETUNREACH` 并记录替代。平台支持到内存日志服务的本地数据报。
-`clone` 无调度器时失败。单线程模型下 `pthread_create` 登记工作线程并返回句柄。
-`pthread_join` 或 `pthread_detach` 在调用方栈和 TLS 上同步运行一次入口函数，结束后
-记录 `deferred-thread-run` 并回收句柄。重复使用或找不到句柄返回 `ESRCH`（3），
-等待正在执行的上层线程或自身返回 `EDEADLK`（35）。没有并发调度。
+`clone` 仍未实现。单线程模式下，`pthread_create` 把任务加入 FIFO 就绪队列。
+`Android.run_deferred_threads(limit=1)` 执行一次调度，省略上限时处理本轮开始时已就绪的任务。
+`sched_yield` 可执行另一项就绪任务，嵌套让出最多进入两层工作线程。
+每个工作线程拥有独立栈、TP、errno 和 JNIEnv。模型 pthread 键在退出时最多执行四轮析构。
+`pthread_join` 或 `pthread_detach` 负责执行尚未运行的任务并回收其栈和线程区。
+重复使用已回收的句柄返回 `ESRCH`，等待正在执行的上层线程或自身返回 `EDEADLK`。
+这套调度串行执行，无法复现抢占和锁竞争。
 `alloc_boundary` 用于显式运行时边界对象；在无真实 `free`
 提供者或模型堆场景下，guest `free` 会记录 `boundary-free-ignored` 而不释放；普通未知/
 重复 free 仍立即停止。真实 `libc` 分配器模式下，边界对象仍由上述 guard 审计忽略，
 真实 mmap 分配指针交给真实 `free`。
 
 Java 方法需按 class/name/descriptor/static 注册；JNI 对象生命周期是研究会话持有，
-不是 ART 引用计数/垃圾回收。未注册 Java 方法、非虚调用等未建模 slot 会停止；
+未模拟 ART 引用计数和垃圾回收。非虚调用检查声明类。未注册方法和未知 slot 会停止。
 `GetPrimitiveArrayCritical`/`GetStringCritical` 以带 `isCopy=1` 的副本建模。
 `--java-model` 的命名对象/方法动作是显式边界，独立计划调用之间清空 pending exception
 会写入 `jni-plan` 事件。
@@ -185,15 +189,17 @@ vreg 匹配/替换、来源说明）。hook 在计划调用显式给出 `activat
 `Dl_info` 并记录 `dladdr` 替代；这不是完整 Android linker 语义。
 环境可用 `model_libraries` 将 soname 映射到已建模符号列表，形成无真实 ELF 的模型库句柄；
 `dlsym` 对模型库句柄只返回该库声明的符号，未声明符号仍是 `dlsym-missing`。内建的
-`libandroid.so` [按需加载](android-platform.md#libandroidso-与框架依赖)，保留 `ALooper_*`、`ASensor*`
-模型，绑定 APK 后提供 `AAsset*`。环境的 `data_symbol_models`
+`libandroid.so` [按需加载](android-platform.md#libandroidso-与框架依赖)，提供 [Looper、传感器和帧回调](android-platform.md#事件与离线服务)，绑定 APK 后提供 `AAsset*`。环境的 `data_symbol_models`
 可按符号名声明缺失强数据符号的大小和适用镜像。重定位时仅对未解析的对象符号分配
 零填充存储并记录 `data-symbol-model`。每项最多 1 MiB，总计最多 16 MiB。
 
 当前页权限按 `PT_LOAD` 页合并，支持 VERSYM/VERDEF/VERNEED 名称匹配与隐藏版本筛选、
-静态 `PT_TLS` 布局和 `R_AARCH64_TLS_TPREL64`、bionic AArch64 GNU IFUNC resolver ABI、
+`PT_TLS` 模板、`DTPMOD64`、`DTPREL64`、`TPREL64`、`TLSDESC`、bionic AArch64 GNU IFUNC resolver ABI、
 延迟 `GLOB_DAT/JUMP_SLOT` 解析，以及与 bionic 布局一致的 TLS/TCB/DTV harness 槽位。
-不实现完整 linker namespace、COPY relocation、通用动态 TLS 分配、动态 unload 或完整
+按 [Android 13 bionic](https://android.googlesource.com/platform/bionic/+/android-13.0.0_r1/libc/private/bionic_elf_tls.h) 的 DTV 布局为每个线程维护模块地址。
+静态 TLS 从重定位后的初值区复制，动态 TLS 由描述符、`__tls_get_addr` 或 `dlsym` 按需分配。
+动态单模块最多 8 MiB，对齐最多 4 KiB，并受模型堆预算约束。初始执行模型需要剩余静态空间。
+不实现完整 linker namespace、COPY relocation、动态 unload 或完整
 Android linker 语义；导入解析顺序为 manifest 加载顺序，不得据此宣称与 Android 完全一致。
 
 ## 明确未验证

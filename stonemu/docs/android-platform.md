@@ -1,6 +1,6 @@
 # Android 13 Native 平台
 
-当前运行环境为 API 33、arm64-v8a、单进程和单个执行线程。系统目录、设备和日志都在
+当前运行环境为 API 33、arm64-v8a、单进程和串行调度的客体线程。系统目录、设备和日志都在
 模拟器内实现。不会读取宿主的同名文件、连接宿主 logd 或采集设备数据。
 
 ## 库的来源与生命周期
@@ -10,9 +10,9 @@
 3. 工作区保存实际选用的 ELF、APK、时区数据、平台参数和动态库清单。加载时重验大小和 SHA256。
 4. `dlopen` 先复用已加载镜像，支持模型库和未预载的 APK、SDK 库。SDK 文件按创建工作区时记录的
    哈希校验。若需要把工作区搬到缺少这些 SDK 文件的机器，可在创建时用 `--dependency` 预载。
-5. 新镜像按现有静态 TLS 区容量分配空间，执行新增重定位、IFUNC 和构造函数。
+5. 新镜像登记 TLS 模块，执行新增重定位、IFUNC 和构造函数。
    客体回调继续使用原调用的栈和执行预算。重复打开增加引用计数，最后一次 `dlclose`
-   后保留映射，重新打开可复用。尚未实现卸载析构、完整命名空间和通用动态 TLS。
+   后保留映射，重新打开可复用。尚未实现卸载析构、完整命名空间和模块 ID 复用。
 6. `RuntimeCheckpoint` 支持在一次装载完成后保存状态。恢复更早的检查点会同时恢复
    镜像集合、符号索引、句柄、内存、日志与资源读取位置。磁盘快照仍要求相同镜像身份和基址。
 
@@ -24,11 +24,11 @@ SDK `lib64/` 还提供 `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、
 ## libandroid.so 与框架依赖
 
 新工作区通过 `DT_NEEDED` 或首次 `dlopen` 按需加载真实 `libandroid.so`。
-没有依赖或调用时不会预载。StonEMU 继续提供 `ALooper_*`、`ASensor*` 模型，
+没有依赖或调用时不会预载。StonEMU 继续提供 `ALooper_*`、`ASensor*`、`AChoreographer*` 模型，
 绑定 APK 后还提供 `AAsset*`。SDK 按需补齐 `libactivitymanager_aidl.so` 和 `libutils.so`，
 分别提供 `android::ActivityManager` 和 `android::String16` 的构造函数。
 平台仅为 SONAME 和 SHA256 匹配的 SDK 镜像启用数据模型。默认环境下，仍有 5 个缺失的
-强数据符号使用零填充存储，报告中会记录 `data-symbol-model`。读取这些值可能改变程序分支。
+强数据符号在重定位时分配零填充存储，报告中会记录 `data-symbol-model`。接入 JNI 后平台可初始化其中一个字段，其余四个仍需对应提供库。
 构造函数执行成功不代表 Binder 服务、传感器或其他 Android 框架功能可用。
 
 | 符号 | 已验证的提供方 | 使用范围 |
@@ -37,7 +37,7 @@ SDK `lib64/` 还提供 `libEGL.so`、`libGLESv2.so`、`libGLESv3.so`、
 | `Region::INVALID_REGION` | `libui.so`，本次 Android 13 构建的 `libinput.so` 也有导出 | 图形区域对象，依赖对应构建的对象布局 |
 | `IThermalStatusListener::descriptor` | `libpowermanager.so` | 热状态监听的 Binder 接口描述符，本次构建还需要 `android.hardware.power-V3-cpp.so` |
 | `LayerMetadata` 虚表 | `libgui.so` | 需要匹配的图形依赖与可调用的虚函数 |
-| `gAssetManagerOffsets` | `libandroid_runtime.so` | 仍需 Android 运行时设置 JNI 字段，APK 资源读取优先使用 StonEMU 的 `AAsset*` 模型 |
+| `gAssetManagerOffsets` | `libandroid_runtime.so` | 接入 JNI 后，空槽写入 `AssetManager.mObject:J` 的模型字段 ID。只写入 SDK 数据模型或哈希匹配的已验证提供库 |
 
 如需验证前三项，可使用同一系统构建的四个可选库。在 PowerShell 中将 `$libs` 指向本地库目录，
 下面的命令只影响新建的测试工作区。检查 `substitutions` 里的 `data-symbol-model` 记录，
@@ -55,8 +55,8 @@ py -3.10 -m stonemu boot workspace/framework-check --constructors --timer-1ms
 
 ## 内存与框架回归
 
-ARM64 系统调用支持匿名映射的原址扩缩、迁移、指定目标地址和保留源地址，
-也支持文件映射的区间写回和缩容。默认 SDK 保持 16 个按需加载的库。
+匿名、VFS 文件和 ashmem 支持原址扩缩、迁移、固定目标和保留源地址。
+文件共享视图与普通 I/O 同步，`dup` 和 `fcntl` 复制的描述符共享打开状态，分别保存 `FD_CLOEXEC`。默认 SDK 保持 16 个按需加载的库。
 可选测试可从本地目录选用同构建的框架库，独立检查每个数据符号的提供方和未解析函数。
 详见[内存语义、性能测量与五组回归](api33-memory.md)。
 
@@ -65,8 +65,8 @@ ARM64 系统调用支持匿名映射的原址扩缩、迁移、指定目标地�
 | 路径 | 来源或行为 |
 |---|---|
 | `/proc/self/maps`、`/proc/<pid>/maps` | 打开时按客体已映射内存区域生成，包含权限、地址、模块路径和栈。未提交的虚拟地址保留区不在列表内 |
-| `/proc/self/{stat,status,comm,cmdline}` | 使用客体 PID、UID、线程名和 `process_name`，进程只描述当前执行线程 |
-| `/proc/self/fd`、`/proc/self/task/<pid>` | 提供模拟器维护的描述符链接和单线程视图。支持绝对路径 `readlinkat` |
+| `/proc/self/{stat,status,comm,cmdline}` | 使用客体 PID、UID、线程名和 `process_name`，可读取当前执行线程的状态 |
+| `/proc/self/fd`、`/proc/self/task/<tid>` | 提供描述符链接与活动工作线程视图。支持绝对路径 `readlinkat` |
 | `/proc/self/exe` | `readlink` 返回合成启动路径 `/system/bin/app_process64`，没有随包提供 ART 可执行文件 |
 | `/proc/{cpuinfo,uptime,stat,meminfo}` | 从 CPU 数、客体时钟、内存预算和已映射字节生成简化值。空闲时间仅为合成值 |
 | `/dev/{zero,null,random,urandom}` | 零字节流、空设备和与 `getrandom` 共用的可重放随机源，随机数据只用于离线模拟 |
@@ -112,14 +112,68 @@ py -3.10 -m stonemu boot workspace/example --report reports/example.json
 
 - 显式提供基础包和各分包。虚拟路径是 `/data/app/<package-name>/base.apk` 和同目录下的分包原文件名。
   默认名称为 `stonemu`。不解析包管理器的安装记录，也不执行 DEX 或校验应用签名。
-- 工作区按 SHA256 固定输入。APK 最多 32 个，合计最多 512 MiB。只读取 `lib/arm64-v8a/` 与
+- 工作区按 SHA256 固定输入。APK 最多 32 个，合计最多 512 MiB。读取基础包二进制清单的包名、版本、SDK 与应用元数据，并访问 `lib/arm64-v8a/` 与
   `assets/` 的选中条目，支持 ZIP 存储和 Deflate。重复库名报错，同路径资源后指定的分包优先。
   单库上限 128 MiB，单个资源上限 16 MiB，打开资源的总上限 64 MiB。
-- JNI 模型需提供 `android/content/res/AssetManager` 对象。可用 `AAssetManager_fromJava`
+- 绑定 JNI 后，`Context.getAssets()` 会缓存独立的 `AssetManager`，也可以直接构造该类。可用 `AAssetManager_fromJava`
   取得管理器，用 `AAssetManager_open` 打开相对于 `assets/` 的路径。
   资源支持 `AAsset_read`、`AAsset_seek[64]`、`AAsset_getLength[64]`、
   `AAsset_getRemainingLength[64]`、`AAsset_getBuffer` 和 `AAsset_close`。
-  目前没有 Android 资源表、限定符筛选或完整 Java 框架。
+  `AssetManager.close()` 使同一对象的所有别名失效，已打开的资源可继续读取和关闭。
+  再次调用 `getAssets()` 将创建新管理器。目前没有 Android 资源表、限定符筛选或完整 Java 框架。
+
+## 事件与离线服务
+
+用 `--environment environment.json` 为一次运行提供环境。下面的配置包含两个加速度样本和一个示例服务。
+
+```json
+{
+  "clocks_ns": {"1": 0, "7": 0},
+  "frame_interval_ns": 16666667,
+  "sensors": [
+    {
+      "type": 1,
+      "name": "Replay accelerometer",
+      "min_delay_us": 10000,
+      "events": [
+        {"timestamp_ns": 10000000, "values": [0.0, 0.0, 9.81]},
+        {"timestamp_ns": 20000000, "values": [0.5, 0.0, 9.8]}
+      ]
+    }
+  ],
+  "binder_services": {
+    "demo": {
+      "descriptor": "test.IDemo",
+      "transactions": {
+        "1": {"request_hex": "07000000", "reply_hex": "2a000000"},
+        "2": {"oneway": true}
+      }
+    }
+  }
+}
+```
+
+### 传感器和显示
+
+默认传感器清单为空。最多配置 128 个传感器和合计 65,536 条按时间排序的样本。
+时间戳按 `CLOCK_BOOTTIME` 的纳秒计，未提供该时钟时使用单调时间。每条样本包含 1 至 16 个浮点数。
+队列从启用时刻开始取样，`setEventRate` 按微秒过滤。ARM64 每条 `ASensorEvent` 为 104 字节。
+`ALooper_pollOnce` 在客体时间内推进到事件或超时，返回队列标识、唤醒值 -1、回调值 -2 或超时值 -3。
+负超时且无未来事件时也立即返回 -3。队列的 fd 只标记事件来源，不能用于通用文件读写。
+
+在当前线程调用 `ALooper_prepare` 后获取 Choreographer。普通和延迟回调在后续帧执行。
+API 33 的 Vsync 回调在回调期间可读取一条合成时间线，预期显示时间为下一帧，截止时间取帧间隔的 75%。
+刷新率回调报告配置的固定帧间隔。每次轮询最多派发同一帧的 16 个回调。没有物理显示器、GPU 或 SensorService。
+
+### Binder
+
+仅当提供 `binder_services` 时，启用 `libbinder_ndk.so` 模型。服务查找立即返回，未声明的服务返回空。
+通过 `AIBinder_Class_define` 和 `AIBinder_associateClass` 匹配描述符后，用
+`AIBinder_prepareTransaction` 创建输入。上例事务 1 写入一个小端 Int32 值 7，返回 42。
+事务 2 需要单向标志。请求、回复均为按 4 字节对齐的 Parcel 应用载荷，不含内核和接口令牌头。
+每份载荷最多 1 MiB。模型支持标量、字符串、游标、强引用和快照。事务消费输入并清空其指针，
+未知事务返回 -74，载荷或方向不匹配返回 -22。可配置非正整数 `status` 回放错误。
+这些规则只供离线重放，未实现 Binder 驱动、跨进程 FD、死亡通知或系统服务发现。
 
 ## 参考源码
 
