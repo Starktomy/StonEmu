@@ -97,10 +97,12 @@ namespace.vendor_only.visible = true
         imports = ["ALooper_prepare", "AAsset_read", "strlen", "__system_property_find"]
         bridge = ["__loader_dlopen", "__loader_dlsym", "free"]
         libandroid = elf_image(soname="libandroid.so", export="ALooper_prepare")[0]
+        libdl = elf_image(soname="libdl.so", export="dlopen")[0]
         primary, _ = elf_image(soname="libart.so", export="JNI_GetCreatedJavaVMs",
-                               needed=["libandroid.so"] if initial else [],
+                               needed=["libdl.so", "libandroid.so"] if initial else ["libdl.so"],
                                imports=bridge + (imports if initial else []))
-        for path, data in ((ART_ELF, primary), ("/system/lib64/libandroid.so", libandroid)):
+        for path, data in ((ART_ELF, primary), ("/system/lib64/libandroid.so", libandroid),
+                           ("/system/lib64/libdl.so", libdl)):
             file = self.bundle / "rootfs" / path[1:]
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(data)
@@ -162,14 +164,18 @@ namespace.vendor_only.visible = true
         for missing in ("AAsset_read", "strlen", "__system_property_find"):
             self.assertEqual(m.call(dlsym, [0, m.alloc(missing.encode() + b"\0")]), 0)
             self.assertEqual(bindings[missing], "unresolved-trap")
-        with self.assertRaisesRegex(ExecutionError, "unmodeled import: AAsset_read"):
-            m.call(calls["AAsset_read"])
         self.assertFalse(android.data_symbol_models)
         self.assertFalse(android.model_libraries)
         self.assertEqual(loader.resolve("free")[1], "guest-ownership-guard")
         self.assertEqual(loader.resolve("__loader_dlopen")[1], "virtual-linker-abi")
+        address, provider = loader.resolve("dlopen")
+        self.assertEqual(provider, "libdl.so")
+        self.assertEqual(m.call(address, [41]), 42)
+        self.assertEqual(loader.resolve("syscall")[1], "virtual-kernel-abi")
         self.assertFalse(any(row["provider"] == "android-model" for row in loader.bindings))
         self.assertFalse(any(row["provider"] == "data-symbol-model" for row in loader.bindings))
+        with self.assertRaisesRegex(ExecutionError, "unmodeled import: AAsset_read"):
+            m.call(calls["AAsset_read"])
 
     def test_art_initial_relocations_keep_the_pinned_native_abi(self):
         self.check_native_bindings(initial=True)
@@ -196,12 +202,18 @@ namespace.vendor_only.visible = true
             "imports": {"fixture_value": {
                 "kind": "constant", "value": 42, "source": "unit fixture"}},
             "model_libraries": {"libfixture.so": ["getpid"]},
+            "runtime_import_overrides": ["getuid"],
+            "entropy": {"source": "unit fixture", "rules": [{"op": "rand", "values": [42]}]},
         }
-        _, android, loader = work.build(environment=environment)
+        m, android, loader = work.build(environment=environment)
         self.assertEqual(loader.resolve("fixture_value")[1], "explicit-import-model")
         self.assertEqual(loader.resolve("getpid")[1], "explicit-model-library")
         self.assertNotEqual(loader.resolve("getpid")[1], "android-model")
         self.assertEqual(android.native_binding_provider("fixture_value"), "explicit-import-model")
+        self.assertEqual(loader.resolve("getuid")[1], "explicit-runtime-override")
+        address, provider = loader.resolve("rand")
+        self.assertEqual(provider, "deterministic-entropy")
+        self.assertEqual(m.call(address), 42)
 
     def test_art_replay_handles_cannot_shadow_pinned_libraries(self):
         work = self.prepare_native_binding_fixture(initial=False)

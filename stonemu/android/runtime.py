@@ -289,10 +289,9 @@ class Android(SyscallHandler):
         self._explicit_runtime_bindings = frozenset(overrides)
         if native_art:
             # The workspace still supplies the linker ABI and owns its boundary memory.
-            boundaries = [name for name in self.functions
-                          if name.startswith("__loader_") or name in LINKER_FALLBACKS]
+            boundaries = [name for name in self.functions if name.startswith("__loader_")]
             boundaries.append("free")
-            self._native_boundary_bindings = frozenset(boundaries)
+            self._native_boundary_bindings = frozenset(boundaries) | LINKER_FALLBACKS
         else:
             boundaries = model_symbols
         self.runtime_import_overrides = frozenset(overrides + entropy_imports + boundaries)
@@ -434,6 +433,8 @@ class Android(SyscallHandler):
     def native_binding_provider(self, name):
         if not self.native_art:
             return "android-model"
+        if name in self.generic_models:
+            return "explicit-import-model"
         if name == "free":
             return "guest-ownership-guard"
         if name in self._native_boundary_bindings:
@@ -444,9 +445,9 @@ class Android(SyscallHandler):
             return "explicit-runtime-override"
         if name in self._model_library_bindings:
             return "explicit-model-library"
-        if name in self.generic_models:
-            return "explicit-import-model"
-        return "explicit-native-art-override"
+        if name == "syscall":
+            return "virtual-kernel-abi"
+        raise ArtifactError("unclassified ART import binding: " + name)
 
     def resolve(self, name):
         if (self.native_art and name not in self.generic_models and name not in self.runtime_import_overrides
