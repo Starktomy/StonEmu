@@ -2185,6 +2185,16 @@ class Android(SyscallHandler):
             query = mounts.statfs if number == 43 else mounts.fstatfs
             result = query(self, *args[:2])
             return self.error(-result) if explicit and result < 0 else result
+        if number in (82, 83):  # fsync / fdatasync on the guest's in-memory filesystem.
+            fd = args[0]
+            record = self.fds.get(fd)
+            if record is None or record.get("flags", 0) & O_PATH:
+                return self.error(9) if explicit else -9
+            file = record.get("file", {})
+            if file.get("mode", 0) & 0o170000 not in (0o100000, 0o040000):
+                return self.error(22) if explicit else -22
+            self._sync_file_mmaps(fd=fd)
+            return 0
         if number == 48:  # AArch64 faccessat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
                 return -9  # Only AT_FDCWD is modeled.

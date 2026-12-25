@@ -40,6 +40,29 @@ class PlatformIOTests(unittest.TestCase):
         self.raw(57, fd)
         return self.m.read(self.buf, n)
 
+    def test_file_sync_through_arm64_syscalls(self):
+        m, android = self.m, self.a
+        svc = 0x100000
+        m.map(svc, 4096, 5, "svc")
+        m.write(svc, bytes.fromhex("010000d4c0035fd6"), force=True)
+
+        def syscall(number, *args):
+            return m.call(svc, args, registers={UC_ARM64_REG_X8: number})
+
+        android.add_file("/data/sync", bytes(4096))
+        name = m.alloc(b"/data/sync\0")
+        fd = syscall(56, -100, name, 2)
+        view = syscall(222, 0, 4096, 3, 1, fd, 0)
+        for number, value in ((82, b"first"), (83, b"final")):
+            m.write(view, value)
+            self.assertEqual(syscall(number, fd), 0)
+            self.assertEqual(android.files["/data/sync"]["content"][:5], value)
+        path = syscall(56, -100, name, 0x200000)
+        self.assertEqual(syscall(82, path), (-9) & MASK64)
+        self.assertEqual(syscall(83, 9999), (-9) & MASK64)
+        event = syscall(19, 0, 0)
+        self.assertEqual(syscall(82, event), (-22) & MASK64)
+
     def test_proc_guest_state(self):
         self.assertEqual(self.read("/proc/self/cmdline"), b"demo\0")
         self.assertIn(b"Uid:\t1010", self.read("/proc/42/status"))
