@@ -154,6 +154,19 @@ namespace.vendor_only.visible = true
     def test_art_dynamic_sdk_match_keeps_the_pinned_native_abi(self):
         self.check_native_bindings(initial=False)
 
+    def test_old_art_manifest_replay_tables_are_removed(self):
+        work = self.prepare_native_binding_fixture(initial=False)
+        manifest_path = self.work / "workspace.json"
+        document = json.loads(manifest_path.read_bytes())
+        document["environment"]["model_libraries"] = {"libandroid.so": ["ALooper_prepare"]}
+        document["environment"]["data_symbol_models"] = {
+            "legacy_symbol": {"size": 8, "image": "libandroid.so", "provider": "legacy"}}
+        manifest_path.write_text(json.dumps(document), encoding="utf-8")
+        reopened = Workspace(self.work)
+        _, android, _ = reopened.build()
+        self.assertFalse(android.model_libraries)
+        self.assertFalse(android.data_symbol_models)
+
     def test_art_replay_handles_cannot_shadow_pinned_libraries(self):
         work = self.prepare_native_binding_fixture(initial=False)
         for soname in ("libandroid.so", "libclient.so"):
