@@ -125,6 +125,8 @@ py -3.10 -m stonemu run example.apk --headless --bundle reports/art-api33 `
 可用 `py -3.10 -m stonemu.tests.art_api33 --help` 查看真实 ART 回归样例的构建参数。样例覆盖 Provider 顺序、资源、文件读写、主线程消息、`JNI_OnLoad` 及 Native 回调 Java。
 `py -3.10 -m stonemu.tests.art_looper_api33 --help` 提供原生 Looper 专项回归，覆盖 IdleHandler、跨线程唤醒及 100 毫秒延迟消息，并检查实际 ARM64 epoll 调用。
 
+`py -3.10 -m stonemu.tests.art_native_bindings_api33 --help` ?? NDK ????????? APK ? ARM64 ?????? `AAssetManager`?`ALooper` ? Bionic ?? API?????????????? ART ELF???? Python ???
+
 ## 调用函数
 
 ### 原生函数与缓冲区
