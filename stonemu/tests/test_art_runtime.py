@@ -13,7 +13,7 @@ from stonemu.core.machine import MASK64
 from stonemu.errors import ArtifactError, ExecutionError
 from stonemu.io import digest
 from stonemu.runtime import load_manifest
-from stonemu.runtime.art import ART_ELF, ART_ROOT, LINKER_CONFIG, prepare, probe
+from stonemu.runtime.art import ART_ELF, ART_ROOT, FRAMEWORK_RUNTIME, LINKER_CONFIG, install_bundle, prepare, probe
 from stonemu.runtime.collect_art import _preload_names
 from stonemu.workspace import Workspace
 from .fixtures import elf_image
@@ -72,6 +72,26 @@ namespace.vendor_only.visible = true
 
     def save_manifest(self):
         (self.bundle / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+
+    def test_install_art_resources_and_use_default_bundle(self):
+        path = "/system/lib64/" + FRAMEWORK_RUNTIME
+        data = elf_image(soname=FRAMEWORK_RUNTIME)[0]
+        (self.bundle / "rootfs" / path[1:]).write_bytes(data)
+        self.manifest["files"].append({"guest_path": path, "sha256": digest(data), "size": len(data)})
+        self.save_manifest()
+        installed = self.root / "sdk33" / "art"
+        with patch("stonemu.runtime.art.ANDROID_API33_ART", installed):
+            with self.assertRaisesRegex(ArtifactError, "ART resources are missing"):
+                prepare(self.work)
+            result = install_bundle(self.bundle)
+            self.assertEqual(result["manifest_sha256"], digest((self.bundle / "manifest.json").read_bytes()))
+            self.assertEqual(install_bundle(self.bundle), result)
+            self.bundle.rename(self.root / "original-export")
+            prepare(self.work)
+            self.assertTrue(Workspace(self.work).art)
+            (installed / "rootfs" / path[1:]).write_bytes(b"modified")
+            with self.assertRaisesRegex(ArtifactError, "artifact identity mismatch"):
+                prepare(self.root / "other")
 
     def prepare_native_binding_fixture(self, *, initial):
         imports = ["ALooper_prepare", "AAsset_read", "strlen", "__system_property_find"]

@@ -73,10 +73,12 @@ def parser():
                       help="repeatable hash-bound workspace VFS file mapping")
     art_init = sub.add_parser("art-init", help="prepare an offline Android 13 ARM64 ART workspace")
     art_init.add_argument("directory", type=Path)
-    art_init.add_argument("--bundle", required=True, type=Path, help="directory with manifest.json and rootfs")
+    art_init.add_argument("--bundle", type=Path, help="override the installed API 33 ART export")
     art_init.add_argument("--framework-cache", type=Path, help="matching platform library cache, when required by the bundle")
     art_init.add_argument("--apk", type=Path, help="base APK for headless execution")
     art_init.add_argument("--split-apk", type=Path, action="append", default=[])
+    art_install = sub.add_parser("art-install", help="install a verified export into the API 33 SDK resources")
+    art_install.add_argument("bundle", type=Path, help="complete local ART export with manifest.json and rootfs")
     art_probe = sub.add_parser("art-probe", help="call the guest ART VM APIs and check the real JNI function table")
     art_probe.add_argument("workspace", type=Path)
     art_probe.add_argument("--query-only", action="store_true", help="initialize ELF and query existing VM count")
@@ -86,7 +88,7 @@ def parser():
     apk_run = sub.add_parser("run", help="cold-start an Android 13 ARM64 APK in a local headless process")
     apk_run.add_argument("apk", type=Path)
     apk_run.add_argument("--headless", action="store_true", help="select headless execution (default)")
-    apk_run.add_argument("--bundle", required=True, type=Path, help="pinned Android 13 ARM64 export")
+    apk_run.add_argument("--bundle", type=Path, help="override the installed API 33 ART export")
     apk_run.add_argument("--split-apk", type=Path, action="append", default=[])
     apk_run.add_argument("--framework-cache", type=Path)
     apk_run.add_argument("--workspace", type=Path, help="retain the prepared inputs in a new workspace")
@@ -480,6 +482,9 @@ def main(argv=None):
                   "apk_paths": result.get("apk_paths", []),
                   "modules": len(result["modules"]), "vfs_files": len(result.get("vfs_files", [])),
                   "has_adapter": "adapter" in result, "has_handlers": "handlers" in result})
+        elif args.command == "art-install":
+            from .runtime.art import install_bundle
+            emit(install_bundle(args.bundle))
         elif args.command == "art-init":
             from .runtime.art import prepare
             result = prepare(args.directory, args.bundle, args.framework_cache, apk=args.apk, splits=args.split_apk)

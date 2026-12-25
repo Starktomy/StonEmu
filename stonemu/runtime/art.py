@@ -11,6 +11,7 @@ import zipfile
 from ..core.elf import MAX_IMAGES, Elf
 from ..errors import ArtifactError, ExecutionError, ResearchError
 from ..io import checked_bytes, child_path, digest, integer, parse_json, read_bytes
+from . import ANDROID_API33_ART
 
 
 ART_ROOT = "/apex/com.android.art"
@@ -49,6 +50,11 @@ def _identity(row):
 
 
 def _read_catalog(bundle, framework_cache):
+    if bundle is None:
+        bundle = ANDROID_API33_ART
+        if not (bundle / "manifest.json").is_file():
+            raise ArtifactError("API 33 ART resources are missing: install a complete export with art-install "
+                                "or supply --bundle")
     path = Path(bundle) / "manifest.json"
     raw = read_bytes(path, limit=8 * 1024 * 1024)
     manifest = parse_json(raw, path.name)
@@ -198,7 +204,48 @@ def _library_graph(files, available):
     return initial, all_libraries
 
 
-def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
+def _boot_classpath(environment, files):
+    for path in environment["environ"]["BOOTCLASSPATH"].split(":"):
+        try:
+            with zipfile.ZipFile(files[path][0]) as archive:
+                if not any(re.fullmatch(r"classes[0-9]*\.dex", item.filename) for item in archive.infolist()):
+                    raise ArtifactError("boot classpath JAR contains no DEX: " + path)
+        except (OSError, zipfile.BadZipFile) as error:
+            raise ArtifactError("invalid boot classpath JAR: " + path) from error
+
+
+def install_bundle(bundle, directory=None):
+    """Install a complete, verified ART export as one SDK resource tree."""
+    directory = Path(directory) if directory is not None else ANDROID_API33_ART
+    bundle = Path(bundle).resolve()
+    manifest, sha, files, available = _read_catalog(bundle, None)
+    environment = _environment(manifest, files)
+    _, libraries = _library_graph(files, available)
+    if FRAMEWORK_RUNTIME not in libraries or sum(row[2] for row in files.values()) > 1024 * 1024 * 1024:
+        raise ArtifactError("the default ART runtime requires a complete Android Framework export within 1 GiB")
+    _boot_classpath(environment, files)
+    if directory.exists():
+        _, current_sha, current, _ = _read_catalog(directory, None)
+        if current_sha != sha:
+            raise ArtifactError("a different ART runtime is already installed: " + str(directory))
+        for host, digest_value, size in current.values():
+            checked_bytes(host, digest_value, size=size)
+    else:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".stonemu-art-install-", dir=directory.parent) as temp:
+            stage = Path(temp) / "art"
+            stage.mkdir()
+            for guest, (host, digest_value, size) in files.items():
+                output = child_path(stage / "rootfs", guest[1:])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(checked_bytes(host, digest_value, size=size))
+            (stage / "manifest.json").write_bytes(checked_bytes(bundle / "manifest.json", sha))
+            stage.rename(directory)
+    return {"ok": True, "directory": str(directory), "manifest_sha256": sha, "files": len(files),
+            "art_apex_version": manifest["active_apex_versions"]["com.android.art"]}
+
+
+def prepare(directory, bundle=None, framework_cache=None, *, apk=None, splits=()):
     """Validate platform inputs and publish a portable workspace after it reopens."""
     from ..workspace import Workspace, create
 
@@ -218,13 +265,7 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
         platform_files[path] = available[path]
     if sum(row[2] for row in platform_files.values()) > 1024 * 1024 * 1024:
         raise ArtifactError("ART platform files exceed 1 GiB")
-    for path in environment["environ"]["BOOTCLASSPATH"].split(":"):
-        try:
-            with zipfile.ZipFile(files[path][0]) as archive:
-                if not any(re.fullmatch(r"classes[0-9]*\.dex", item.filename) for item in archive.infolist()):
-                    raise ArtifactError("boot classpath JAR contains no DEX: " + path)
-        except (OSError, zipfile.BadZipFile) as error:
-            raise ArtifactError("invalid boot classpath JAR: " + path) from error
+    _boot_classpath(environment, files)
     bundle_info = {
         "schema": 1,
         "manifest_sha256": bundle_sha,
@@ -248,8 +289,8 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
     return doc
 
 
-def run_apk(apk, bundle, *, splits=(), framework_cache=None, workspace=None, **options):
-    """Import and cold-start an APK with an explicitly supplied Android 13 bundle."""
+def run_apk(apk, bundle=None, *, splits=(), framework_cache=None, workspace=None, **options):
+    """Import and cold-start an APK with the installed or explicitly supplied ART runtime."""
     options.setdefault("activity", "auto")
     if options.get("loop_ms") is None:
         diagnostic = options.get("entry") is not None or options.get("main_messages") or options.get("activity_actions")

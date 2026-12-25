@@ -11,6 +11,7 @@ RUNTIME_ROOT = Path(__file__).resolve().parent.parent / "resources" / "android"
 ANDROID_API33_SDK = RUNTIME_ROOT / "sdk33"
 ANDROID_API33_DIR = ANDROID_API33_SDK / "lib64"
 ANDROID_API33_MANIFEST = ANDROID_API33_SDK / "manifest.json"
+ANDROID_API33_ART = ANDROID_API33_SDK / "art"
 TZDATA = "apex/com.android.tzdata/etc/tz/tzdata"
 
 

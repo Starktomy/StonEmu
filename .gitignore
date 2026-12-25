@@ -6,3 +6,4 @@ workspace/
 artifacts/
 reports/
 __pycache__/
+stonemu/resources/android/sdk33/art/

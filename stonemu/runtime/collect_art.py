@@ -249,7 +249,10 @@ def collect(directory, *, serial, adb="adb", reuse=None, framework_cache=None, s
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
+    from . import ANDROID_API33_ART
+
+    parser.add_argument("directory", nargs="?", type=Path, default=ANDROID_API33_ART,
+                        help="export directory (default: the installed API 33 ART resources)")
     parser.add_argument("--serial", required=True, help="serial of the Android 13 ARM64 device to read")
     parser.add_argument("--adb", default="adb", help="ADB executable")
     parser.add_argument("--shell-transfer", action="store_true", help="copy files through adb exec-out cat")
