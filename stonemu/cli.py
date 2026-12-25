@@ -36,6 +36,11 @@ def _art_execution_options(command):
     command.add_argument("--environment", type=Path, help="override ART workspace environment fields")
     command.add_argument("--main-messages", type=int, default=0,
                          help="dispatch at most this many ready main Looper messages after startup")
+    activity = command.add_mutually_exclusive_group()
+    activity.add_argument("--activity", nargs="?", const="launcher", help="launch the manifest launcher or a named Activity")
+    activity.add_argument("--application-only", action="store_true", help="bind the Application without launching an Activity")
+    command.add_argument("--activity-action", choices=("restart", "recreate", "destroy"), action="append", default=[],
+                         help="run a lifecycle action after resume; repeat to exercise a sequence")
     command.add_argument("--entry", help="execute an APK's static ()I method, for example demo.Main#run")
     command.add_argument("--expect", type=int, help="expected signed integer from the APK entry")
     command.add_argument("--quiet", action="store_true", help="print a summary when writing a report")
@@ -506,7 +511,10 @@ def main(argv=None):
                 raise ArtifactError("report must be a new file")
             options = dict(timeout=args.timeout, instructions=args.instructions, vm_options=args.vm_option,
                            environment=load_json(args.environment) if args.environment else None,
-                           entry=args.entry, expected=args.expect, main_messages=args.main_messages)
+                           entry=args.entry, expected=args.expect, main_messages=args.main_messages,
+                           activity_actions=args.activity_action)
+            if args.application_only or args.activity is not None:
+                options["activity"] = False if args.application_only else args.activity
             if args.command == "run":
                 result = run_apk(args.apk, args.bundle, splits=args.split_apk, workspace=args.workspace,
                                  framework_cache=args.framework_cache, **options)
@@ -515,7 +523,8 @@ def main(argv=None):
                                start_application=args.start_application, **options)
             if args.report is not None and args.quiet:
                 write_json(args.report, result)
-                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "application", "entry", "error")
+                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "application", "activity", "entry",
+                                                   "error", "java_exception_text")
                       if key in result})
             else:
                 emit(result, args.report)

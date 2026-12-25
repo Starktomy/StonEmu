@@ -249,6 +249,7 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
 
 def run_apk(apk, bundle, *, splits=(), framework_cache=None, workspace=None, **options):
     """Import and cold-start an APK with an explicitly supplied Android 13 bundle."""
+    options.setdefault("activity", "auto")
     if workspace is not None:
         prepare(workspace, bundle, framework_cache, apk=apk, splits=splits)
         return probe(workspace, start_application=True, **options)
@@ -310,13 +311,27 @@ class ArtLibraries:
 
 def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_INSTRUCTIONS,
           vm_options=None, environment=None, entry=None, expected=None, framework=False,
-          start_application=False, main_messages=0, binder_domain=None, _after_start=None):
+          start_application=False, main_messages=0, activity=None, activity_actions=(), binder_domain=None, _after_start=None):
     from ..batch import timer_period
     from ..workspace import Workspace
 
     work = Workspace(directory)
     if work.art is None:
         raise ArtifactError("art-probe requires a workspace created by art-init")
+    if (not isinstance(activity_actions, (tuple, list)) or len(activity_actions) > 32 or
+            any(action not in ("restart", "recreate", "destroy") for action in activity_actions) or
+            "destroy" in activity_actions[:-1]):
+        raise ArtifactError("invalid Activity lifecycle actions (destroy must be last)")
+    if activity is False and activity_actions:
+        raise ArtifactError("Activity actions require an Activity launch")
+    if activity_actions and activity is None:
+        activity = "launcher"
+    if activity is False:
+        start_application = True
+    if activity is not None and activity is not False:
+        if not isinstance(activity, str) or not activity:
+            raise ArtifactError("Activity selection must be a component name or launcher")
+        start_application = True
     main_messages = integer(main_messages, "ART main message limit", maximum=10_000)
     if main_messages and not start_application:
         raise ArtifactError("ART main message dispatch requires application startup")
@@ -351,13 +366,23 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
     if environment is not None and not isinstance(environment, dict):
         raise ArtifactError("ART probe environment must be an object")
     settings = dict(work.doc["environment"])
+    selected_activity = None
     if "native_threads" not in settings:
         settings.update(native_threads=True, single_thread=False)
     if start_application:
         from .application import dispatch_main_messages, process_name, start_application as launch
+        from .components import activities, select_activity
 
-        settings.update(uid=10000, process_name=process_name(work.apk_metadata))
+        if activity is not None and activity is not False:
+            manifests = [work.packages.manifest(), *(work.packages.manifest(path)
+                         for path in work.apk_metadata["split_source_dirs"])]
+            definitions = activities(work.apk_metadata, manifests)
+            selected_activity = select_activity(work.apk_metadata, definitions, None if activity == "auto" else activity,
+                                                required=activity != "auto" or bool(activity_actions))
+        settings.update(uid=10000, process_name=selected_activity.process if selected_activity else process_name(work.apk_metadata))
     settings.update(environment or {})
+    if selected_activity is not None and settings["process_name"] != selected_activity.process:
+        raise ArtifactError("Activity must launch in its declared Android process")
     result = {"ok": False, "stage": "constructors", "art_bundle_sha256": work.art.info["manifest_sha256"],
               "vm_options": list(vm_options), "calls": [], "vm_created": False,
               "environment_sha256": digest(json.dumps(settings, sort_keys=True, allow_nan=False).encode())}
@@ -393,12 +418,22 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                     looper = _prepare_framework(machine, loader, jni, call, result)
                 if start_application:
                     app_loader = launch(work, android, jni, result)
+                    session = None
+                    if selected_activity is not None:
+                        from .activity import ActivitySession
+
+                        session = ActivitySession(android, jni, selected_activity, result)
+                        session.launch()
+                        for action in activity_actions:
+                            session.action(action)
                     if main_messages:
                         dispatch_main_messages(android, jni, looper, main_messages, result)
                 if entry is not None:
                     _run_entry(machine, jni, entry, expected, result, app_loader=app_loader)
                 if _after_start is not None:
                     _after_start(android, jni, app_loader, result)
+                if start_application and session is not None and session.report["stage"] != "destroyed" and session.finished():
+                    session.finish()
             result["ok"] = True
         except (ResearchError, OSError) as error:
             result["error"] = str(error)
