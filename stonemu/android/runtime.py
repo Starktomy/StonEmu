@@ -422,6 +422,15 @@ class Android(SyscallHandler):
             mtime = self.now // 10**9
         self.vfs.add_file(path, content, mtime=mtime, mode=mode, inode=inode)
 
+    def native_binding_provider(self, name):
+        if not self.native_art:
+            return "android-model"
+        if name == "free":
+            return "guest-ownership-guard"
+        if name.startswith("__loader_") or name in LINKER_FALLBACKS:
+            return "virtual-linker-abi"
+        return "android-model"
+
     def resolve(self, name):
         if (self.native_art and name not in self.generic_models and name not in self.runtime_import_overrides
                 and name not in LINKER_FALLBACKS and name != "syscall"

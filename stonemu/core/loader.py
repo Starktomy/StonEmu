@@ -340,11 +340,17 @@ class Loader:
                                resolver=hex(resolver), resolved=hex(resolved))
         return self.ifunc_cache[key]
 
+    def _runtime_provider(self, name):
+        if self.runtime is None:
+            return "android-model"
+        provider = getattr(self.runtime, "native_binding_provider", None)
+        return provider(name) if provider is not None else "android-model"
+
     def resolve(self, name, requester=None, version=None):
         if name in self.runtime_first and self.runtime is not None:
             resolved = self.runtime.resolve(name)
             if resolved is not None:
-                return resolved, "android-model"
+                return resolved, self._runtime_provider(name)
         found = self._find_provider(name, version)
         if found is not None:
             image, symbol = found
@@ -361,7 +367,7 @@ class Loader:
         if self.runtime is not None:
             address = self.runtime.resolve(name)
             if address is not None:
-                return address, "android-model"
+                return address, self._runtime_provider(name)
         return None, None
 
     def relocate(self):
@@ -433,7 +439,7 @@ class Loader:
                     resolved = self.runtime.resolve(symbol.name)
                     if resolved is None:
                         raise Unsupported("runtime-first import has no model: " + symbol.name)
-                    value, provider = resolved, "android-model"
+                    value, provider = resolved, self._runtime_provider(symbol.name)
                     binding["resolution"] = "runtime-first-override"
                 elif symbol.defined and (symbol.visibility in (1, 2, 3) or symbol.info >> 4 == 0):
                     provider = image.key

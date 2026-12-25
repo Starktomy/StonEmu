@@ -146,6 +146,8 @@ namespace.vendor_only.visible = true
             m.call(calls["AAsset_read"])
         self.assertFalse(android.data_symbol_models)
         self.assertFalse(android.model_libraries)
+        self.assertEqual(loader.resolve("free")[1], "guest-ownership-guard")
+        self.assertEqual(loader.resolve("__loader_dlopen")[1], "virtual-linker-abi")
         self.assertFalse(any(row["provider"] == "data-symbol-model" for row in loader.bindings))
 
     def test_art_initial_relocations_keep_the_pinned_native_abi(self):
