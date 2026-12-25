@@ -6,9 +6,10 @@ import struct
 from threading import Condition
 
 from ..errors import ExecutionError, Unsupported
-from .binder_parcel import (BinderNode, BinderObject, Parcel, ParcelReader, ParcelWriter,
-                            COMMAND_LIMIT, FLAT_OBJECT, SYSTEM_PARCEL_HEADER,
-                            TYPE_BINDER, TYPE_HANDLE, TYPE_WEAK_BINDER, TYPE_WEAK_HANDLE)
+from .binder_parcel import (BinderNode, BinderObject, BinderFile, BinderBuffer, BinderFdArray, Parcel, ParcelReader,
+                            ParcelWriter, COMMAND_LIMIT, FLAT_OBJECT, BUFFER_OBJECT, FD_ARRAY_OBJECT,
+                            SYSTEM_PARCEL_HEADER, TYPE_BINDER, TYPE_HANDLE, TYPE_WEAK_BINDER, TYPE_WEAK_HANDLE,
+                            TYPE_FD, TYPE_PTR, TYPE_FDA)
 
 
 BINDER_PATH = "/dev/binder"
@@ -21,6 +22,7 @@ BINDER_THREAD_EXIT = 0x40046208
 BINDER_VERSION = 0xC0046209
 BINDER_ENABLE_ONEWAY_SPAM_DETECTION = 0x40046210
 BC_TRANSACTION, BC_REPLY = 0x40406300, 0x40406301
+BC_TRANSACTION_SG, BC_REPLY_SG = 0x40486311, 0x40486312
 BC_FREE_BUFFER = 0x40086303
 BC_INCREFS, BC_ACQUIRE, BC_RELEASE, BC_DECREFS = range(0x40046304, 0x40046308)
 BC_INCREFS_DONE, BC_ACQUIRE_DONE = 0x40106308, 0x40106309
@@ -32,7 +34,8 @@ BR_TRANSACTION_COMPLETE, BR_DEAD_REPLY, BR_FAILED_REPLY = 0x7206, 0x7205, 0x7211
 BR_INCREFS, BR_ACQUIRE = 0x80107207, 0x80107208
 BR_DEAD_BINDER, BR_CLEAR_DEATH_NOTIFICATION_DONE = 0x8008720F, 0x80087210
 PING_TRANSACTION, INTERFACE_TRANSACTION = 0x5F504E47, 0x5F4E5446
-TF_ONE_WAY, TF_STATUS_CODE = 1, 8
+TF_ONE_WAY, TF_STATUS_CODE, TF_ACCEPT_FDS = 1, 8, 16
+FLAT_BINDER_FLAG_ACCEPTS_FDS = 0x100
 UNKNOWN_TRANSACTION = -74
 
 
@@ -74,6 +77,9 @@ class BinderDomain:
         self.notifications = {}
         self.events = []
         self.stopped = False
+        self.platform_services = None
+        self.file_transfers = []
+        self.shared_files = False
         self.context = BinderNode(descriptor="android.os.IServiceManager", handler=self._service_manager)
 
     def lock(self):
@@ -101,6 +107,44 @@ class BinderDomain:
         with self.lock():
             self.stopped = True
             self.notify()
+
+    def hold_files(self, process, parcel):
+        references = list(parcel.files())
+        if not references:
+            return
+        from ..android.memory import prepare_binder_file
+
+        for reference in references:
+            prepare_binder_file(process.android, reference.record)
+        for reference in references:
+            pending = next((entry for entry in self.file_transfers if entry[0] is reference.record), None)
+            if pending is None:
+                self.file_transfers.append([reference.record, 1])
+            else:
+                pending[1] += 1
+        parcel.files_held = bool(references)
+        self.shared_files |= parcel.files_held
+
+    def release_files(self, parcel):
+        if not parcel.files_held:
+            return
+        for reference in parcel.files():
+            pending = next(entry for entry in self.file_transfers if entry[0] is reference.record)
+            pending[1] -= 1
+            if pending[1] == 0:
+                self.file_transfers = [entry for entry in self.file_transfers if entry is not pending]
+                self.release_open_file(reference.record)
+        parcel.files_held = False
+
+    def release_open_file(self, record):
+        if any(entry[0] is record for entry in self.file_transfers) or any(
+                fd is record for process in self.processes for fd in process.android.fds.values()):
+            return
+        if "pipe" in record or "eventfd" in record:
+            record["poll_closed"] = True
+            if "pipe" in record:
+                record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
+        self.notify()
 
     def pin(self, node, caller=None):
         if node is None or node.pinned or node.owner is None or not node.alive:
@@ -202,6 +246,7 @@ class BinderProcess:
         self.references = {}
         self.deaths = {}
         self.buffers = {}
+        self.buffer_fds = {}
         self.free_spans = []
         self.max_threads = 0
         self.spam_detection = False
@@ -345,6 +390,8 @@ class BinderProcess:
                         data = self._materialize(item, tid)
                     except ValueError:
                         data = self._allocation_failure(item, tid)
+                    finally:
+                        self.domain.release_files(item.parcel)
                 elif isinstance(item, FailedReply):
                     self._finish_wait(tid, item.transaction)
                     data = _command(item.command)
@@ -399,18 +446,33 @@ class BinderProcess:
             else:
                 return -22
             return 0
-        if command == BC_TRANSACTION:
-            self._transact(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)))
+        if command in (BC_TRANSACTION, BC_TRANSACTION_SG):
+            extra = m.rq(arg + TRANSACTION.size) if command == BC_TRANSACTION_SG else None
+            self._transact(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)), extra)
             return 0
-        if command == BC_REPLY:
-            self._reply(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)))
+        if command in (BC_REPLY, BC_REPLY_SG):
+            extra = m.rq(arg + TRANSACTION.size) if command == BC_REPLY_SG else None
+            self._reply(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)), extra)
             return 0
         return -22
 
-    def _read_parcel(self, txn):
+    def _file_reference(self, fd):
+        record = self.android.fds.get(fd)
+        if record is None or record.get("flags", 0) & 0x200000:  # O_PATH
+            raise ValueError("invalid Binder file descriptor")
+        file = record.get("file", {})
+        if any(key in record for key in ("binder", "epoll", "socket", "directory")):
+            raise ValueError("unsupported Binder file descriptor type")
+        regular = file.get("mode", 0) & 0o170000 == 0o100000 and not file.get("device")
+        if not (regular or "ashmem" in file or "pipe" in record or "eventfd" in record):
+            raise ValueError("unsupported Binder file descriptor type")
+        return BinderFile(record)
+
+    def _read_parcel(self, txn, extra=None):
         _, _, _, flags, _, _, size, offsets_size, data, offsets = txn
         m = self.android.m
         if (size > COMMAND_LIMIT or offsets_size > COMMAND_LIMIT or offsets_size % 8 or
+                offsets_size // 8 > 4096 or (extra is not None and (extra > COMMAND_LIMIT or extra % 8)) or
                 not m.contains(data, size, 1) or not m.contains(offsets, offsets_size, 1)):
             raise ValueError("invalid Binder transaction buffers")
         raw = m.read(data, size) if size else b""
@@ -419,11 +481,60 @@ class BinderProcess:
                 raise ValueError("invalid Binder status-code parcel")
             return Parcel(status=struct.unpack("<i", raw)[0])
         objects = {}
-        previous = -FLAT_OBJECT.size
+        previous_end = 0
+        extra_used = 0
+        entries = []
+        fixups = {}
+
+        def parent_buffer(index, at, length, alignment):
+            if index >= len(entries):
+                raise ValueError("invalid Binder buffer parent")
+            base = entries[index]
+            parent = objects[base]
+            if not isinstance(parent, BinderBuffer) or at % alignment or at + length > len(parent.data):
+                raise ValueError("invalid Binder parent fixup")
+            intervals = fixups.setdefault(base, [])
+            if any(left < at + length and at < right for left, right in intervals):
+                raise ValueError("overlapping Binder parent fixups")
+            intervals.append((at, at + length))
+            return base, parent
+
         for offset, in struct.iter_unpack("<Q", m.read(offsets, offsets_size) if offsets_size else b""):
-            if offset % 4 or offset < previous + FLAT_OBJECT.size or offset + FLAT_OBJECT.size > size:
+            if offset % 4 or offset < previous_end or offset + 4 > size:
                 raise ValueError("invalid Binder object offsets")
+            kind, = struct.unpack_from("<I", raw, offset)
+            if kind == TYPE_PTR:
+                if extra is None or offset + BUFFER_OBJECT.size > size:
+                    raise ValueError("Binder buffer requires scatter-gather transaction")
+                _, flags, pointer, length, parent, parent_offset = BUFFER_OBJECT.unpack_from(raw, offset)
+                extra_used += _aligned(length)
+                if flags & ~1 or extra_used > extra or not m.contains(pointer, length, 1):
+                    raise ValueError("invalid Binder scatter-gather buffer")
+                parent_base = parent_buffer(parent, parent_offset, 8, 8)[0] if flags & 1 else None
+                objects[offset] = BinderBuffer(m.read(pointer, length) if length else b"", parent_base, parent_offset)
+                previous_end = offset + BUFFER_OBJECT.size
+                entries.append(offset)
+                continue
+            if kind == TYPE_FDA:
+                if extra is None or offset + FD_ARRAY_OBJECT.size > size:
+                    raise ValueError("Binder FD array requires scatter-gather transaction")
+                _, _, count, parent, parent_offset = FD_ARRAY_OBJECT.unpack_from(raw, offset)
+                if count > 1024:
+                    raise ValueError("Binder FD array exceeds resource limit")
+                base, buffer = parent_buffer(parent, parent_offset, count * 4, 4)
+                numbers = struct.unpack_from(f"<{count}I", buffer.data, parent_offset)
+                objects[offset] = BinderFdArray(tuple(self._file_reference(fd) for fd in numbers), base, parent_offset)
+                previous_end = offset + FD_ARRAY_OBJECT.size
+                entries.append(offset)
+                continue
+            if offset + FLAT_OBJECT.size > size:
+                raise ValueError("truncated Binder flat object")
             kind, object_flags, pointer, cookie = FLAT_OBJECT.unpack_from(raw, offset)
+            if kind == TYPE_FD:
+                objects[offset] = self._file_reference(pointer & 0xFFFFFFFF)
+                previous_end = offset + FLAT_OBJECT.size
+                entries.append(offset)
+                continue
             if kind in (TYPE_HANDLE, TYPE_WEAK_HANDLE):
                 node = self.handles.get(pointer & 0xFFFFFFFF)
                 if node is None:
@@ -441,10 +552,11 @@ class BinderProcess:
             else:
                 raise ValueError("unsupported Binder object type")
             objects[offset] = BinderObject(node, kind in (TYPE_WEAK_BINDER, TYPE_WEAK_HANDLE))
-            previous = offset
+            previous_end = offset + FLAT_OBJECT.size
+            entries.append(offset)
         return Parcel(raw, objects)
 
-    def _transact(self, tid, txn):
+    def _transact(self, tid, txn, extra=None):
         target, _, code, flags, *_ = txn
         node = self.handles.get(target & 0xFFFFFFFF)
         if node is None or not node.alive:
@@ -453,10 +565,14 @@ class BinderProcess:
                 self.enqueue(_command(BR_DEAD_REPLY), tid)
             return
         try:
-            parcel = self._read_parcel(txn)
+            parcel = self._read_parcel(txn, extra)
+            if any(parcel.files()) and (node.handler is not None or not node.flags & FLAT_BINDER_FLAG_ACCEPTS_FDS):
+                raise ValueError("Binder target does not accept file descriptors")
             for obj in parcel.objects.values():
-                self.domain.pin(obj.node, self)
-        except ValueError:
+                if isinstance(obj, BinderObject):
+                    self.domain.pin(obj.node, self)
+            self.domain.hold_files(self, parcel)
+        except (ValueError, ExecutionError):
             self.enqueue(_command(BR_TRANSACTION_COMPLETE), tid)
             if not flags & TF_ONE_WAY:
                 self.enqueue(_command(BR_FAILED_REPLY), tid)
@@ -491,10 +607,11 @@ class BinderProcess:
         try:
             node.owner.enqueue(transaction, destination)
         except ValueError:
+            self.domain.release_files(parcel)
             if not flags & TF_ONE_WAY:
                 self.enqueue(FailedReply(transaction, BR_FAILED_REPLY), tid)
 
-    def _reply(self, tid, txn):
+    def _reply(self, tid, txn, extra=None):
         calls = self.inflight.get(tid)
         if not calls:
             raise ValueError("Binder reply without transaction")
@@ -502,15 +619,25 @@ class BinderProcess:
         if not calls:
             self.inflight.pop(tid, None)
         try:
-            parcel = self._read_parcel(txn)
+            parcel = self._read_parcel(txn, extra)
+            if any(parcel.files()) and not call.flags & TF_ACCEPT_FDS:
+                raise ValueError("Binder caller does not accept reply file descriptors")
             for obj in parcel.objects.values():
-                self.domain.pin(obj.node, self)
-        except ValueError:
+                if isinstance(obj, BinderObject):
+                    self.domain.pin(obj.node, self)
+            self.domain.hold_files(self, parcel)
+        except (ValueError, ExecutionError):
             parcel = Parcel(status=-22)
         self.enqueue(_command(BR_TRANSACTION_COMPLETE), tid)
         if not call.sender.closed:
-            call.sender.enqueue(Transaction(self, call.tid, call.target, call.code, 0, parcel,
-                                            reply=True, reply_to=call), call.tid)
+            try:
+                call.sender.enqueue(Transaction(self, call.tid, call.target, call.code, 0, parcel,
+                                                reply=True, reply_to=call), call.tid)
+            except ValueError:
+                self.domain.release_files(parcel)
+                raise
+        else:
+            self.domain.release_files(parcel)
 
     def _finish_wait(self, tid, transaction):
         pending = self.waiting_calls.get(tid)
@@ -534,21 +661,63 @@ class BinderProcess:
         if parcel.status is not None:
             flags |= TF_STATUS_CODE
             data = bytearray(struct.pack("<i", parcel.status))
-        for offset, obj in parcel.objects.items():
-            node = obj.node
-            weak = obj.weak
-            if node is None:
-                fields = TYPE_WEAK_BINDER if weak else TYPE_BINDER, 0, 0, 0
-            elif node.owner is self:
-                fields = TYPE_WEAK_BINDER if weak else TYPE_BINDER, node.flags, node.pointer, node.cookie
-            else:
-                fields = TYPE_WEAK_HANDLE if weak else TYPE_HANDLE, 0, self.handle(node), 0
-            FLAT_OBJECT.pack_into(data, offset, *fields)
         offsets = b"".join(struct.pack("<Q", offset) for offset in sorted(parcel.objects))
-        payload = bytes(data).ljust(_aligned(len(data)), b"\0") + offsets
-        pointer = self._allocate_buffer(payload) if payload else 0
-        if payload and not pointer:
+        buffers = {offset: bytearray(obj.data) for offset, obj in parcel.objects.items() if isinstance(obj, BinderBuffer)}
+        extra_start = _aligned(len(data)) + len(offsets)
+        size = extra_start + sum(_aligned(len(value)) for value in buffers.values())
+        pointer = self._allocate_buffer(size) if size else 0
+        if size and not pointer:
             return self._allocation_failure(item, tid)
+        addresses = {}
+        position = pointer + extra_start
+        for offset, value in buffers.items():
+            addresses[offset] = position
+            position += _aligned(len(value))
+        installed = []
+        buffer_fds = []
+
+        def install(reference):
+            fd = self._receive_fd(reference.record)
+            installed.append((fd, reference.record))
+            return fd
+
+        try:
+            for offset, obj in parcel.objects.items():
+                if isinstance(obj, BinderFile):
+                    _, pad, _, cookie = FLAT_OBJECT.unpack_from(data, offset)
+                    FLAT_OBJECT.pack_into(data, offset, TYPE_FD, pad, install(obj), cookie)
+                elif isinstance(obj, BinderBuffer):
+                    struct.pack_into("<Q", data, offset + 8, addresses[offset])
+                    if obj.parent is not None:
+                        struct.pack_into("<Q", buffers[obj.parent], obj.parent_offset, addresses[offset])
+                elif isinstance(obj, BinderFdArray):
+                    for index, reference in enumerate(obj.files):
+                        fd = install(reference)
+                        struct.pack_into("<I", buffers[obj.parent], obj.parent_offset + index * 4, fd)
+                        buffer_fds.append((fd, reference.record))
+                else:
+                    node, weak = obj.node, obj.weak
+                    if node is None:
+                        fields = TYPE_WEAK_BINDER if weak else TYPE_BINDER, 0, 0, 0
+                    elif node.owner is self:
+                        fields = TYPE_WEAK_BINDER if weak else TYPE_BINDER, node.flags, node.pointer, node.cookie
+                    else:
+                        fields = TYPE_WEAK_HANDLE if weak else TYPE_HANDLE, 0, self.handle(node), 0
+                    FLAT_OBJECT.pack_into(data, offset, *fields)
+            if pointer:
+                payload = bytes(data).ljust(_aligned(len(data)), b"\0") + offsets
+                payload += b"".join(bytes(value).ljust(_aligned(len(value)), b"\0") for value in buffers.values())
+                self.android.m.write(pointer, payload, force=True)
+        except (ValueError, ExecutionError):
+            for fd, _ in installed:
+                self.android._close(fd)
+            self._release_buffer(pointer)
+            raise ValueError("Binder object delivery failed")
+        if buffer_fds:
+            self.buffer_fds[pointer] = buffer_fds
+        if installed:
+            self.domain.event("binder-fd-transfer", sender_pid=item.sender.android.pid, target_pid=self.android.pid,
+                              code=item.code, count=len(installed), reply=item.reply)
         if item.reply:
             self._finish_wait(tid, item.reply_to)
         elif not item.flags & TF_ONE_WAY:
@@ -561,8 +730,22 @@ class BinderProcess:
             target, cookie, item.code if not item.reply else 0, flags, sender_pid, sender_uid,
             len(data), len(offsets), pointer, offset_ptr))
 
-    def _allocate_buffer(self, data):
-        size = max(8, _aligned(len(data)))
+    def _receive_fd(self, record):
+        android = self.android
+        limit = min(android.rlimits.get(7, (1 << 20,))[0], 1 << 20)
+        fd = 10
+        while fd < limit and fd in android.fds:
+            fd += 1
+        if fd >= limit:
+            raise ValueError("Binder recipient descriptor table exhausted")
+        android.fds[fd] = record
+        android.fd_flags[fd] = 1  # Binder installs descriptors close-on-exec.
+        while android.next_fd in android.fds:
+            android.next_fd += 1
+        return fd
+
+    def _allocate_buffer(self, size):
+        size = max(8, _aligned(size))
         m = self.android.m
         for index, (address, available) in enumerate(self.free_spans):
             if available < size:
@@ -574,7 +757,6 @@ class BinderProcess:
                 self.free_spans.pop(index)
             else:
                 self.free_spans[index] = (address + size, available - size)
-            m.write(address, data.ljust(size, b"\0"), force=True)
             self.buffers[address] = size
             return address
         return 0
@@ -583,6 +765,9 @@ class BinderProcess:
         size = self.buffers.pop(address, 0)
         if not size:
             return
+        for fd, record in self.buffer_fds.pop(address, ()):
+            if self.android.fds.get(fd) is record:
+                self.android._close(fd)
         spans = sorted([*self.free_spans, (address, size)])
         self.free_spans = []
         for start, length in spans:
@@ -594,7 +779,11 @@ class BinderProcess:
 
     def thread_exit(self, tid):
         self.loopers.discard(tid)
-        self.replies.pop(tid, None)
+        for item in self.replies.pop(tid, ()):
+            if isinstance(item, Transaction):
+                self.domain.release_files(item.parcel)
+                if not item.reply and not item.flags & TF_ONE_WAY and not item.sender.closed:
+                    item.sender.enqueue(FailedReply(item), item.tid)
         self.waiting_calls.pop(tid, None)
         for call in self.inflight.pop(tid, []):
             if not call.sender.closed:
@@ -605,6 +794,13 @@ class BinderProcess:
             if self.closed:
                 return
             self.closed = True
+            for queue in (self.incoming, *self.replies.values()):
+                for item in queue:
+                    if isinstance(item, Transaction):
+                        self.domain.release_files(item.parcel)
+                queue.clear()
+            for address in list(self.buffers):
+                self._release_buffer(address)
             for node in self.nodes.values():
                 node.alive = False
             for process in self.domain.processes:

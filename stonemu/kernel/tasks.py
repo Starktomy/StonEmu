@@ -1,5 +1,6 @@
 """Deterministic guest threads sharing a Unicorn address space."""
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import struct
 import time
@@ -339,7 +340,9 @@ class TaskScheduler:
         for task in self.tasks.values():
             if task.poll_file is not None:
                 wait = task.wait
-                result = eventpoll.collect(self.android, task.poll_file, wait["output"], wait["count"])
+                domain = self.android.binder_domain
+                with domain.lock() if domain is not None and domain.shared_files else nullcontext():
+                    result = eventpoll.collect(self.android, task.poll_file, wait["output"], wait["count"])
                 if result:
                     self._resume(task, result)
             if task.binder_wait is not None:
@@ -355,12 +358,18 @@ class TaskScheduler:
 
     def _wait_external(self, deadline):
         domain = self.android.binder_domain
-        if domain is None or not domain.shared or not any(task.binder_wait for task in self.tasks.values()):
+        if domain is None or not domain.shared or not any(
+                task.binder_wait or (domain.shared_files and task.poll_file) for task in self.tasks.values()):
             return
         with domain.lock():
             while not self.ready:
                 self._poll_waiters()
                 if self.ready:
+                    return
+                if domain.stopped:
+                    for task in self.tasks.values():
+                        if task.poll_file is not None:
+                            self._resume(task, -4)
                     return
                 remaining = deadline - time.perf_counter()
                 if remaining <= 0:

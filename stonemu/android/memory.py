@@ -23,6 +23,10 @@ def _file_cache(android, file):
     m = android.m
     cache = file.get("mapped")
     size = _page_size(len(file["content"]))
+    if file.get("binder_shared") and not file.get("readonly"):
+        # A transferred open file can be mmap'ed by two Unicorn engines. Keep
+        # its backing stable while either engine is using mem_map_ptr.
+        size = max(size, 16 * 1024 * 1024)
     if cache is not None and len(cache) >= size:
         return cache
     buffers = {id(buf): len(buf) for _, _, buf, _ in m.shared_views if buf is not cache}
@@ -35,6 +39,20 @@ def _file_cache(android, file):
         m.replace_shared_buffer(cache, data)
     file["mapped"] = data
     return data
+
+
+def prepare_binder_file(android, record):
+    file = record.get("file", {})
+    if ("ashmem" in file or "pipe" in record or "eventfd" in record or
+            file.get("mode", 0) & 0o170000 != 0o100000 or file.get("binder_shared")):
+        return
+    file["binder_shared"] = True
+    if file.get("mapped") is not None:
+        try:
+            _file_cache(android, file)
+        except ExecutionError:
+            file.pop("binder_shared", None)
+            raise
 
 
 def write_cache(file, offset, data):
@@ -81,8 +99,15 @@ def _change_file_views(android, start, end, prot=None):
     if prot is None:
         active = {id(data) for _, _, data, _ in android.m.shared_views}
         for row in android.file_mmaps:
-            if row["shared"] and id(row["file"].get("mapped")) not in active:
-                row["file"].pop("mapped", None)
+            file = row["file"]
+            cache = file.get("mapped")
+            if not row["shared"] or cache is None or id(cache) in active:
+                continue
+            domain = android.binder_domain
+            if file.get("binder_shared") and domain is not None and any(
+                    data is cache for process in domain.processes for _, _, data, _ in process.android.m.shared_views):
+                continue
+            file.pop("mapped", None)
     android.file_mmaps = rows
 
 

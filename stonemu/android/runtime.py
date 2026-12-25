@@ -1246,9 +1246,13 @@ class Android(SyscallHandler):
         if "binder" in record and not any(r is record for r in self.fds.values()):
             record["binder"].close()
         if ("pipe" in record or "eventfd" in record) and not any(r is record for r in self.fds.values()):
-            record["poll_closed"] = True
-            if "pipe" in record:
-                record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
+            if self.binder_domain is not None and self.binder_domain.shared_files:
+                with self.binder_domain.lock():
+                    self.binder_domain.release_open_file(record)
+            else:
+                record["poll_closed"] = True
+                if "pipe" in record:
+                    record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
         return 0
 
     def _sync_file_mmaps(self, *, path=None, fd=None, start=0, end=1 << 64):
@@ -2026,7 +2030,14 @@ class Android(SyscallHandler):
         return self.syscall(m, explicit)
 
     def syscall(self, m, explicit=False):
-        result = self._syscall(m, explicit)
+        domain = self.binder_domain
+        if domain is not None and domain.shared:
+            with domain.lock():
+                result = self._syscall(m, explicit)
+                if domain.shared_files:
+                    domain.notify()
+        else:
+            result = self._syscall(m, explicit)
         if not explicit and result == -1:
             code, = struct.unpack("<i", m.read(self.errno, 4))
             return -code

@@ -51,10 +51,13 @@ class Guest:
             pos += 4 + length
         return status, results
 
-    def transaction(self, code, data=b"", *, handle=0, offsets=(), flags=0, reply=False):
+    def transaction(self, code, data=b"", *, handle=0, offsets=(), flags=0, reply=False, buffers_size=None):
         pointer = self.m.alloc(data) if data else 0
         offset_ptr = self.m.alloc(struct.pack(f"<{len(offsets)}Q", *offsets)) if offsets else 0
         entry = binder.TRANSACTION.pack(handle, 0, code, flags, 0, 0, len(data), len(offsets) * 8, pointer, offset_ptr)
+        if buffers_size is not None:
+            command = binder.BC_REPLY_SG if reply else binder.BC_TRANSACTION_SG
+            return struct.pack("<I", command) + entry + struct.pack("<Q", buffers_size)
         return struct.pack("<I", binder.BC_REPLY if reply else binder.BC_TRANSACTION) + entry
 
     def lookup(self, name):
@@ -80,6 +83,90 @@ class BinderDriverTests(unittest.TestCase):
         self.server = Guest(work, domain, 2000, 10001)
         self.client = Guest(work, domain, 3000, 10002)
         self.domain = domain
+
+    def publish(self):
+        server = self.server
+        header = struct.pack("<IiI", 0, -1, 0x53595354) + string16("android.os.IServiceManager")
+        prefix = header + string16("stonemu.files")
+        body = prefix + binder.FLAT_OBJECT.pack(binder.TYPE_BINDER, 0x100, server.m.alloc(8), server.m.alloc(8))
+        body += struct.pack("<iii", 12, 0, 8)
+        self.assertEqual(server.exchange(server.transaction(3, body, offsets=(len(prefix),)))[0], 0)
+        self.assertEqual(server.exchange(struct.pack("<I", binder.BC_ENTER_LOOPER), read=False), (0, []))
+        return self.client.lookup("stonemu.files")
+
+    def test_file_descriptor_transfer_shares_offset_and_mapping(self):
+        server, client = self.server, self.client
+        handle = self.publish()
+        client.android.add_file("/data/local/tmp/binder-shared", b"abcdef" + bytes(4096 - 6))
+        fd = client.syscall(56, -100, client.m.alloc(b"/data/local/tmp/binder-shared\0"), 2)
+        self.assertEqual(client.syscall(62, fd, 2, 0), 2)
+        original = client.syscall(222, 0, 4096, 3, 1, fd, 0)
+        body = binder.FLAT_OBJECT.pack(binder.TYPE_FD, 0, fd, 0)
+        self.assertEqual(client.exchange(client.transaction(100, body, handle=handle, offsets=(0,),
+                                                           flags=binder.TF_ACCEPT_FDS))[0], 0)
+        status, replies = server.exchange()
+        self.assertEqual(status, 0)
+        txn = next(payload for code, payload in replies if code == binder.BR_TRANSACTION)
+        *_, data, _ = binder.TRANSACTION.unpack(txn)
+        kind, _, received_fd, _ = binder.FLAT_OBJECT.unpack(server.m.read(data, 24))
+        self.assertEqual(kind, binder.TYPE_FD)
+        self.assertEqual(server.syscall(25, received_fd, 1), 1)  # F_GETFD, FD_CLOEXEC
+        output = server.m.alloc(8)
+        self.assertEqual(server.syscall(63, received_fd, output, 2), 2)
+        self.assertEqual(server.m.read(output, 2), b"cd")
+        self.assertEqual(client.syscall(62, fd, 0, 1), 4)
+        mapped = server.syscall(222, 0, 4096, 3, 1, received_fd, 0)
+        server.m.write(mapped + 4, b"XY")
+        self.assertEqual(client.m.read(original + 4, 2), b"XY")
+        self.assertEqual(client.syscall(57, fd), 0)
+        self.assertEqual(server.syscall(63, received_fd, output, 2), 2)
+        self.assertEqual(server.m.read(output, 2), b"XY")
+        reply = binder.FLAT_OBJECT.pack(binder.TYPE_FD, 0, received_fd, 0)
+        self.assertEqual(server.exchange(server.transaction(0, reply, offsets=(0,), reply=True))[0], 0)
+        self.assertEqual(server.syscall(57, received_fd), 0)
+        status, replies = client.exchange()
+        self.assertEqual(status, 0)
+        txn = next(payload for code, payload in replies if code == binder.BR_REPLY)
+        *_, data, _ = binder.TRANSACTION.unpack(txn)
+        _, _, fd, _ = binder.FLAT_OBJECT.unpack(client.m.read(data, 24))
+        self.assertEqual(client.syscall(62, fd, 0, 1), 6)
+        self.assertEqual(client.syscall(57, fd), 0)
+        self.assertFalse(self.domain.file_transfers)
+
+    def test_scatter_gather_nested_pointer_and_fd_array_lifetime(self):
+        server, client = self.server, self.client
+        handle = self.publish()
+        pair = client.m.alloc(8)
+        self.assertEqual(client.syscall(59, pair, 0x800), 0)
+        read_fd, write_fd = struct.unpack("<II", client.m.read(pair, 8))
+        self.assertEqual(client.syscall(64, write_fd, client.m.alloc(b"pipe"), 4), 4)
+        self.assertEqual(client.syscall(57, write_fd), 0)
+        child = client.m.alloc(b"child\0")
+        parent = client.m.alloc(struct.pack("<QII", child, read_fd, 0))
+        body = binder.BUFFER_OBJECT.pack(binder.TYPE_PTR, 0, parent, 16, 0, 0)
+        body += binder.BUFFER_OBJECT.pack(binder.TYPE_PTR, 1, child, 6, 0, 0)
+        body += binder.FD_ARRAY_OBJECT.pack(binder.TYPE_FDA, 0, 1, 0, 8)
+        self.assertEqual(client.exchange(client.transaction(101, body, handle=handle, offsets=(0, 40, 80),
+                                                           flags=1, buffers_size=24))[0], 0)
+        # The queued FD reference keeps the read endpoint alive after sender close.
+        self.assertEqual(client.syscall(57, read_fd), 0)
+        status, replies = server.exchange()
+        self.assertEqual(status, 0)
+        txn = next(payload for code, payload in replies if code == binder.BR_TRANSACTION)
+        *_, data, offsets = binder.TRANSACTION.unpack(txn)
+        self.assertEqual(struct.unpack("<3Q", server.m.read(offsets, 24)), (0, 40, 80))
+        parent = binder.BUFFER_OBJECT.unpack(server.m.read(data, 40))[2]
+        child = binder.BUFFER_OBJECT.unpack(server.m.read(data + 40, 40))[2]
+        self.assertEqual(server.m.rq(parent), child)
+        self.assertEqual(server.m.read(child, 6), b"child\0")
+        received_fd, = struct.unpack("<I", server.m.read(parent + 8, 4))
+        out = server.m.alloc(4)
+        self.assertEqual(server.syscall(63, received_fd, out, 4), 4)
+        self.assertEqual(server.m.read(out, 4), b"pipe")
+        self.assertEqual(server.syscall(63, received_fd, out, 4), 0)
+        self.assertEqual(server.exchange(struct.pack("<IQ", binder.BC_FREE_BUFFER, data), read=False), (0, []))
+        self.assertEqual(server.syscall(63, received_fd, out, 4), (-9) & MASK64)
+        self.assertFalse(self.domain.file_transfers)
 
     def test_cross_process_service_callback_and_death_through_driver(self):
         server, client = self.server, self.client

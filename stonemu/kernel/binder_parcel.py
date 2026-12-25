@@ -6,8 +6,11 @@ import struct
 COMMAND_LIMIT = 1024 * 1024
 SYSTEM_PARCEL_HEADER = 0x53595354
 FLAT_OBJECT = struct.Struct("<IIQQ")
+BUFFER_OBJECT = struct.Struct("<IIQQQQ")
+FD_ARRAY_OBJECT = struct.Struct("<IIQQQ")
 TYPE_BINDER, TYPE_HANDLE = 0x73622A85, 0x73682A85
 TYPE_WEAK_BINDER, TYPE_WEAK_HANDLE = 0x77622A85, 0x77682A85
+TYPE_FD, TYPE_PTR, TYPE_FDA = 0x66642A85, 0x70742A85, 0x66646185
 
 
 @dataclass(eq=False)
@@ -28,11 +31,38 @@ class BinderObject:
     weak: bool = False
 
 
+@dataclass(frozen=True)
+class BinderFile:
+    record: dict
+
+
+@dataclass(frozen=True)
+class BinderBuffer:
+    data: bytes
+    parent: int | None = None
+    parent_offset: int = 0
+
+
+@dataclass(frozen=True)
+class BinderFdArray:
+    files: tuple
+    parent: int
+    parent_offset: int
+
+
 @dataclass
 class Parcel:
     data: bytes = b""
     objects: dict = field(default_factory=dict)
     status: int | None = None
+    files_held: bool = False
+
+    def files(self):
+        for reference in self.objects.values():
+            if isinstance(reference, BinderFile):
+                yield reference
+            elif isinstance(reference, BinderFdArray):
+                yield from reference.files
 
 
 class ParcelReader:
@@ -65,9 +95,22 @@ class ParcelReader:
             raise ValueError("unterminated Binder string")
         return data[:length * 2].decode("utf-16-le")
 
+    def string8(self):
+        length = self.int()
+        if length == -1:
+            return None
+        if not 0 <= length <= COMMAND_LIMIT:
+            raise ValueError("invalid Binder UTF-8 string length")
+        data = self.take((length + 4) & ~3)
+        if data[length]:
+            raise ValueError("unterminated Binder UTF-8 string")
+        return data[:length].decode("utf-8")
+
     def binder(self):
         obj = self.parcel.objects.get(self.offset)
         kind, _, pointer, cookie = FLAT_OBJECT.unpack(self.take(24))
+        if obj is not None and not isinstance(obj, BinderObject):
+            raise ValueError("expected a Binder reference")
         if obj is None and (kind != TYPE_BINDER or pointer or cookie):
             raise ValueError("untracked Binder object")
         self.int()  # Android 13 binder stability representation.
@@ -92,6 +135,16 @@ class ParcelWriter:
 
     def long(self, value):
         self.data.extend(struct.pack("<Q", value & ((1 << 64) - 1)))
+        return self
+
+    def float(self, value):
+        self.data.extend(struct.pack("<f", value))
+        return self
+
+    def ints(self, values):
+        self.int(len(values))
+        for value in values:
+            self.int(value)
         return self
 
     def string(self, text):
