@@ -147,20 +147,24 @@ def load_runtime(root, record, images):
     return profile
 
 
-def environment_for(profile, environment):
+def environment_for(profile, environment, *, native_art=False):
     """Layer caller values over platform defaults without losing linker services."""
     if profile is None:
         return environment
     if not isinstance(environment, dict):
         raise ArtifactError("environment must be an object")
-    defaults = profile["environment"]
+    defaults = dict(profile["environment"])
+    if native_art:
+        # ART owns the userspace ABI even when its libraries match the SDK hashes.
+        defaults.pop("model_libraries", None)
+        defaults.pop("data_symbol_models", None)
     env = {**defaults, **environment}
     for key in ("properties", "auxv", "clocks_ns"):
         if not isinstance(environment.get(key, {}), dict):
             raise ArtifactError(key + " must be an object")
         env[key] = {**defaults[key], **environment.get(key, {})}
     env["properties"] = {**profile["build_properties"], **env["properties"]}
-    overrides = platform_overrides(profile, profile["libraries"], env["single_thread"])
+    overrides = [] if native_art else platform_overrides(profile, profile["libraries"], env["single_thread"])
     for key, base in (("directories", defaults["directories"]), ("runtime_import_overrides", overrides)):
         values = environment.get(key, [])
         if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
@@ -169,7 +173,7 @@ def environment_for(profile, environment):
     return env
 
 
-def mount_runtime(profile, android, images, *, strict_elf=False, sdk_data_models=True, native_binder=False):
+def mount_runtime(profile, android, images, *, packages=None, strict_elf=False, sdk_data_models=True, native_binder=False):
     if profile is None:
         return
     from ..android.resolver import AndroidResolver
@@ -177,7 +181,7 @@ def mount_runtime(profile, android, images, *, strict_elf=False, sdk_data_models
     android.vfs.resolver = AndroidResolver(android, native_binder=native_binder)
     if "dynamic" in profile:
         from ..android.linker import AndroidLinker
-        android.linker = AndroidLinker(android, profile["dynamic"], getattr(android, "assets", None),
+        android.linker = AndroidLinker(android, profile["dynamic"], packages,
                                        strict_elf=strict_elf, sdk_data_models=sdk_data_models)
     mount_properties(android)
     if "_tzbytes" in profile:

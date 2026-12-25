@@ -345,9 +345,19 @@ class Workspace:
         from .core.machine import Machine
         from .core.loader import Loader
         from .android.runtime import Android
+        native_art = self.art is not None
         settings = self.doc.get("environment", {}) if environment is None else environment
-        if self.packages:
+        if native_art or self.packages:
             settings = {**self.doc["environment"], **settings}
+        if native_art:
+            # Older ART workspaces may have copied SDK replay tables into their
+            # manifest. Remove those defaults when the caller did not replace
+            # them with a distinct explicit value.
+            for key in ("model_libraries", "data_symbol_models"):
+                if (key in self.doc.get("environment", {}) and
+                        settings.get(key) == self.doc["environment"][key]):
+                    settings.pop(key, None)
+        if self.packages:
             settings.setdefault("package_code_path", self.doc["apk_paths"][0])
         if self.apk_metadata is not None:
             settings = {**settings, "apk_metadata": self.apk_metadata}
@@ -359,12 +369,20 @@ class Workspace:
         machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports,
                           stack_size=settings.get("main_stack_size", 4 * 1024 * 1024),
                           max_memory=(1024 if self.art else 512) * 1024 * 1024)
-        android = Android(machine, environment_for(self.platform, settings))
-        if self.art is not None or binder_domain is not None:
+        android = Android(machine, environment_for(self.platform, settings, native_art=native_art),
+                          native_art=native_art)
+        if native_art or binder_domain is not None:
             from .kernel.binder import BinderDomain
 
             android.binder_domain = binder_domain if binder_domain is not None else BinderDomain()
-        if self.packages:
+        if native_art:
+            native_libraries = set(self.art.libraries)
+            if self.packages:
+                native_libraries.update(self.packages.libraries)
+            conflicts = android.model_libraries.keys() & native_libraries
+            if conflicts:
+                raise ArtifactError("ART model libraries conflict with pinned ELF libraries: " + ", ".join(sorted(conflicts)))
+        elif self.packages:
             from .android.assets import Assets
             android.assets = Assets(android, self.packages)
             catalog = (self.platform or {}).get("dynamic", {}).get("libraries", [])
@@ -396,8 +414,9 @@ class Workspace:
                 android.files[row["path"]].update(uid=0, gid=0, readonly=True)
             if self.packages and row["path"] in self.packages.archives:
                 android.files[row["path"]].update(readonly=True, mode=0o100444)
-        mount_runtime(self.platform, android, self.images, strict_elf=self.strict_elf,
-                      sdk_data_models="data_symbol_models" not in settings, native_binder=android.binder_domain is not None)
+        mount_runtime(self.platform, android, self.images, packages=self.packages, strict_elf=self.strict_elf,
+                      sdk_data_models=not native_art and "data_symbol_models" not in settings,
+                      native_binder=android.binder_domain is not None)
         if self.art is not None:
             android.linker.platform_libraries = self.art
             android.linker.namespaces = deepcopy(self.art.namespaces)

@@ -10,8 +10,9 @@ from unittest.mock import patch
 from unicorn.arm64_const import UC_ARM64_REG_X8
 
 from stonemu.core.machine import MASK64
-from stonemu.errors import ArtifactError
+from stonemu.errors import ArtifactError, ExecutionError
 from stonemu.io import digest
+from stonemu.runtime import load_manifest
 from stonemu.runtime.art import ART_ELF, ART_ROOT, LINKER_CONFIG, prepare, probe
 from stonemu.runtime.collect_art import _preload_names
 from stonemu.workspace import Workspace
@@ -71,6 +72,97 @@ namespace.vendor_only.visible = true
 
     def save_manifest(self):
         (self.bundle / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+
+    def prepare_native_binding_fixture(self, *, initial):
+        imports = ["ALooper_prepare", "AAsset_read", "strlen", "__system_property_find"]
+        bridge = ["__loader_dlopen", "__loader_dlsym", "free"]
+        libandroid = elf_image(soname="libandroid.so", export="ALooper_prepare")[0]
+        primary, _ = elf_image(soname="libart.so", export="JNI_GetCreatedJavaVMs",
+                               needed=["libandroid.so"] if initial else [],
+                               imports=bridge + (imports if initial else []))
+        for path, data in ((ART_ELF, primary), ("/system/lib64/libandroid.so", libandroid)):
+            file = self.bundle / "rootfs" / path[1:]
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+            self.manifest["files"] = [row for row in self.manifest["files"] if row["guest_path"] != path]
+            self.manifest["files"].append({"guest_path": path, "sha256": digest(data), "size": len(data)})
+        self.save_manifest()
+        base = self.root / "native.apk"
+        with zipfile.ZipFile(base, "w") as archive:
+            archive.writestr("AndroidManifest.xml", build_axml(("manifest", [("package", "demo.art")], [])))
+            archive.writestr("classes.dex", b"fixture DEX entry")
+            archive.writestr("lib/arm64-v8a/libclient.so", elf_image(
+                soname="libclient.so", needed=["libandroid.so"], imports=imports)[0])
+        # Give our tiny pinned ELF the SDK identity so both loading paths exercise
+        # the same hash-match condition as a real API 33 export.
+        catalog = load_manifest()
+        for row in catalog["libraries"]:
+            if row["soname"] == "libandroid.so":
+                row.update(sha256=digest(libandroid), size=len(libandroid))
+        with patch("stonemu.runtime.platform.load_manifest", return_value=catalog):
+            prepare(self.work, self.bundle, apk=base)
+        return Workspace(self.work)
+
+    def check_native_bindings(self, *, initial):
+        work = self.prepare_native_binding_fixture(initial=initial)
+        if initial:
+            self.assertIn("libandroid.so", work.platform["overrides"])
+            self.assertTrue(work.platform["environment"]["data_symbol_models"])
+        m, android, loader = work.build()
+        self.assertIsNone(android.event_loop)
+        self.assertIsNone(android.binder)
+        self.assertFalse(getattr(android, "assets", None))
+        self.assertIs(android.linker.packages, work.packages)
+
+        def got(image):
+            return {image.elf.symbols[rel.symbol].name: m.rq(image.base + rel.offset)
+                    for rel in image.elf.relocations if rel.symbol}
+
+        bridge = got(loader.images["primary"])
+        dlopen, dlsym = bridge["__loader_dlopen"], bridge["__loader_dlsym"]
+        if not initial:
+            self.assertNotIn("libandroid.so", loader.images)
+            self.assertTrue(m.call(dlopen, [m.alloc(b"libclient.so\0"), 2]))
+        handle = m.call(dlopen, [m.alloc(b"libandroid.so\0"), 2])
+        self.assertTrue(handle)
+        image = loader.images["libandroid.so"]
+        requester = "primary" if initial else "libclient.so"
+        calls = got(loader.images[requester])
+        bindings = {row["name"]: row["provider"] for row in loader.bindings if row["image"] == requester}
+        native = image.address("ALooper_prepare")
+        self.assertEqual(calls["ALooper_prepare"], native)
+        self.assertEqual(m.call(native, [41]), 42)
+        name = m.alloc(b"ALooper_prepare\0")
+        for scope in (0, handle):
+            self.assertEqual(m.call(dlsym, [scope, name]), native)
+        self.assertEqual(m.call(dlsym, [handle, m.alloc(b"free\0")]), 0)
+        allocation = m.alloc(32)
+        m.call(bridge["free"], [allocation])
+        self.assertNotIn(allocation, m.allocations)
+        for missing in ("AAsset_read", "strlen", "__system_property_find"):
+            self.assertEqual(m.call(dlsym, [0, m.alloc(missing.encode() + b"\0")]), 0)
+            self.assertEqual(bindings[missing], "unresolved-trap")
+        with self.assertRaisesRegex(ExecutionError, "unmodeled import: AAsset_read"):
+            m.call(calls["AAsset_read"])
+        self.assertFalse(android.data_symbol_models)
+        self.assertFalse(android.model_libraries)
+        self.assertFalse(any(row["provider"] == "data-symbol-model" for row in loader.bindings))
+
+    def test_art_initial_relocations_keep_the_pinned_native_abi(self):
+        self.check_native_bindings(initial=True)
+
+    def test_art_dynamic_sdk_match_keeps_the_pinned_native_abi(self):
+        self.check_native_bindings(initial=False)
+
+    def test_art_replay_handles_cannot_shadow_pinned_libraries(self):
+        work = self.prepare_native_binding_fixture(initial=False)
+        for soname in ("libandroid.so", "libclient.so"):
+            with self.assertRaisesRegex(ArtifactError, "conflict with pinned ELF libraries: " + soname):
+                work.build(environment={"model_libraries": {soname: ["strlen"]}})
+        # Explicit research imports remain available when they have no native provider.
+        m, _, loader = work.build(environment={"imports": {"fixture_value": {
+            "kind": "constant", "value": 42, "source": "unit fixture"}}})
+        self.assertEqual(m.call(loader.resolve("fixture_value")[0]), 42)
 
     def test_offline_workspace_queries_art_and_loads_namespaced_library_on_demand(self):
         prepare(self.work, self.bundle)

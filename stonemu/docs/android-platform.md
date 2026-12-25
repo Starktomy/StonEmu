@@ -16,6 +16,14 @@
 ART 之后通过 `dlopen` 按需加载清单中的平台库。显式命名空间查询使用
 `/linkerconfig/ld.config.txt` 的 `[system]` 段和文件可见性配置。准备好的工作区可离线重放。
 
+ART 工作区与普通 SO 工作区使用独立的 ABI 绑定策略。ART 工作区优先使用 `art_bundle` 固定的 ELF 导出，
+处理重定位、全局查找和指定句柄的 `dlsym`。SDK 的 `runtime_import_overrides`、`model_libraries`、
+`data_symbol_models` 不会仅因哈希相同就注入 ART 进程。`free` 保留显式的客体内存所有权保护边界。
+`__loader_*`、`dlopen`、`dlsym`、`dlerror`、`dlclose` 和 TLS 边界继续由 StonEMU 提供，供原生链接器完成装载。
+ART 模式也不会安装 Python `EventLoop`、NDK Binder 回放或 Python `Assets` 对象。APK 资源通过原始的
+`libandroid_runtime.so`、`libandroid.so` 和 JNI 句柄路径处理。缺少的原生导出会记录为未解析导入，
+不会静默回退到 Python handler。普通 SO 工作区仍然可以显式声明这些模型。
+
 采集命令支持 `--reuse` 和 `--framework-cache`，按设备给出的 SHA-256 复用已读取的文件。
 早期导出的 ART 清单若引用了独立 Framework 缓存，可在 `art-init` 时提供
 `--framework-cache`。新采集包已带有原生依赖闭包。创建 VM 的报告还会记录内核与平台模型的缺口。

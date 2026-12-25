@@ -27,6 +27,7 @@ ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
 ENTROPY_BUFFER_OPS = ("arc4random_buf", "getrandom")
 ENTROPY_IMPORT_OPS = frozenset(ENTROPY_SCALAR_OPS + ENTROPY_SEED_OPS + ("arc4random_buf",))
+LINKER_FALLBACKS = frozenset(("dlopen", "dlsym", "dlerror", "dlclose", "__tls_get_addr"))
 
 
 class Android(SyscallHandler):
@@ -36,6 +37,8 @@ class Android(SyscallHandler):
 
     @jni.setter
     def jni(self, value):
+        if self.native_art and value is not None:
+            raise ArtifactError("ART workspaces use the JNIEnv provided by libart.so")
         if value is getattr(self, "_jni", None) and hasattr(self, "_jni"):
             return
         if getattr(self, "_jni", None) is not None:
@@ -53,9 +56,10 @@ class Android(SyscallHandler):
             if getattr(self, "assets", None):
                 self.assets.bind_java(value)
 
-    def __init__(self, machine, environment=None):
+    def __init__(self, machine, environment=None, *, native_art=False):
         self.m = machine
         self.env = dict(environment or {})
+        self.native_art = native_art
         self.apk_metadata = self.env.get("apk_metadata")
         if self.apk_metadata is not None and not isinstance(self.apk_metadata, dict):
             raise ArtifactError("apk_metadata must be an object")
@@ -276,8 +280,13 @@ class Android(SyscallHandler):
         if not isinstance(overrides, list) or len(overrides) > 256 or any(not isinstance(name, str) or name not in self.functions for name in overrides):
             raise ArtifactError("runtime_import_overrides must list explicitly modeled import names")
         entropy_imports = [row["op"] for row in self._entropy_rules if row["op"] in ENTROPY_IMPORT_OPS]
-        self.runtime_import_overrides = frozenset(
-            list(dict.fromkeys(list(overrides) + entropy_imports + model_symbols)))
+        if native_art:
+            # The workspace still supplies the linker ABI and owns its boundary memory.
+            boundaries = [name for name in self.functions if name.startswith("__loader_")]
+            boundaries.append("free")
+        else:
+            boundaries = model_symbols
+        self.runtime_import_overrides = frozenset(overrides + entropy_imports + boundaries)
         machine.syscall = self.handle
         self.scheduler = None
         if native_threads:
@@ -414,6 +423,10 @@ class Android(SyscallHandler):
         self.vfs.add_file(path, content, mtime=mtime, mode=mode, inode=inode)
 
     def resolve(self, name):
+        if (self.native_art and name not in self.generic_models and name not in self.runtime_import_overrides
+                and name not in LINKER_FALLBACKS and name != "syscall"
+                and not any(name in symbols for symbols in self.model_libraries.values())):
+            return None
         if name in self.generic_models and name not in self.symbols:
             model = self.generic_models[name]
             if not isinstance(model, dict) or model.get("kind") != "constant" or not model.get("source"):
@@ -428,7 +441,13 @@ class Android(SyscallHandler):
         if name not in self.functions:
             return None
         if name not in self.symbols:
-            self.symbols[name] = self.m.stub(name, self.functions[name], provenance="explicit Android ABI model")
+            provenance = "explicit Android ABI model"
+            if self.native_art:
+                if name.startswith("__loader_") or name in LINKER_FALLBACKS:
+                    provenance = "Android virtual linker ABI"
+                elif name == "free":
+                    provenance = "guest allocation ownership guard"
+            self.symbols[name] = self.m.stub(name, self.functions[name], provenance=provenance)
         return self.symbols[name]
 
     def install_data_symbol_models(self, data_symbols):
@@ -485,8 +504,11 @@ class Android(SyscallHandler):
         return self.symbols[key]
 
     def _sub(self, name, function):
+        source = "manifest.environment / deterministic single-thread model"
+        if self.native_art and (name.startswith("__loader_") or name in LINKER_FALLBACKS):
+            source = "Android virtual linker ABI"
         def invoke(m):
-            m.substitute(name, source="manifest.environment / deterministic single-thread model")
+            m.substitute(name, source=source)
             return function(m)
         self.functions[name] = invoke
 
@@ -534,7 +556,7 @@ class Android(SyscallHandler):
             if m._reservation(pointer, 1) is None:
                 raise ExecutionError(f"free of unknown pointer outside mmap reservations: {pointer:#x}")
             target = self._real_free()
-            if target is None:
+            if not target:
                 raise Unsupported("free of mmap allocation without a real free provider")
             m.tail_call(target)
             return None
@@ -664,10 +686,11 @@ class Android(SyscallHandler):
                 data = bytes(self.rng.randrange(256) for _ in range(n))
             m.write(m.reg(0), data)
         self._sub("arc4random_buf", arc4)
-        self._sub("__system_property_get", self._property)
-        self._sub("__system_property_find", self._property_find)
-        self._sub("__system_property_read", self._property_read)
-        self._sub("__system_property_read_callback", self._property_callback)
+        if not self.native_art:
+            self._sub("__system_property_get", self._property)
+            self._sub("__system_property_find", self._property_find)
+            self._sub("__system_property_read", self._property_read)
+            self._sub("__system_property_read_callback", self._property_callback)
         self._sub("getenv", self._getenv)
         self._sub("secure_getenv", self._getenv)
         self._sub("open", lambda m: self._open(self._vfs_path(m, m.reg(0)), m.reg(1)))
@@ -705,19 +728,25 @@ class Android(SyscallHandler):
             self._sub(name, lambda m: 0)  # Explicit model: does not advance configured wall clock.
         self._sub("__android_log_print", lambda m: self.logcat.native(m, formatted=True))
         self._sub("__android_log_write", lambda m: self.logcat.native(m))
-        from .events import EventLoop
-        self.event_loop = EventLoop(self)
+        self.event_loop = None
         self.binder = None
-        if "binder_services" in self.env:
-            from .binder import Binder
-            self.binder = Binder(self, self.env["binder_services"])
+        if self.native_art:
+            replay = self.env.keys() & {"binder_services", "sensors", "frame_interval_ns"}
+            if replay:
+                raise ArtifactError("SO replay settings require a modeled userspace: " + ", ".join(sorted(replay)))
+        else:
+            from .events import EventLoop
+            self.event_loop = EventLoop(self)
+            if "binder_services" in self.env:
+                from .binder import Binder
+                self.binder = Binder(self, self.env["binder_services"])
         for name in ("__cxa_atexit", "__cxa_finalize"):
             self._sub(name, lambda m: 0)
         for name in ("abort", "exit", "_exit", "__stack_chk_fail"):
             def fail(m, name=name):
                 raise ExecutionError("target called " + name)
             f[name] = fail
-        if self.env.get("single_thread", False):
+        if not self.native_art and self.env.get("single_thread", False):
             for name in ("pthread_mutex_init", "pthread_mutex_destroy", "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock",
                          "pthread_mutexattr_init", "pthread_mutexattr_destroy", "pthread_mutexattr_settype", "pthread_rwlock_init", "pthread_rwlock_destroy",
                          "pthread_rwlock_rdlock", "pthread_rwlock_wrlock", "pthread_rwlock_unlock", "pthread_cond_init", "pthread_cond_destroy",
@@ -1545,7 +1574,7 @@ class Android(SyscallHandler):
             # Each turn still owns a fresh native stack, TLS and JNIEnv.
             if "looper_tid" in entry:
                 self._ready_threads.pop(handle, None)
-            else:
+            elif self.event_loop is not None:
                 self.event_loop.retire(tid)
             self._thread_calls.pop()
             state.pop("running", None)
@@ -1590,7 +1619,8 @@ class Android(SyscallHandler):
     def _yield_thread(self, m):
         # Cooperative scheduling only. Limit nested clones when workers yield recursively.
         if len(self._thread_calls) < 2:
-            self.event_loop.ready_workers()
+            if self.event_loop is not None:
+                self.event_loop.ready_workers()
             for handle, entry in self._ready_threads.items():
                 if not self._thread_states.get(handle, {}).get("running"):
                     self._execute_deferred_thread(m, entry, "sched_yield")
@@ -1605,7 +1635,8 @@ class Android(SyscallHandler):
         if m is not self.m:
             raise ArtifactError("thread belongs to a different machine")
         results = []
-        self.event_loop.ready_workers()
+        if self.event_loop is not None:
+            self.event_loop.ready_workers()
         for handle, entry in tuple(self._ready_threads.items()):
             if handle not in self._ready_threads or self._thread_states.get(handle, {}).get("running"):
                 continue
@@ -1981,22 +2012,20 @@ class Android(SyscallHandler):
             if self.linker and not image.references:
                 self._set_dlerror_text("closed dlopen handle")
                 return 0
-            if name in self.loader.runtime_first:
+            symbol = next((s for s in self.loader._symbols_for(image).get(name, ())
+                           if not (image.elf.versions[s.index] or {}).get("hidden")), None)
+            if name in self.loader.runtime_first and (symbol is not None or not self.native_art):
                 address = self.resolve(name)
+            elif symbol is None:
+                address = None
+            elif symbol.info & 15 == 10:
+                if self.linker:
+                    return self.linker.start(self.loader.ifunc_steps(image, symbol))
+                address = self.loader.resolve_ifunc(image, symbol)
+            elif symbol.info & 15 == 6:
+                address = self.loader.tls_address(image.tls_id, symbol.value)
             else:
-                symbol = next((s for s in image.elf.symbols if s.name == name and s.defined and
-                               s.visibility in (0, 3) and s.info >> 4 in (1, 2) and
-                               not (image.elf.versions[s.index] or {}).get("hidden")), None)
-                if symbol is None:
-                    address = None
-                elif symbol.info & 15 == 10:
-                    if self.linker:
-                        return self.linker.start(self.loader.ifunc_steps(image, symbol))
-                    address = self.loader.resolve_ifunc(image, symbol)
-                elif symbol.info & 15 == 6:
-                    address = self.loader.tls_address(image.tls_id, symbol.value)
-                else:
-                    address = image.symbol_address(symbol)
+                address = image.symbol_address(symbol)
         if address is None:
             self.dlerror_text = (name + ": symbol not supplied").encode() + b"\0"
             m.substitute("dlsym-missing", symbol=name, result="NULL")

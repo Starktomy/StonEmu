@@ -55,6 +55,8 @@ class RuntimeCheckpoint:
         self._shared = [*self._owners, m.backend, m.debugger, *(i.elf for i in loader.images.values())]
         if getattr(runtime, "assets", None):
             self._shared.append(runtime.assets.apk)
+        elif getattr(runtime, "linker", None) and runtime.linker.packages is not None:
+            self._shared.append(runtime.linker.packages)
         if loader.relocated:
             self._shared.append(loader._symbol_index)
         self._ranges = tuple(m.debugger.range_hooks)
