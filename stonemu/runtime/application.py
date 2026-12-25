@@ -2,16 +2,19 @@
 from contextlib import contextmanager
 import struct
 
+from unicorn.arm64_const import UC_ARM64_REG_S0
+
 from ..errors import ArtifactError
 from .art import _check_jni
+from .components import class_name as _class_name, label_fields, process_name, resource_id
 
 
 class _FrameworkJNI:
     def __init__(self, machine, jni, result):
         self.machine, self.jni, self.result = machine, jni, result
 
-    def checked(self, name, *args, required=True, operation=None):
-        value = self.jni(name, *args)
+    def checked(self, name, *args, required=True, operation=None, registers=None):
+        value = self.jni(name, *args, registers=registers)
         _check_jni(self.jni, not required or value, operation or name + " during application binding", self.result)
         return value
 
@@ -34,11 +37,12 @@ class _FrameworkJNI:
         return array
 
     def _values(self, args):
-        return self.machine.alloc(struct.pack(f"<{len(args)}Q", *args)) if args else 0
+        return self.machine.alloc(struct.pack(f"<{len(args)}Q", *(value & ((1 << 64) - 1) for value in args))) if args else 0
 
-    def new(self, clazz):
-        constructor = self.checked("GetMethodID", clazz, self.cstr("<init>"), self.cstr("()V"))
-        return self.checked("NewObjectA", clazz, constructor, 0)
+    def new(self, clazz, signature="()V", *args):
+        constructor = self.checked("GetMethodID", clazz, self.cstr("<init>"), self.cstr(signature),
+                                   operation="resolve constructor " + signature)
+        return self.checked("NewObjectA", clazz, constructor, self._values(args))
 
     def call(self, clazz, receiver, name, signature, *args, static=False, kind="Object", nullable=False):
         prefix = "Static" if static else ""
@@ -50,8 +54,20 @@ class _FrameworkJNI:
     def set(self, clazz, target, name, signature, value, *, static=False):
         prefix = "Static" if static else ""
         field = self.checked(f"Get{prefix}FieldID", clazz, self.cstr(name), self.cstr(signature))
-        kind = {"I": "Int", "Z": "Boolean"}.get(signature, "Object")
-        self.checked(f"Set{prefix}{kind}Field", target, field, value & ((1 << 64) - 1), required=False)
+        kind = {"I": "Int", "Z": "Boolean", "J": "Long", "F": "Float"}.get(signature, "Object")
+        if signature == "F":
+            bits, = struct.unpack("<I", struct.pack("<f", value))
+            self.checked(f"Set{prefix}{kind}Field", target, field, registers={UC_ARM64_REG_S0: bits}, required=False)
+        else:
+            self.checked(f"Set{prefix}{kind}Field", target, field, value & ((1 << 64) - 1), required=False)
+
+    def get(self, clazz, target, name, signature, *, static=False, nullable=False):
+        prefix = "Static" if static else ""
+        field = self.checked(f"Get{prefix}FieldID", clazz, self.cstr(name), self.cstr(signature),
+                             operation="resolve field " + name)
+        kind = {"I": "Int", "Z": "Boolean", "J": "Long"}.get(signature, "Object")
+        return self.checked(f"Get{prefix}{kind}Field", target, field,
+                            required=kind == "Object" and not nullable, operation="read field " + name)
 
     def field_id(self, clazz, name, signature):
         return self.checked("GetFieldID", clazz, self.cstr(name), self.cstr(signature))
@@ -69,8 +85,23 @@ class _FrameworkJNI:
                 self.set(clazz, target, key, "Ljava/lang/String;", self.string(text))
 
     def static_object(self, clazz, name, signature):
-        field = self.checked("GetStaticFieldID", clazz, self.cstr(name), self.cstr(signature))
-        return self.checked("GetStaticObjectField", clazz, field)
+        return self.get(clazz, clazz, name, signature, static=True)
+
+    def parcel_bytes(self, clazz, value):
+        with self.local_frame():
+            parcel_class = self.cls("android/os/Parcel")
+            parcel = self.call(parcel_class, parcel_class, "obtain", "()Landroid/os/Parcel;", static=True)
+            self.call(clazz, value, "writeToParcel", "(Landroid/os/Parcel;I)V", parcel, 0, kind="Void")
+            array = self.call(parcel_class, parcel, "marshall", "()[B")
+            size = self.checked("GetArrayLength", array, required=False)
+            if not 0 <= size <= 1024 * 1024:
+                raise ArtifactError("Android Parcelable exceeds Binder size limit")
+            output = self.machine.alloc(size)
+            self.checked("GetByteArrayRegion", array, 0, size, output, required=False)
+            data = self.machine.read(output, size)
+            self.machine.free(output)
+            self.call(parcel_class, parcel, "recycle", "()V", kind="Void")
+        return data
 
     def metadata(self, clazz, instance, values):
         if not values:
@@ -90,26 +121,7 @@ class _FrameworkJNI:
         self.set(clazz, instance, "metaData", "Landroid/os/Bundle;", bundle)
 
 
-def process_name(metadata, declared=None):
-    package = metadata["package"]
-    if declared is None:
-        declared = metadata["application"].get("process")
-    if declared is None:
-        return package
-    if not isinstance(declared, str) or not declared:
-        raise ArtifactError("invalid Android application process name")
-    return package + declared if declared.startswith(":") else declared
-
-
-def _class_name(package, name):
-    if not isinstance(name, str) or not name:
-        raise ArtifactError("Android application component requires a class name")
-    if name.startswith("."):
-        return package + name
-    return name if "." in name else package + "." + name
-
-
-def _application_info(j, work, android, splits, name):
+def _application_info(j, work, android, splits):
     apk = work.apk_metadata
     attributes = apk["application"]
     clazz = j.cls("android/content/pm/ApplicationInfo")
@@ -117,12 +129,13 @@ def _application_info(j, work, android, splits, name):
     factory = attributes.get("appComponentFactory")
     app_class = attributes.get("name")
     j.text_fields(clazz, info, {
-        "packageName": apk["package"], "processName": name,
+        "packageName": apk["package"], "processName": process_name(apk),
         "className": _class_name(apk["package"], app_class) if app_class is not None else None,
         "sourceDir": apk["source_dir"], "publicSourceDir": apk["source_dir"],
         "nativeLibraryDir": apk["native_library_dir"], "primaryCpuAbi": "arm64-v8a", "dataDir": apk["data_dir"],
         "credentialProtectedDataDir": apk["data_dir"], "appComponentFactory": _class_name(apk["package"], factory)
         if factory is not None else None,
+        "permission": attributes.get("permission"), "taskAffinity": attributes.get("taskAffinity", apk["package"]),
     })
     minimum = apk["min_sdk"] if apk["min_sdk"] is not None else 1
     target = apk["target_sdk"] if apk["target_sdk"] is not None else minimum
@@ -132,8 +145,11 @@ def _application_info(j, work, android, splits, name):
                                ("extractNativeLibs", 0x10000000, True)):
         if attributes.get(key, default):
             flags |= flag
-    for key, value in {"minSdkVersion": minimum, "targetSdkVersion": target, "uid": android.uid, "flags": flags}.items():
+    for key, value in {"minSdkVersion": minimum, "targetSdkVersion": target, "uid": android.uid, "flags": flags,
+                       "theme": resource_id(attributes.get("theme", 0))}.items():
         j.set(clazz, info, key, "I", value)
+    label_fields(j, clazz, info, attributes)
+    j.set(clazz, info, "enabled", "Z", int(attributes.get("enabled") is not False))
     if splits:
         paths = j.strings([path for path, _ in splits])
         names = [manifest.get("split") for _, manifest in splits]
@@ -183,6 +199,9 @@ def _install_providers(j, process, thread_class, thread, app, info, manifests, r
 
 
 def start_application(work, android, jni, result):
+    from .components import activities
+    from .services import bind_system_services
+
     apk = work.apk_metadata
     attrs = apk["application"]
     if attrs.get("enabled") is False:
@@ -195,7 +214,7 @@ def start_application(work, android, jni, result):
     splits = [(path, work.packages.manifest(path)) for path in apk["split_source_dirs"]]
     if any(manifest and manifest.get("package") != apk["package"] for _, manifest in splits):
         raise ArtifactError("split APK package does not match the base APK")
-    info, target = _application_info(j, work, android, splits, process)
+    info, target = _application_info(j, work, android, splits)
     report["target_sdk"] = target
     vm_class = j.cls("dalvik/system/VMRuntime")
     vm = j.call(vm_class, vm_class, "getRuntime", "()Ldalvik/system/VMRuntime;", static=True)
@@ -205,9 +224,24 @@ def start_application(work, android, jni, result):
     j.call(vm_class, vm_class, "setProcessDataDirectory", "(Ljava/lang/String;)V", j.string(apk["data_dir"]),
            static=True, kind="Void")
 
+    report["stage"] = "system-services"
+    manifests = [work.packages.manifest(), *(manifest for _, manifest in splits)]
+    definitions = activities(apk, manifests)
+    services = bind_system_services(j, work, android, info, target, definitions, manifests)
+    android.system_services = services
+
     thread_class = j.cls("android/app/ActivityThread")
     thread = j.new(thread_class)
     j.set(thread_class, thread_class, "sCurrentActivityThread", "Landroid/app/ActivityThread;", thread, static=True)
+    config_class, config = services.display.configuration(j)
+    controller_class = j.cls("android/app/ConfigurationController")
+    controller = j.new(controller_class, "(Landroid/app/ActivityThreadInternal;)V", thread)
+    j.call(controller_class, controller, "setConfiguration", "(Landroid/content/res/Configuration;)V", config, kind="Void")
+    j.call(controller_class, controller, "setCompatConfiguration", "(Landroid/content/res/Configuration;)V", config, kind="Void")
+    j.set(thread_class, thread, "mConfigurationController", "Landroid/app/ConfigurationController;", controller)
+    j.set(thread_class, thread, "mConfiguration", "Landroid/content/res/Configuration;", config)
+    j.call(thread_class, thread, "applyConfigurationToResources", "(Landroid/content/res/Configuration;)V", config,
+           kind="Void")
     bind_class = j.cls("android/app/ActivityThread$AppBindData")
     bind = j.new(bind_class)
     j.set(bind_class, bind, "appInfo", "Landroid/content/pm/ApplicationInfo;", info)
@@ -257,7 +291,7 @@ def start_application(work, android, jni, result):
 
     report["stage"] = "providers"
     _install_providers(j, process, thread_class, thread, application, info,
-                       [work.packages.manifest(), *(manifest for _, manifest in splits)], result)
+                       manifests, result)
     report["stage"] = "onCreate"
     j.call(instr_class, instr, "callApplicationOnCreate", "(Landroid/app/Application;)V", application, kind="Void")
     report.update(stage="ready", on_create=True)

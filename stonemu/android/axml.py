@@ -139,6 +139,7 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
     providers = []
     activities = []
     permissions = []
+    declared_permissions = []
     stack = []
     chunk_count = 0
     while position + 8 <= end:
@@ -200,6 +201,8 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
                                                   if isinstance(value, (str, int, bool))}, "metadata": {}})
             if depth == 2 and name in ("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"):
                 permissions.append({"kind": name, "attributes": dict(attributes)})
+            if depth == 2 and name == "permission":
+                declared_permissions.append(dict(attributes))
             if depth >= 3 and stack[:2] == ["manifest", "application"] and stack[2] in ("activity", "activity-alias"):
                 if depth == 3:
                     activities.append({"kind": name, "attributes": {key: value for key, value in attributes.items()
@@ -249,7 +252,8 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
     result = {
         "package": None, "version_code": None, "version_name": None,
         "min_sdk": None, "target_sdk": None, "application": {}, "metadata": metadata,
-        "providers": providers, "activities": activities, "permissions": permissions, "split": None,
+        "providers": providers, "activities": activities, "permissions": permissions,
+        "declared_permissions": declared_permissions, "split": None,
     }
     for element in elements:
         attrs = element["attrs"]

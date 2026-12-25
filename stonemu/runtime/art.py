@@ -369,11 +369,11 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
         machine, android, loader = work.build(environment=settings, compact_reports=True, binder_domain=binder_domain)
         image = loader.images[work.target]
 
-        def call(name, address, args):
+        def call(name, address, args, *, registers=None):
             result["stage"] = name
             previous = machine.last_report
             try:
-                return machine.call(address, args, timeout=timeout, max_instructions=instructions)
+                return machine.call(address, args, timeout=timeout, max_instructions=instructions, registers=registers)
             finally:
                 if machine.last_report is not previous and machine.last_report is not None:
                     result["calls"].append(dict(machine.last_report, entrypoint=name))
@@ -402,6 +402,13 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
             result["ok"] = True
         except (ResearchError, OSError) as error:
             result["error"] = str(error)
+            if "java_exception" in result:
+                stage = result["stage"]
+                try:
+                    _describe_exception(machine, jni, result)
+                except (ResearchError, OSError):
+                    pass
+                result["stage"] = stage
         result.update(loader=loader.summary(), constructors=loader.initialization_reports,
                       substitutions=machine.substitutions, logcat=list(android.logcat.records),
                       deferred_threads=android.deferred_threads, committed_guest_bytes=sum(r.size for r in machine.regions),
@@ -409,6 +416,10 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
         if android.scheduler:
             result["tasks"] = android.scheduler.summary()
         if android.binder_domain is not None:
+            domain = android.binder_domain
+            if domain.platform_services is not None:
+                with domain.lock():
+                    domain.platform_services.running.pop(android.pid, None)
             if binder_domain is None:
                 result["binder"] = list(android.binder_domain.events)
             else:
@@ -435,12 +446,12 @@ def _create_and_check_vm(machine, image, call, result, vm_options):
         raise ExecutionError("ART returned an invalid JavaVM or JNIEnv pointer")
     functions = machine.rq(env)
 
-    def jni(name, *args):
+    def jni(name, *args, registers=None):
         slot = JNI[name]
         address = machine.rq(functions + slot * 8)
         if not image.elf.contains(address - image.base, 4, 1) or not machine.contains(address, 4, 4):
             raise ExecutionError("ART JNIEnv entry points outside libart.so: " + name)
-        return call("JNIEnv." + name, address, (env, *args))
+        return call("JNIEnv." + name, address, (env, *args), registers=registers)
 
     result.update(vm_created=True, java_vm=hex(vm), jni_env=hex(env))
     result["jni_version"] = hex(jni("GetVersion"))
@@ -508,3 +519,51 @@ def _check_jni(jni, nonnull, operation, result):
         raise ExecutionError("ART raised a Java exception while trying to " + operation)
     if not nonnull:
         raise ExecutionError("ART could not " + operation)
+
+
+def _describe_exception(machine, jni, result):
+    exception = jni("ExceptionOccurred")
+    if not exception:
+        return
+    jni("ExceptionClear")
+    clazz = jni("FindClass", machine.alloc(b"java/lang/Throwable\0"))
+    to_string = jni("GetMethodID", clazz, machine.alloc(b"toString\0"), machine.alloc(b"()Ljava/lang/String;\0"))
+    cause = jni("GetMethodID", clazz, machine.alloc(b"getCause\0"), machine.alloc(b"()Ljava/lang/Throwable;\0"))
+
+    def read_string(message):
+        if not message or jni("ExceptionCheck") & 0xFF:
+            return None
+        text = jni("GetStringUTFChars", message, 0)
+        if not text:
+            return None
+        try:
+            return machine.cstr(text, 4096).decode("utf-8", errors="replace")
+        finally:
+            jni("ReleaseStringUTFChars", message, text)
+
+    messages = []
+    for _ in range(5):
+        message = read_string(jni("CallObjectMethodA", exception, to_string, 0))
+        if message is None:
+            break
+        messages.append(message)
+        result["java_exception_text"] = " caused by ".join(messages)
+        following = jni("CallObjectMethodA", exception, cause, 0)
+        if not following or jni("ExceptionCheck") & 0xFF or jni("IsSameObject", exception, following) & 0xFF:
+            break
+        exception = following
+    if jni("ExceptionCheck") & 0xFF:
+        return
+    method = jni("GetMethodID", clazz, machine.alloc(b"getStackTrace\0"), machine.alloc(b"()[Ljava/lang/StackTraceElement;\0"))
+    frames = jni("CallObjectMethodA", exception, method, 0)
+    if not frames or jni("ExceptionCheck") & 0xFF:
+        return
+    frame_class = jni("FindClass", machine.alloc(b"java/lang/StackTraceElement\0"))
+    to_string = jni("GetMethodID", frame_class, machine.alloc(b"toString\0"), machine.alloc(b"()Ljava/lang/String;\0"))
+    result["java_exception_stack"] = []
+    for index in range(min(12, jni("GetArrayLength", frames))):
+        frame = jni("GetObjectArrayElement", frames, index)
+        message = read_string(jni("CallObjectMethodA", frame, to_string, 0))
+        if message is None:
+            break
+        result["java_exception_stack"].append(message)

@@ -14,10 +14,22 @@ JAVA = """package stonemu.ipc;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 
 public final class Entry {
+    private static void checkPeer(String name, int uid) {
+        try {
+            android.content.pm.PackageManager pm = IpcApplication.context.getPackageManager();
+            if (pm.getApplicationInfo(name, 0).uid != uid || !name.equals(pm.getNameForUid(uid))) {
+                throw new AssertionError("wrong peer package identity");
+            }
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new AssertionError(e); }
+    }
     public static IBinder create() {
         if (Process.myPid() != 2000 || Process.myUid() != 10000) throw new AssertionError("server identity");
         return new Binder() {
@@ -28,8 +40,17 @@ public final class Entry {
                     count = data.readInt();
                     return true;
                 }
+                if (code == 103) {
+                    ParcelFileDescriptor fd = data.readFileDescriptor();
+                    try (ParcelFileDescriptor.AutoCloseInputStream stream = new ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+                        reply.writeInt(stream.read());
+                        reply.writeFileDescriptor(fd.getFileDescriptor());
+                        return true;
+                    } catch (IOException e) { throw new AssertionError(e); }
+                }
                 if (code != 101) return super.onTransact(code, data, reply, flags);
                 if (Binder.getCallingPid() != 3000) throw new AssertionError("wrong caller pid");
+                checkPeer("stonemu.ipc.client", 10001);
                 IBinder callback = data.readStrongBinder();
                 Parcel in = Parcel.obtain(), out = Parcel.obtain();
                 try {
@@ -43,6 +64,7 @@ public final class Entry {
     }
     public static int invoke(IBinder remote) throws RemoteException {
         if (Process.myPid() != 3000 || Process.myUid() != 10001 || !remote.isBinderAlive()) throw new AssertionError("client identity");
+        checkPeer("stonemu.ipc.server", 10000);
         IBinder callback = new Binder() {
             @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
                 if (code != 102 || Binder.getCallingPid() != 2000 || Binder.getCallingUid() != 10000) throw new AssertionError("callback identity");
@@ -57,9 +79,31 @@ public final class Entry {
             in.setDataPosition(0); in.setDataSize(0);
             in.writeStrongBinder(callback);
             if (!remote.transact(101, in, out, 0)) throw new AssertionError("transaction rejected");
-            return out.readInt();
+            int value = out.readInt();
+            try {
+                File file = new File(IpcApplication.context.getFilesDir(), "binder-fd");
+                try (FileOutputStream stream = new FileOutputStream(file)) { stream.write(new byte[] {7, 8}); }
+                ParcelFileDescriptor fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+                try (ParcelFileDescriptor.AutoCloseInputStream original = new ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+                    in.setDataPosition(0); in.setDataSize(0);
+                    out.setDataPosition(0); out.setDataSize(0);
+                    in.writeFileDescriptor(fd.getFileDescriptor());
+                    if (!remote.transact(103, in, out, 0) || out.readInt() != 7) throw new AssertionError("FD request");
+                    try (ParcelFileDescriptor.AutoCloseInputStream returned = new ParcelFileDescriptor.AutoCloseInputStream(out.readFileDescriptor())) {
+                        if (returned.read() != 8 || original.read() != -1) throw new AssertionError("shared FD offset");
+                    }
+                }
+            } catch (IOException e) { throw new AssertionError(e); }
+            return value;
         } finally { in.recycle(); out.recycle(); }
     }
+}
+"""
+
+APPLICATION = """package stonemu.ipc;
+public final class IpcApplication extends android.app.Application {
+    static IpcApplication context;
+    @Override public void onCreate() { super.onCreate(); context = this; }
 }
 """
 
@@ -76,10 +120,10 @@ def main(argv=None):
         for role in ("server", "client"):
             manifest = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="stonemu.ipc.{role}">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="33"/>
-    <application/>
+    <application android:name="stonemu.ipc.IpcApplication"/>
 </manifest>"""
             apk = build_java_apk(args.directory / role, args.android_jar, args.build_tools,
-                                 sources={"Entry.java": JAVA}, manifest=manifest)
+                                 sources={"Entry.java": JAVA, "IpcApplication.java": APPLICATION}, manifest=manifest)
             status = cli(["art-init", str(args.directory / (role + "-workspace")),
                           "--bundle", str(args.bundle), "--apk", str(apk)])
             if status:
@@ -94,7 +138,7 @@ def main(argv=None):
         result = json.loads(report.read_bytes())
         observed = {(row["sender_pid"], row["target_pid"], row["code"], row["oneway"])
                     for row in result["binder"] if row["kind"] == "binder-transaction"}
-        required = {(3000, 2000, 100, True), (3000, 2000, 101, False), (2000, 3000, 102, False)}
+        required = {(3000, 2000, 100, True), (3000, 2000, 101, False), (2000, 3000, 102, False), (3000, 2000, 103, False)}
         if not required <= observed:
             raise ArtifactError("real-ART Binder regression is missing a cross-process transaction")
         return 0
