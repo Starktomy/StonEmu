@@ -138,6 +138,7 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
     metadata = {}
     providers = []
     activities = []
+    services = []
     permissions = []
     declared_permissions = []
     stack = []
@@ -199,25 +200,32 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
             if stack == ["manifest", "application", "provider"]:
                 providers.append({"attributes": {key: value for key, value in attributes.items()
                                                   if isinstance(value, (str, int, bool))}, "metadata": {}})
+            if stack == ["manifest", "application", "service"]:
+                services.append({"attributes": {key: value for key, value in attributes.items()
+                                                if isinstance(value, (str, int, bool))}, "metadata": {},
+                                 "intent_filters": []})
             if depth == 2 and name in ("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"):
                 permissions.append({"kind": name, "attributes": dict(attributes)})
             if depth == 2 and name == "permission":
                 declared_permissions.append(dict(attributes))
-            if depth >= 3 and stack[:2] == ["manifest", "application"] and stack[2] in ("activity", "activity-alias"):
+            if depth >= 3 and stack[:2] == ["manifest", "application"] and stack[2] in ("activity", "activity-alias", "service"):
+                components = services if stack[2] == "service" else activities
                 if depth == 3:
-                    activities.append({"kind": name, "attributes": {key: value for key, value in attributes.items()
-                                       if isinstance(value, (str, int, bool))}, "metadata": {}, "intent_filters": []})
+                    if stack[2] != "service":
+                        components.append({"kind": name, "attributes": {key: value for key, value in attributes.items()
+                                           if isinstance(value, (str, int, bool))}, "metadata": {}, "intent_filters": []})
                 elif depth == 4 and name == "intent-filter":
-                    activities[-1]["intent_filters"].append({"attributes": dict(attributes), "actions": [],
+                    components[-1]["intent_filters"].append({"attributes": dict(attributes), "actions": [],
                                                               "categories": [], "data": []})
                 elif depth == 5 and stack[3] == "intent-filter":
-                    intent_filter = activities[-1]["intent_filters"][-1]
+                    intent_filter = components[-1]["intent_filters"][-1]
                     if name in ("action", "category") and isinstance(attributes.get("name"), str):
                         intent_filter["actions" if name == "action" else "categories"].append(attributes["name"])
                     elif name == "data":
                         intent_filter["data"].append(dict(attributes))
             if stack in (["manifest", "application", "meta-data"],
                          ["manifest", "application", "provider", "meta-data"],
+                         ["manifest", "application", "service", "meta-data"],
                          ["manifest", "application", "activity", "meta-data"],
                          ["manifest", "application", "activity-alias", "meta-data"]):
                 key = attributes.get("name")
@@ -226,8 +234,8 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
                     if value is None and "resource" in attributes:
                         value = attributes.get("resource")
                     if isinstance(value, (str, int, bool)):
-                        target = metadata if depth == 3 else (
-                            providers[-1]["metadata"] if stack[2] == "provider" else activities[-1]["metadata"])
+                        groups = {"provider": providers, "service": services, "activity": activities, "activity-alias": activities}
+                        target = metadata if depth == 3 else groups[stack[2]][-1]["metadata"]
                         target[key] = value
             if depth <= 2 and name in ("manifest", "application", "uses-sdk"):
                 elements.append({"name": name, "attrs": attributes, "depth": depth})
@@ -252,7 +260,7 @@ def parse_axml(raw, *, limit=8 * 1024 * 1024):
     result = {
         "package": None, "version_code": None, "version_name": None,
         "min_sdk": None, "target_sdk": None, "application": {}, "metadata": metadata,
-        "providers": providers, "activities": activities, "permissions": permissions,
+        "providers": providers, "activities": activities, "services": services, "permissions": permissions,
         "declared_permissions": declared_permissions, "split": None,
     }
     for element in elements:

@@ -128,6 +128,20 @@ class AxmlTests(unittest.TestCase):
         self.assertEqual(result["metadata"], {"key": "application"})
         self.assertEqual(result["providers"], [{"attributes": dict(tags), "metadata": {"key": "provider"}}])
 
+    def test_manifest_preserves_remote_service_definitions(self):
+        from stonemu.runtime.components import services
+
+        remote = ("service", [("name", ".Remote"), ("process", ":worker"), ("exported", False)], [
+            ("intent-filter", [], [("action", [("name", "demo.BIND")], [])]),
+            ("meta-data", [("name", "marker"), ("value", 42)], []),
+        ])
+        manifest = parse_axml(build_axml(("manifest", [("package", "demo")], [("application", [], [remote])])))
+        service = services(manifest, [manifest])["demo.Remote"]
+        self.assertEqual(service.process, "demo:worker")
+        self.assertFalse(service.attributes["exported"])
+        self.assertEqual(service.metadata, {"marker": 42})
+        self.assertEqual(service.filters[0]["actions"], ["demo.BIND"])
+
     def test_manifest_scopes_metadata_and_validates_end_tag(self):
         nested = ("meta-data", [("name", "component"), ("value", "child")], [])
         raw = build_axml(("manifest", [], [("application", [], [("activity", [], [nested])])]))

@@ -70,6 +70,33 @@ class ActivityDefinition:
         return max((value for value in priorities if type(value) is int), default=None)
 
 
+@dataclass(frozen=True)
+class ServiceDefinition:
+    name: str
+    split: str | None
+    process: str
+    attributes: dict
+    metadata: dict
+    filters: tuple
+
+    @property
+    def enabled(self):
+        return self.attributes.get("enabled", True) is not False
+
+
+def services(apk, manifests):
+    definitions = {}
+    for manifest in manifests:
+        for row in manifest.get("services", []):
+            attrs = row["attributes"]
+            name = class_name(apk["package"], attrs.get("name"))
+            if name in definitions:
+                raise ArtifactError("duplicate Android service: " + name)
+            definitions[name] = ServiceDefinition(name, manifest.get("split"), process_name(apk, attrs.get("process")),
+                                                  attrs, row["metadata"], tuple(row["intent_filters"]))
+    return definitions
+
+
 def activities(apk, manifests):
     package = apk["package"]
     rows = [(manifest.get("split"), row) for manifest in manifests for row in manifest.get("activities", [])]
@@ -159,5 +186,23 @@ def activity_info(j, apk, definition, application_info, target_sdk):
         if attrs.get(key, app_attrs.get(key, default)):
             flags |= bit
     j.set(clazz, info, "flags", "I", flags)
+    j.metadata(clazz, info, definition.metadata)
+    return clazz, info
+
+
+def service_info(j, apk, definition, application_info):
+    attrs = definition.attributes
+    clazz = j.cls("android/content/pm/ServiceInfo")
+    info = j.new(clazz)
+    j.text_fields(clazz, info, {"name": definition.name, "packageName": apk["package"],
+                              "processName": definition.process, "splitName": definition.split,
+                              "permission": attrs.get("permission", apk["application"].get("permission"))})
+    j.set(clazz, info, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", application_info)
+    for name, value in (("enabled", definition.enabled and apk["application"].get("enabled", True)),
+                        ("exported", attrs.get("exported", bool(definition.filters))),
+                        ("directBootAware", attrs.get("directBootAware", False))):
+        j.set(clazz, info, name, "Z", int(value))
+    if type(attrs.get("foregroundServiceType")) is int:
+        j.set(clazz, info, "mForegroundServiceType", "I", attrs["foregroundServiceType"])
     j.metadata(clazz, info, definition.metadata)
     return clazz, info

@@ -1,5 +1,5 @@
 """PackageManager's installed-package state and Android 13 Parcel replies."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import struct
 import zipfile
@@ -7,10 +7,11 @@ import zipfile
 from ..android.axml import parse_axml
 from ..errors import ArtifactError
 from ..kernel.binder_parcel import COMMAND_LIMIT, Parcel, ParcelWriter
-from .components import activity_info, requested_permissions
+from .components import activity_info, requested_permissions, service_info, services
 
 
 GET_ACTIVITIES = 1
+GET_SERVICES = 4
 GET_META_DATA = 128
 GET_PERMISSIONS = 4096
 MATCH_DISABLED_COMPONENTS = 512
@@ -29,6 +30,8 @@ class InstalledPackage:
     activities: dict
     resolved: dict
     definitions: dict
+    service_definitions: dict = field(default_factory=dict)
+    services: dict = field(default_factory=dict)
 
     @property
     def user(self):
@@ -73,9 +76,11 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
     hashes = tuple(file["sha256"] for file in work.vfs_files if file["path"] in work.packages.archives)
     row = InstalledPackage(apk["package"], android.uid, target_sdk,
                            apk["application"].get("enabled", True), granted, hashes, {}, {}, {}, {}, definitions)
+    row.service_definitions = services(apk, manifests)
     with j.local_frame():
         application_class = j.cls("android/content/pm/ApplicationInfo")
         activity_class = j.cls("android/content/pm/ActivityInfo")
+        service_class = j.cls("android/content/pm/ServiceInfo")
         package_class = j.cls("android/content/pm/PackageInfo")
         resolve_class = j.cls("android/content/pm/ResolveInfo")
         # GET_META_DATA changes both the application and component payloads.
@@ -102,6 +107,14 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                         j.set(resolve_class, resolved, "isDefault", "Z", int(any(DEFAULT_CATEGORY in item["categories"]
                                                                               for item in definition.filters)))
                         row.resolved[definition.name, metadata] = j.parcel_bytes(resolve_class, resolved)
+                service_array = j.checked("NewObjectArray", len(row.service_definitions), service_class, 0)
+                for index, definition in enumerate(row.service_definitions.values()):
+                    with j.local_frame():
+                        _, component = service_info(j, apk, definition, application)
+                        if not metadata:
+                            j.set(service_class, component, "metaData", "Landroid/os/Bundle;", 0)
+                        row.services[definition.name, metadata] = j.parcel_bytes(service_class, component)
+                        j.checked("SetObjectArrayElement", service_array, index, component, required=False)
                 info = j.new(package_class)
                 j.text_fields(package_class, info, {"packageName": row.name, "versionName": apk["version_name"]})
                 j.set(package_class, info, "versionCode", "I", apk["version_code"] or 0)
@@ -114,12 +127,15 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                 for include_activities in (False, True):
                     j.set(package_class, info, "activities", "[Landroid/content/pm/ActivityInfo;",
                           component_array if include_activities else 0)
-                    for include_permissions in (False, True):
-                        j.set(package_class, info, "requestedPermissions", "[Ljava/lang/String;",
-                              permissions if include_permissions else 0)
-                        j.set(package_class, info, "requestedPermissionsFlags", "[I",
-                              permission_flags if include_permissions else 0)
-                        row.package[metadata, include_activities, include_permissions] = j.parcel_bytes(package_class, info)
+                    for include_services in (False, True):
+                        j.set(package_class, info, "services", "[Landroid/content/pm/ServiceInfo;",
+                              service_array if include_services else 0)
+                        for include_permissions in (False, True):
+                            j.set(package_class, info, "requestedPermissions", "[Ljava/lang/String;",
+                                  permissions if include_permissions else 0)
+                            j.set(package_class, info, "requestedPermissionsFlags", "[I",
+                                  permission_flags if include_permissions else 0)
+                            row.package[metadata, include_activities, include_services, include_permissions] = j.parcel_bytes(package_class, info)
     return row
 
 
@@ -175,7 +191,7 @@ def _list_slice(clazz, values):
 
 class PackageService:
     METHODS = (
-        "getApplicationInfo", "getPackageInfo", "getActivityInfo", "getPackageUid", "getPackageGids",
+        "getApplicationInfo", "getPackageInfo", "getActivityInfo", "getServiceInfo", "getPackageUid", "getPackageGids",
         "getPackagesForUid", "getNameForUid", "getNamesForUids", "getTargetSdkVersion", "isPackageAvailable",
         "checkPermission", "checkUidPermission", "hasSystemFeature", "getInstalledPackages",
         "getInstalledApplications", "getAllPackages", "getInstallerPackageName", "isInstantApp",
@@ -227,7 +243,8 @@ class PackageService:
 
     @staticmethod
     def _package_bytes(row, flags):
-        return row.package[bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES), bool(flags & GET_PERMISSIONS)]
+        return row.package[bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES), bool(flags & GET_SERVICES),
+                           bool(flags & GET_PERMISSIONS)]
 
     def dispatch(self, process, method, reader):
         response = ParcelWriter()
@@ -242,13 +259,17 @@ class PackageService:
             if method == "getApplicationInfo":
                 return response.typed(row.application[bool(flags & GET_META_DATA)] if row else None).finish()
             return response.typed(self._package_bytes(row, flags) if row else None).finish()
-        if method == "getActivityInfo":
+        if method in ("getActivityInfo", "getServiceInfo"):
             package, name = _component(reader)
             flags, user = reader.long(), reader.int()
             row = self.packages.get((user, package))
-            definition = row.definitions.get(name) if row else None
+            definitions = (row.definitions if method == "getActivityInfo" else row.service_definitions) if row else {}
+            definition = definitions.get(name)
             visible = definition is not None and ((row.enabled and definition.enabled) or flags & MATCH_DISABLED_COMPONENTS)
-            return response.typed(row.activities[name, bool(flags & GET_META_DATA)] if visible else None).finish()
+            if not visible:
+                return response.typed(None).finish()
+            components = row.activities if method == "getActivityInfo" else row.services
+            return response.typed(components[name, bool(flags & GET_META_DATA)]).finish()
         if method in ("getPackagesForUid", "getNameForUid", "getNamesForUids"):
             if method == "getNamesForUids":
                 count = reader.int()
@@ -287,7 +308,7 @@ class PackageService:
         if method == "getComponentEnabledSetting":
             package, name = _component(reader)
             row = self.packages.get((reader.int(), package))
-            return response.int(0 if row and name in row.definitions else 2).finish()
+            return response.int(0 if row and (name in row.definitions or name in row.service_definitions) else 2).finish()
         if method == "isProtectedBroadcast":
             return response.int(0).finish()
         name = reader.string()
