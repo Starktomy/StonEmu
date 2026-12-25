@@ -72,7 +72,7 @@ def create(android, flags):
     if flags & ~CLOEXEC:
         return -22
     fd, file = _open(android, "eventpoll", flags)
-    file["epoll"] = []
+    file.update(epoll=[], creator_tid=android._active_tid)
     return fd
 
 

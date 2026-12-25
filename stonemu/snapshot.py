@@ -30,6 +30,8 @@ class RuntimeCheckpoint:
             if getattr(runtime, "binder_domain", None) is not None and runtime.binder_domain.shared:
                 raise ArtifactError("checkpoint requires an independent Binder domain")
             scheduler = getattr(runtime, "scheduler", None)
+            if scheduler and scheduler.suspended:
+                raise ArtifactError("checkpoint requires the suspended main Looper to exit")
             if scheduler and (len(scheduler.tasks) > 1 or scheduler.failed):
                 raise ArtifactError("checkpoint requires all native worker tasks to have exited")
             if getattr(runtime, "_thread_calls", None):

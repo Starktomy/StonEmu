@@ -880,17 +880,20 @@ class Machine:
             if not self._flush_depth:
                 self._commit_flush()
 
-    def _call_outcome(self, pc, timeout, max_instructions):
+    def _call_outcome(self, pc, timeout, max_instructions, *, scheduled_stop=None):
         returned = pc == self.sentinel and self.failure is None
+        suspended = scheduled_stop is not None and self.failure is None
         if returned:
             reason = "return"
+        elif suspended:
+            reason = scheduled_stop
         elif self.failure is not None:
             reason = "event_budget" if "event budget exceeded" in self.failure else "error"
         else:
             query = getattr(self.backend, "timed_out", None)
             reason = ("timeout" if query() else "instruction_budget") if query else "execution_budget"
             self.failure = f"{reason.replace('_', ' ')} reached before return at pc={pc:#x}"
-        details = {"ok": returned, "returned": returned, "stop_reason": reason,
+        details = {"ok": returned or suspended, "returned": returned, "stop_reason": reason,
                    "budget": {"timeout": timeout, "max_instructions": max_instructions}}
         if not returned and self.dynamic_constructors:
             details["dynamic_constructor"] = self.dynamic_constructors[-1].copy()
@@ -901,7 +904,7 @@ class Machine:
         self._running += 1
         try:
             if self.scheduler:
-                self.scheduler.run(address, timeout, max_instructions)
+                return self.scheduler.run(address, timeout, max_instructions)
             else:
                 self.backend.emu_start(address, self.sentinel, timeout=max(1, int(timeout * 1_000_000)),
                                        count=max_instructions)
@@ -1028,6 +1031,8 @@ class Machine:
             return self._call_nested_isolated(address, placed, stack, stack_pointer, timeout,
                                               max_instructions, checked_registers,
                                               reset_registers)
+        if self.scheduler and self.scheduler.suspended:
+            raise ExecutionError("native task scheduler is suspended inside a guest epoll wait")
         saved = self.backend.context_save()
         old_failure, old_instructions = self.failure, self.instructions
         old_report = self.last_report
@@ -1276,6 +1281,8 @@ class Machine:
 
     def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None,
              stack_pointer=None, event_budget=None):
+        if self.scheduler and self.scheduler.suspended:
+            raise ExecutionError("native task scheduler is suspended inside a guest epoll wait")
         if not self.contains(address, 4, 4) or address % 4:
             raise ArtifactError("call entry is not aligned executable memory")
         if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
@@ -1306,18 +1313,19 @@ class Machine:
         old_budget = self._event_budget
         if event_budget is not None:
             self._event_budget = self.event_total + min(self.max_events - event_start, event_budget)
+        scheduled_stop = None
         try:
             try:
-                self._execute(address, timeout, max_instructions)
+                scheduled_stop = self._execute(address, timeout, max_instructions)
             except u.UcError as error:
                 if self.failure is None:
                     self.failure = str(error)
         finally:
             self._event_budget = old_budget
         pc = self.backend.reg_read(a.UC_ARM64_REG_PC)
-        outcome = self._call_outcome(pc, timeout, max_instructions)
+        outcome = self._call_outcome(pc, timeout, max_instructions, scheduled_stop=scheduled_stop)
         returned = outcome["returned"]
-        report = {**outcome, "return_value": hex(self.reg(0)),
+        report = {**outcome, "return_value": None if scheduled_stop else hex(self.reg(0)),
                   "entry": hex(address), "pc": hex(pc),
                   "instructions": self.instructions if self.trace else None,
                   "trace_enabled": self.trace,
@@ -1338,6 +1346,6 @@ class Machine:
         else:
             report["substitutions"] = list(self.substitutions)
         self.last_report = report
-        if not returned:
+        if not outcome["ok"]:
             raise ExecutionError(self.failure, report)
-        return self.reg(0)
+        return self.reg(0) if returned else None

@@ -1,6 +1,6 @@
 """Deterministic guest threads sharing a Unicorn address space."""
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import struct
 import time
@@ -66,6 +66,8 @@ class TaskScheduler:
         self.action = None
         self.running = False
         self.failed = False
+        self.suspended = False
+        self._epoll_boundary = None
         self.quantum = 1_000_000
 
     def _capture(self, task):
@@ -104,9 +106,29 @@ class TaskScheduler:
                 result = a.error(-result)
             m.set_reg(0, result)
 
+    @contextmanager
+    def main_poll_window(self, wake_file, duration_ns):
+        if self.running or self.failed or self.suspended or self._epoll_boundary is not None:
+            raise ExecutionError("native task scheduler cannot enter a main poll window")
+        self._epoll_boundary = (wake_file, self._now(1) + duration_ns)
+        try:
+            yield
+        finally:
+            self._epoll_boundary = None
+
+    def _at_main_poll(self):
+        if self._epoll_boundary is None or self.main.poll_file is None:
+            return False
+        wake_file, _ = self._epoll_boundary
+        return any(watch.enabled and watch.file is wake_file for watch in self.main.poll_file["epoll"])
+
+    def _suspend_at_poll(self):
+        self._activate(self.main)
+        self.suspended = True
+
     def run(self, address, timeout, instructions):
         m = self.machine
-        if self.running or self.failed or self.current is not self.main:
+        if self.running or self.failed or self.suspended or self.current is not self.main:
             raise ExecutionError("native task scheduler cannot start another host call")
         self._capture(self.main)
         m.backend.reg_write(arm64.UC_ARM64_REG_PC, address)
@@ -147,8 +169,14 @@ class TaskScheduler:
                 self._poll_waiters()
                 self._expire()
                 if not self.ready:
-                    self._advance_time()
+                    stop_reason = self._advance_time()
+                    if stop_reason is not None:
+                        self._suspend_at_poll()
+                        return stop_reason
                 if not self.ready:
+                    if self._at_main_poll() and not self._external_wait_pending():
+                        self._suspend_at_poll()
+                        return "epoll_idle"
                     self._wait_external(deadline)
                 if not self.ready:
                     if m.failure is None:
@@ -157,7 +185,8 @@ class TaskScheduler:
                 task = self.tasks[self.ready.popleft()]
         finally:
             self.running = False
-            if m.failure is not None or self.current is not self.main or m.backend.reg_read(arm64.UC_ARM64_REG_PC) != m.sentinel:
+            if not self.suspended and (m.failure is not None or self.current is not self.main or
+                                       m.backend.reg_read(arm64.UC_ARM64_REG_PC) != m.sentinel):
                 self.failed = True
 
     def clone(self, flags, stack, parent_tid, tls, child_tid):
@@ -356,11 +385,15 @@ class TaskScheduler:
         self.current.binder_wait = (process, arg)
         return result
 
-    def _wait_external(self, deadline):
+    def _external_wait_pending(self):
         domain = self.android.binder_domain
-        if domain is None or not domain.shared or not any(
-                task.binder_wait or (domain.shared_files and task.poll_file) for task in self.tasks.values()):
+        return domain is not None and domain.shared and any(
+            task.binder_wait or (domain.shared_files and task.poll_file) for task in self.tasks.values())
+
+    def _wait_external(self, deadline):
+        if not self._external_wait_pending():
             return
+        domain = self.android.binder_domain
         with domain.lock():
             while not self.ready:
                 self._poll_waiters()
@@ -488,14 +521,21 @@ class TaskScheduler:
     def _advance_time(self):
         delays = [task.wait["deadline"] - self._now(task.wait["clock"])
                   for task in self.tasks.values() if task.wait and task.wait["deadline"] is not None]
-        if delays:
-            duration = max(0, min(delays))
+        duration = max(0, min(delays)) if delays else None
+        reason = None
+        if duration is not None:
+            if self._at_main_poll():
+                remaining = max(0, self._epoll_boundary[1] - self._now(1))
+                if duration > remaining:
+                    duration = remaining
+                    reason = "epoll_virtual_timeout"
             self.android.now += duration
             for clock in (1, 4, 5, 6, 7):
                 if clock in self.android.clocks:
                     self.android.clocks[clock] += duration
             self.android.vfs.now = self.android.now
             self._expire()
+        return reason
 
     def summary(self):
         return [{"tid": task.tid, "tls": hex(task.tls), "blocked": task.wait.copy() if task.wait else None}

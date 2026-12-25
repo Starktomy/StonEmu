@@ -8,6 +8,7 @@ from unicorn.arm64_const import UC_ARM64_REG_X8
 
 from stonemu.batch import timer_period
 from stonemu.core.machine import MASK64, PAGE
+from stonemu.errors import ExecutionError
 from stonemu.snapshot import RuntimeCheckpoint
 from stonemu.workspace import Workspace, create
 from .fixtures import elf_image
@@ -146,6 +147,48 @@ class NativeThreadTests(unittest.TestCase):
         before = self.android.clocks[1]
         self.assertEqual(self.call("epoll_wait", epoll, output, 1, 5), 0)
         self.assertEqual(self.android.clocks[1] - before, 5_000_000)
+
+    def test_main_poll_drains_a_timed_wait_before_suspending_at_idle(self):
+        counter = self.raw(19, 0, 0x80800)
+        epoll = self.raw(20, 0x80000)
+        interest = self.m.alloc(struct.pack("<I4xQ", 1, counter))
+        self.assertEqual(self.raw(21, epoll, 1, counter, interest), 0)
+        entry = self.code + 0x40
+        self.m.write(entry, struct.pack("<5I", 0xD4000001, 0xAA0603E0, 0x92800003, 0xD4000001, 0xD65F03C0),
+                     force=True)  # epoll_pwait, then the same epoll with timeout -1
+        scheduler = self.android.scheduler
+        start = self.android.clocks[1]
+        with scheduler.main_poll_window(self.android.fds[counter], 10_000_000):
+            self.assertIsNone(self.m.call(entry, (epoll, self.m.alloc(16), 1, 5, 0, 0, epoll),
+                                          registers={UC_ARM64_REG_X8: 22}))
+        self.assertEqual(self.android.clocks[1] - start, 5_000_000)
+        self.assertEqual(self.m.last_report["stop_reason"], "epoll_idle")
+        self.assertTrue(self.m.last_report["ok"])
+        self.assertFalse(self.m.last_report["returned"])
+        self.assertIsNone(self.m.last_report["return_value"])
+        self.assertEqual(scheduler.main.wait["kind"], "epoll")
+        with self.assertRaisesRegex(ExecutionError, "suspended inside a guest epoll wait"):
+            self.raw(172)
+
+    def test_main_poll_keeps_future_events_pending_at_the_virtual_time_limit(self):
+        counter = self.raw(19, 0, 0x80800)
+        epoll = self.raw(20, 0x80000)
+        interest = self.m.alloc(struct.pack("<I4xQ", 1, counter))
+        self.assertEqual(self.raw(21, epoll, 1, counter, interest), 0)
+        scheduler = self.android.scheduler
+        start = self.android.clocks[1]
+        with scheduler.main_poll_window(self.android.fds[counter], 5_000_000):
+            self.assertIsNone(self.raw(22, epoll, self.m.alloc(16), 1, 20, 0, 0))
+        self.assertEqual(self.android.clocks[1] - start, 5_000_000)
+        self.assertEqual(scheduler.main.wait["deadline"], start + 20_000_000)
+        self.assertEqual(self.m.last_report["stop_reason"], "epoll_virtual_timeout")
+
+    def test_main_poll_does_not_mask_a_block_on_an_unrelated_epoll(self):
+        counter = self.raw(19, 0, 0x80800)
+        epoll = self.raw(20, 0x80000)
+        with self.android.scheduler.main_poll_window(self.android.fds[counter], 10_000_000):
+            with self.assertRaisesRegex(ExecutionError, "every runnable thread is blocked"):
+                self.raw(22, epoll, self.m.alloc(16), 1, -1, 0, 0)
 
     def test_eventfd_alias_lifetime_and_epoll_oneshot(self):
         m = self.m
