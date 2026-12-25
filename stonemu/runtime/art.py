@@ -22,6 +22,7 @@ CLASSPATHS = ("BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH")
 DEFAULT_VM_OPTIONS = ("-Xint", "-Xms16m", "-Xmx64m")
 ART_TIMEOUT = 150
 ART_INSTRUCTIONS = 1_800_000_000
+DEFAULT_MAIN_LOOP_MS = 30_000
 MAX_PLATFORM_FILES = 512
 GUEST_PATH = re.compile(r"/(?:system|apex|linkerconfig)/[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*")
 SONAME = re.compile(r"[A-Za-z0-9._@+-]+\.so")
@@ -250,6 +251,9 @@ def prepare(directory, bundle, framework_cache=None, *, apk=None, splits=()):
 def run_apk(apk, bundle, *, splits=(), framework_cache=None, workspace=None, **options):
     """Import and cold-start an APK with an explicitly supplied Android 13 bundle."""
     options.setdefault("activity", "auto")
+    if options.get("loop_ms") is None:
+        diagnostic = options.get("entry") is not None or options.get("main_messages") or options.get("activity_actions")
+        options["loop_ms"] = 0 if diagnostic else DEFAULT_MAIN_LOOP_MS
     if workspace is not None:
         prepare(workspace, bundle, framework_cache, apk=apk, splits=splits)
         return probe(workspace, start_application=True, **options)
@@ -311,7 +315,8 @@ class ArtLibraries:
 
 def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_INSTRUCTIONS,
           vm_options=None, environment=None, entry=None, expected=None, framework=False,
-          start_application=False, main_messages=0, activity=None, activity_actions=(), binder_domain=None, _after_start=None):
+          start_application=False, main_messages=0, activity=None, activity_actions=(), loop_ms=None,
+          binder_domain=None, _after_start=None):
     from ..batch import timer_period
     from ..workspace import Workspace
 
@@ -333,6 +338,9 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
             raise ArtifactError("Activity selection must be a component name or launcher")
         start_application = True
     main_messages = integer(main_messages, "ART main message limit", maximum=10_000)
+    loop_ms = integer(0 if loop_ms is None else loop_ms, "ART main Looper time limit", maximum=3_600_000)
+    if loop_ms:
+        start_application = True
     if main_messages and not start_application:
         raise ArtifactError("ART main message dispatch requires application startup")
     if start_application:
@@ -370,7 +378,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
     if "native_threads" not in settings:
         settings.update(native_threads=True, single_thread=False)
     if start_application:
-        from .application import dispatch_main_messages, process_name, start_application as launch
+        from .application import dispatch_main_messages, process_name, run_main_looper, start_application as launch
         from .components import activities, select_activity
 
         if activity is not None and activity is not False:
@@ -381,6 +389,8 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                                                 required=activity != "auto" or bool(activity_actions))
         settings.update(uid=10000, process_name=selected_activity.process if selected_activity else process_name(work.apk_metadata))
     settings.update(environment or {})
+    if loop_ms and not settings["native_threads"]:
+        raise ArtifactError("the Android main Looper requires native guest thread scheduling")
     if selected_activity is not None and settings["process_name"] != selected_activity.process:
         raise ArtifactError("Activity must launch in its declared Android process")
     result = {"ok": False, "stage": "constructors", "art_bundle_sha256": work.art.info["manifest_sha256"],
@@ -415,7 +425,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                 jni = _create_and_check_vm(machine, image, call, result, vm_options)
                 app_loader = None
                 if framework:
-                    looper = _prepare_framework(machine, loader, jni, call, result)
+                    looper, wake_file = _prepare_framework(machine, loader, jni, call, result, track_main_poll=bool(loop_ms))
                 if start_application:
                     app_loader = launch(work, android, jni, result)
                     session = None
@@ -434,6 +444,8 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                     _after_start(android, jni, app_loader, result)
                 if start_application and session is not None and session.report["stage"] != "destroyed" and session.finished():
                     session.finish()
+                if loop_ms:
+                    run_main_looper(android, jni, wake_file, loop_ms, result)
             result["ok"] = True
         except (ResearchError, OSError) as error:
             result["error"] = str(error)
@@ -497,7 +509,7 @@ def _create_and_check_vm(machine, image, call, result, vm_options):
     return jni
 
 
-def _prepare_framework(machine, loader, jni, call, result):
+def _prepare_framework(machine, loader, jni, call, result, *, track_main_poll=False):
     framework = result["framework"] = {"library": FRAMEWORK_RUNTIME, "main_looper_prepared": False}
     if FRAMEWORK_RUNTIME not in loader.images:
         address, _ = loader.resolve("dlopen")
@@ -515,15 +527,27 @@ def _prepare_framework(machine, loader, jni, call, result):
     _check_jni(jni, looper, "find android.os.Looper", result)
     prepare = jni("GetStaticMethodID", looper, machine.alloc(b"prepareMainLooper\0"), machine.alloc(b"()V\0"))
     _check_jni(jni, prepare, "resolve Looper.prepareMainLooper", result)
+    android = loader.runtime
+    previous_polls = {id(record) for record in android.fds.values() if "epoll" in record} if track_main_poll else None
     jni("CallStaticVoidMethodA", looper, prepare, 0)
     _check_jni(jni, True, "prepare the Android main Looper", result)
+    wake_file = None
+    if track_main_poll:
+        # Capture the original libutils wake eventfd. Its open file survives epoll rebuilds.
+        main_polls = {id(record): record for record in android.fds.values() if record.get("creator_tid") == android.pid
+                      and len(record["epoll"]) == 1 and "eventfd" in record["epoll"][0].file}
+        opened = [record for identity, record in main_polls.items() if identity not in previous_polls]
+        candidates = opened or list(main_polls.values())
+        if len(candidates) != 1:
+            raise ExecutionError("could not identify the Android main Looper wake eventfd")
+        wake_file = candidates[0]["epoll"][0].file
     get = jni("GetStaticMethodID", looper, machine.alloc(b"getMainLooper\0"),
               machine.alloc(b"()Landroid/os/Looper;\0"))
     _check_jni(jni, get, "resolve Looper.getMainLooper", result)
     main_looper = jni("CallStaticObjectMethodA", looper, get, 0)
     _check_jni(jni, main_looper, "get the Android main Looper", result)
     framework["main_looper_prepared"] = True
-    return main_looper
+    return main_looper, wake_file
 
 
 def _run_entry(machine, jni, entry, expected, result, *, app_loader=None):

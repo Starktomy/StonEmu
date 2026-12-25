@@ -25,6 +25,14 @@ ART 工作区使用客体线程调度，Bionic 的 `pthread_create` 和 `pthread
 栈、TLS、信号掩码和 `errno`。Linux futex 等待、按位唤醒、移队以及同步信号等待可挂起客体线程。
 当全部可执行线程等待时，可推进客体时间至下一次超时。异步信号帧和跨进程线程仍待实现。
 进程内检查点要求客体工作线程已退出。ART 诊断默认使用解释执行及 64 MiB Java 堆上限。
+
+APK 正常启动路径执行真实 Framework 的 `Looper.loop()`、`MessageQueue.next()` 和原生
+`android::Looper::pollOnce()`。`libandroid_runtime.so` 和 `libutils.so` 来自固定版本的 ART 导出包。
+`kernel/eventpoll.py` 提供它们所需的 epoll 与 eventfd，`kernel/tasks.py` 处理阻塞、唤醒和客体时钟推进。
+主 Looper 进入无后续定时事件的等待时，`run` 可以停在 `epoll_idle`。超出声明的虚拟等待窗口则停在
+`epoll_virtual_timeout`，保留等待中的系统调用与 CPU 上下文。两种边界都在报告的 `main_loop` 中记录。
+`--loop-ms` 控制这段虚拟等待窗口，宿主时间和指令预算继续由 `--timeout` 与 `--instructions` 约束。
+当前 CLI 会在上述边界生成报告并释放进程工作区。常驻会话的重新唤醒和跨应用进程调度需要进一步接入系统服务。
 5. 新镜像登记 TLS 模块，执行新增重定位、IFUNC 和构造函数。
    客体回调继续使用原调用的栈和执行预算。重复打开增加引用计数，最后一次 `dlclose`
    后保留映射，重新打开可复用。尚未实现卸载析构、完整命名空间和模块 ID 复用。

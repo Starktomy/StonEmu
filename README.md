@@ -114,12 +114,16 @@ py -3.10 -m stonemu run example.apk --headless --bundle reports/art-api33 `
   --report reports/app-start.json --quiet
 ```
 
-`run` 从固定版本的本地 ART 导出包准备应用工作区，创建 Framework 的 `ActivityThread`、`LoadedApk` 和 `ContextImpl`，执行 `Application.attachBaseContext`、当前进程中按 `initOrder` 排序的 Provider 以及 `Application.onCreate`。
-可以用 `--main-messages N` 派发最多 N 条已就绪的主 Looper 消息，再用 `--entry` 和 `--expect` 检查业务方法。默认在应用初始化完成时结束。`--workspace` 可保留新建的工作区，后续使用 `art-probe --start-application` 重放。
+`run` 从固定版本的本地 ART 导出包准备应用工作区，创建 Framework 的 `ActivityThread`、`LoadedApk` 和 `ContextImpl`，执行 `Application.attachBaseContext`、当前进程中按 `initOrder` 排序的 Provider 以及 `Application.onCreate`，随后启动 Manifest 中的 Launcher Activity。
 
-当前适用范围为 Android 13 ARM64 单应用进程、真实 DEX/JNI、APK 资源及应用私有 VFS。应用默认使用合成 UID 10000，可通过 `--environment` 配置。客体 Binder 提供离线服务查询，当前服务注册表为空。Activity 启动、多进程、完整系统服务和持续事件循环待扩展。
+普通 APK 启动默认进入真实的 `android.os.Looper.loop()`。Framework 通过 `MessageQueue.nativePollOnce` 调用设备版 `libandroid_runtime.so` 与 `libutils.so`，客体通过 ARM64 系统调用使用虚拟 Linux 的 epoll、eventfd、futex 和线程调度。在全部可运行线程进入等待后，调度器推进客体单调时钟。`--loop-ms N` 配置主 Looper 的虚拟时间窗口，默认为 30000 毫秒。主 Looper 空闲或达到等待窗口上限时，报告记录 `epoll_idle` 或 `epoll_virtual_timeout`，并保留客体线程的等待状态。单次 native 调用仍受 `--timeout` 和 `--instructions` 限制。
+
+`--loop-ms 0` 可用于只执行启动流程，`--application-only` 用于启动 Application。`--main-messages N` 派发最多 N 条已就绪的主线程消息，`--entry` 和 `--expect` 检查业务方法，`--activity-action` 执行指定生命周期操作。这些诊断入口默认采用有界执行。`--workspace` 可保留新建的工作区，后续使用 `art-probe --activity --loop-ms 30000` 重放。
+
+当前已验证 Android 13 ARM64 的真实 DEX/JNI、APK 资源、应用私有 VFS、单 Activity 生命周期及状态恢复，以及独立 ART 进程之间的 Binder 回调和 FD 传输。系统服务覆盖 PackageManager、ActivityTaskManager、DisplayManager 等已实现事务。跨 Activity 任务栈、Service 组件调度及完整窗口服务仍在开发中。
 
 可用 `py -3.10 -m stonemu.tests.art_api33 --help` 查看真实 ART 回归样例的构建参数。样例覆盖 Provider 顺序、资源、文件读写、主线程消息、`JNI_OnLoad` 及 Native 回调 Java。
+`py -3.10 -m stonemu.tests.art_looper_api33 --help` 提供原生 Looper 专项回归，覆盖 IdleHandler、跨线程唤醒及 100 毫秒延迟消息，并检查实际 ARM64 epoll 调用。
 
 ## 调用函数
 

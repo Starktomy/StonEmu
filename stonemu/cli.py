@@ -36,6 +36,7 @@ def _art_execution_options(command):
     command.add_argument("--environment", type=Path, help="override ART workspace environment fields")
     command.add_argument("--main-messages", type=int, default=0,
                          help="dispatch at most this many ready main Looper messages after startup")
+    command.add_argument("--loop-ms", type=int, help="run the Android main Looper with this guest time budget in milliseconds")
     activity = command.add_mutually_exclusive_group()
     activity.add_argument("--activity", nargs="?", const="launcher", help="launch the manifest launcher or a named Activity")
     activity.add_argument("--application-only", action="store_true", help="bind the Application without launching an Activity")
@@ -512,7 +513,7 @@ def main(argv=None):
             options = dict(timeout=args.timeout, instructions=args.instructions, vm_options=args.vm_option,
                            environment=load_json(args.environment) if args.environment else None,
                            entry=args.entry, expected=args.expect, main_messages=args.main_messages,
-                           activity_actions=args.activity_action)
+                           activity_actions=args.activity_action, loop_ms=args.loop_ms)
             if args.application_only or args.activity is not None:
                 options["activity"] = False if args.application_only else args.activity
             if args.command == "run":
@@ -523,7 +524,7 @@ def main(argv=None):
                                start_application=args.start_application, **options)
             if args.report is not None and args.quiet:
                 write_json(args.report, result)
-                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "application", "activity", "entry",
+                emit({key: result[key] for key in ("ok", "stage", "vm_created", "framework", "application", "activity", "main_loop", "entry",
                                                    "error", "java_exception_text")
                       if key in result})
             else:

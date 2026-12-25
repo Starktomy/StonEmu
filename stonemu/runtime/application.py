@@ -333,3 +333,22 @@ def dispatch_main_messages(android, jni, looper, limit, result):
                           looper, ident, 0, static=True, kind="Boolean") & 0xFF:
                 break
             report["dispatched_messages"] += 1
+
+
+def run_main_looper(android, jni, wake_file, limit_ms, result):
+    j = _FrameworkJNI(android.m, jni, result)
+    looper = j.cls("android/os/Looper")
+    method = j.checked("GetStaticMethodID", looper, j.cstr("loop"), j.cstr("()V"), operation="resolve Looper.loop")
+    report = result["main_loop"] = {"virtual_budget_ms": limit_ms}
+    start = android.clocks[1]
+    previous = android.m.last_report
+    try:
+        with android.scheduler.main_poll_window(wake_file, limit_ms * 1_000_000):
+            jni("CallStaticVoidMethodA", looper, method, 0)
+    finally:
+        call = android.m.last_report
+        if call is not previous and call is not None:
+            report.update(stop_reason=call["stop_reason"], returned=call["returned"],
+                          elapsed_ns=android.clocks[1] - start)
+    if report.get("returned"):
+        _check_jni(jni, True, "run the Android main Looper", result)
