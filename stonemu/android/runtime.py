@@ -247,6 +247,10 @@ class Android(SyscallHandler):
         self.application_target_sdk = 33
         self.logcat = Logcat(self)
         self._real_free_address = 0
+        self._native_boundary_bindings = frozenset()
+        self._entropy_bindings = frozenset()
+        self._explicit_runtime_bindings = frozenset()
+        self._model_library_bindings = frozenset()
         self._install()
         model_libraries = self.env.get("model_libraries", {})
         if not isinstance(model_libraries, dict) or len(model_libraries) > 64:
@@ -276,14 +280,19 @@ class Android(SyscallHandler):
             model_symbols.extend(symbols)
         if len(model_symbols) > 4096:
             raise ArtifactError("model_libraries total symbol budget exceeded")
+        self._model_library_bindings = frozenset(model_symbols)
         overrides = self.env.get("runtime_import_overrides", [])
         if not isinstance(overrides, list) or len(overrides) > 256 or any(not isinstance(name, str) or name not in self.functions for name in overrides):
             raise ArtifactError("runtime_import_overrides must list explicitly modeled import names")
         entropy_imports = [row["op"] for row in self._entropy_rules if row["op"] in ENTROPY_IMPORT_OPS]
+        self._entropy_bindings = frozenset(entropy_imports)
+        self._explicit_runtime_bindings = frozenset(overrides)
         if native_art:
             # The workspace still supplies the linker ABI and owns its boundary memory.
-            boundaries = [name for name in self.functions if name.startswith("__loader_")]
+            boundaries = [name for name in self.functions
+                          if name.startswith("__loader_") or name in LINKER_FALLBACKS]
             boundaries.append("free")
+            self._native_boundary_bindings = frozenset(boundaries)
         else:
             boundaries = model_symbols
         self.runtime_import_overrides = frozenset(overrides + entropy_imports + boundaries)
@@ -427,9 +436,17 @@ class Android(SyscallHandler):
             return "android-model"
         if name == "free":
             return "guest-ownership-guard"
-        if name.startswith("__loader_") or name in LINKER_FALLBACKS:
+        if name in self._native_boundary_bindings:
             return "virtual-linker-abi"
-        return "android-model"
+        if name in self._entropy_bindings:
+            return "deterministic-entropy"
+        if name in self._explicit_runtime_bindings:
+            return "explicit-runtime-override"
+        if name in self._model_library_bindings:
+            return "explicit-model-library"
+        if name in self.generic_models:
+            return "explicit-import-model"
+        return "explicit-native-art-override"
 
     def resolve(self, name):
         if (self.native_art and name not in self.generic_models and name not in self.runtime_import_overrides

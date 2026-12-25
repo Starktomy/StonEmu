@@ -148,6 +148,7 @@ namespace.vendor_only.visible = true
         self.assertFalse(android.model_libraries)
         self.assertEqual(loader.resolve("free")[1], "guest-ownership-guard")
         self.assertEqual(loader.resolve("__loader_dlopen")[1], "virtual-linker-abi")
+        self.assertFalse(any(row["provider"] == "android-model" for row in loader.bindings))
         self.assertFalse(any(row["provider"] == "data-symbol-model" for row in loader.bindings))
 
     def test_art_initial_relocations_keep_the_pinned_native_abi(self):
@@ -168,6 +169,19 @@ namespace.vendor_only.visible = true
         _, android, _ = reopened.build()
         self.assertFalse(android.model_libraries)
         self.assertFalse(android.data_symbol_models)
+
+    def test_art_explicit_python_bindings_are_distinguished_from_android_models(self):
+        work = self.prepare_native_binding_fixture(initial=False)
+        environment = {
+            "imports": {"fixture_value": {
+                "kind": "constant", "value": 42, "source": "unit fixture"}},
+            "model_libraries": {"libfixture.so": ["getpid"]},
+        }
+        _, android, loader = work.build(environment=environment)
+        self.assertEqual(loader.resolve("fixture_value")[1], "explicit-import-model")
+        self.assertEqual(loader.resolve("getpid")[1], "explicit-model-library")
+        self.assertNotEqual(loader.resolve("getpid")[1], "android-model")
+        self.assertEqual(android.native_binding_provider("fixture_value"), "explicit-import-model")
 
     def test_art_replay_handles_cannot_shadow_pinned_libraries(self):
         work = self.prepare_native_binding_fixture(initial=False)
