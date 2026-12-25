@@ -5,7 +5,7 @@ import sys
 import zipfile
 
 
-def build_java_apk(directory, android_jar, build_tools, *, sources, manifest, resources=None):
+def build_java_apk(directory, android_jar, build_tools, *, sources, manifest, resources=None, aidl_sources=None):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     for name in ("classes", "dex"):
@@ -21,7 +21,18 @@ def build_java_apk(directory, android_jar, build_tools, *, sources, manifest, re
     windows = sys.platform == "win32"
     d8 = build_tools / ("d8.bat" if windows else "d8")
     aapt = build_tools / ("aapt2.exe" if windows else "aapt2")
-    run("javac", "--release", "8", "-cp", android_jar, "-d", "classes", *sources)
+    java_sources = list(sources)
+    if aidl_sources:
+        aidl = build_tools / ("aidl.exe" if windows else "aidl")
+        for name, text in aidl_sources.items():
+            source = directory / "aidl" / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(text, encoding="utf-8")
+        (directory / "generated").mkdir()
+        run(aidl, "--lang=java", "--min_sdk_version=23", "-Iaidl", "-ogenerated",
+            *(Path("aidl") / name for name in aidl_sources))
+        java_sources.extend(sorted((directory / "generated").rglob("*.java")))
+    run("javac", "--release", "8", "-cp", android_jar, "-d", "classes", *java_sources)
     run(d8, "--min-api", "23", "--lib", android_jar, "--output", "dex", *sorted((directory / "classes").rglob("*.class")))
     compiled = []
     if resources:
