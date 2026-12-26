@@ -519,7 +519,8 @@ class SystemServices:
         return ParcelWriter(exception=False).finish()
 
 
-def bind_system_services(j, work, android, app_info, target_sdk, definitions, manifests):
+def install_system_services(j, android):
+    """Publish the platform Binder endpoints without registering an APK yet."""
     domain = android.binder_domain
     profile = DisplayProfile.from_environment(android.env)
     features = android.env.get("system_features", {})
@@ -532,7 +533,6 @@ def bind_system_services(j, work, android, app_info, target_sdk, definitions, ma
                 any(not isinstance(key, str) or not isinstance(value, str) for key, value in values.items())
                 for values in settings.values())):
         raise ArtifactError("android_settings requires string values grouped by Android settings table")
-    package = prepare_package(j, work, android, app_info, target_sdk, definitions, manifests)
     with domain.lock():
         services = domain.platform_services
     if services is None:
@@ -545,6 +545,13 @@ def bind_system_services(j, work, android, app_info, target_sdk, definitions, ma
     with domain.lock():
         if services.display != profile or services.packages.features != features or services.settings != settings:
             raise ArtifactError("all processes in a Binder domain require the same platform configuration")
+    return services
+
+
+def bind_system_services(j, work, android, app_info, target_sdk, definitions, manifests, parsed=None):
+    services = install_system_services(j, android)
+    package = prepare_package(j, work, android, app_info, target_sdk, definitions, manifests, parsed=parsed)
+    with android.binder_domain.lock():
         services.packages.register(package)
         services.running[android.pid] = android.uid
     return services

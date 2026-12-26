@@ -54,7 +54,12 @@ final class Scenario {
 """,
     "LauncherActivity.java": """package stonemu.acceptance;
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
@@ -72,6 +77,21 @@ public final class LauncherActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         requireMainThread();
+        try {
+            PackageManager manager = getPackageManager();
+            ActivityInfo activityInfo = manager.getActivityInfo(getComponentName(), 0);
+            require(LauncherActivity.class.getName().equals(activityInfo.name), "wrong ActivityInfo");
+            ServiceInfo serviceInfo = manager.getServiceInfo(
+                    new ComponentName(this, RemoteProbeService.class), 0);
+            require(RemoteProbeService.class.getName().equals(serviceInfo.name), "wrong ServiceInfo");
+            require((getPackageName() + ":remote").equals(serviceInfo.processName), "wrong Service process");
+            PackageInfo packageInfo = manager.getPackageInfo(getPackageName(), PackageManager.GET_ACTIVITIES);
+            require(packageInfo.applicationInfo.packageName.equals(getPackageName()), "wrong ApplicationInfo");
+            require(packageInfo.activities != null && packageInfo.activities.length == 2,
+                    "wrong PackageManager Activity list");
+        } catch (PackageManager.NameNotFoundException failure) {
+            throw new AssertionError(failure);
+        }
         if (returned) {
             step("launcher-returned");
             finish();
@@ -272,6 +292,13 @@ def assess(report, status):
             summary["error"] = "both Activity windows must be removed through IWindowSession"
         elif not NATIVE_WINDOW_BINDINGS <= bindings:
             summary["error"] = "missing original libinput or libgui bindings in libandroid_runtime"
+        elif (report.get("package_parser", {}).get("engine") != "android.content.pm.PackageParser"
+              or report["package_parser"].get("package") != "stonemu.acceptance"
+              or report["package_parser"].get("activities") != ["stonemu.acceptance.LauncherActivity",
+                                                                    "stonemu.acceptance.DetailActivity"]
+              or report["package_parser"].get("services") != ["stonemu.acceptance.RemoteProbeService"]
+              or report["package_parser"].get("target_sdk") != 33):
+            summary["error"] = "PackageParser did not produce the declared APK components"
         elif (len(report.get("activities", [])) != 2 or any(row.get("stage") != "destroyed" for row in report["activities"])
               or len(report.get("services", [])) != 1 or report["services"][0].get("stage") != "destroyed"):
             summary["error"] = "expected the two Activities and the bound Service to finish destruction"

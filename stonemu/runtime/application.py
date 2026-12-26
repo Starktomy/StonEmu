@@ -30,6 +30,19 @@ class _FrameworkJNI:
         text = value.encode("utf-16-le")
         return self.checked("NewString", self.machine.alloc(text or bytes(2)), len(text) // 2)
 
+    def text(self, value):
+        pointer = self.checked("GetStringUTFChars", value, 0, operation="read Android Framework string")
+        try:
+            return self.machine.cstr(pointer, 4096).decode("utf-8")
+        finally:
+            self.jni("ReleaseStringUTFChars", value, pointer)
+
+    def global_ref(self, value):
+        return self.checked("NewGlobalRef", value, operation="retain Android Framework object")
+
+    def delete_global_ref(self, value):
+        self.checked("DeleteGlobalRef", value, required=False, operation="release Android Framework object")
+
     def strings(self, values):
         array = self.checked("NewObjectArray", len(values), self.cls("java/lang/String"), 0)
         for index, value in enumerate(values):
@@ -76,8 +89,10 @@ class _FrameworkJNI:
     def local_frame(self, capacity=32):
         _check_jni(self.jni, self.jni("PushLocalFrame", capacity) & 0xFFFFFFFF == 0,
                    "allocate application JNI local frame", self.result)
-        yield
-        self.jni("PopLocalFrame", 0)
+        try:
+            yield
+        finally:
+            self.jni("PopLocalFrame", 0)
 
     def text_fields(self, clazz, target, fields):
         for key, text in fields.items():
@@ -161,7 +176,7 @@ def _application_info(j, work, android, splits):
     return info, target
 
 
-def _install_providers(j, process, thread_class, thread, app, info, manifests, result):
+def _install_providers(j, process, thread_class, thread, app, info, manifests, result, parsed=None):
     apk = result["apk"]
     package = apk["package"]
     providers = [(manifest.get("split"), row) for manifest in manifests for row in manifest.get("providers", [])]
@@ -179,12 +194,18 @@ def _install_providers(j, process, thread_class, thread, app, info, manifests, r
             raise ArtifactError("Android provider needs an authority: " + name)
         with j.local_frame():
             permission = attrs.get("permission", apk["application"].get("permission"))
-            native_info = j.new(provider_class)
-            j.text_fields(provider_class, native_info, {
-                "name": name, "packageName": package, "processName": process, "authority": authorities,
-                "splitName": split, "readPermission": attrs.get("readPermission", permission),
-                "writePermission": attrs.get("writePermission", permission),
-            })
+            if parsed is None:
+                native_info = j.new(provider_class)
+                j.text_fields(provider_class, native_info, {
+                    "name": name, "packageName": package, "processName": process, "authority": authorities,
+                    "splitName": split, "readPermission": attrs.get("readPermission", permission),
+                    "writePermission": attrs.get("writePermission", permission),
+                })
+            else:
+                native_info = parsed.providers[name]
+                j.text_fields(provider_class, native_info, {
+                    "packageName": package, "processName": process, "splitName": split,
+                })
             j.set(provider_class, native_info, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", info)
             j.set(provider_class, native_info, "initOrder", "I", attrs.get("initOrder", 0))
             exported = attrs.get("exported", result["application"]["target_sdk"] < 17)
@@ -199,8 +220,9 @@ def _install_providers(j, process, thread_class, thread, app, info, manifests, r
 
 
 def start_application(work, android, jni, result):
-    from .components import activities
-    from .services import bind_system_services
+    from .components import activities, services as enumerate_services
+    from .package_parser import parse_application_package
+    from .services import install_system_services
 
     apk = work.apk_metadata
     attrs = apk["application"]
@@ -214,7 +236,29 @@ def start_application(work, android, jni, result):
     splits = [(path, work.packages.manifest(path)) for path in apk["split_source_dirs"]]
     if any(manifest and manifest.get("package") != apk["package"] for _, manifest in splits):
         raise ArtifactError("split APK package does not match the base APK")
-    info, target = _application_info(j, work, android, splits)
+    manifests = [work.packages.manifest(), *(manifest for _, manifest in splits)]
+    definitions = activities(apk, manifests)
+    service_definitions = enumerate_services(apk, manifests)
+    services = install_system_services(j, android)
+    parsed = parse_application_package(j, work, android, definitions, service_definitions, splits)
+    result["package_parser"] = parsed.summary
+    try:
+        return _bind_application(work, android, j, result, parsed, definitions, manifests,
+                                 service_definitions, services)
+    finally:
+        parsed.close()
+
+
+def _bind_application(work, android, j, result, parsed, definitions, manifests,
+                      service_definitions, services):
+    from .services import bind_system_services
+
+    apk = work.apk_metadata
+    process = android.env["process_name"]
+    attrs = apk["application"]
+    name = _class_name(apk["package"], attrs.get("name", "android.app.Application"))
+    report = result["application"]
+    info, target = parsed.application, parsed.summary["target_sdk"]
     report["target_sdk"] = target
     vm_class = j.cls("dalvik/system/VMRuntime")
     vm = j.call(vm_class, vm_class, "getRuntime", "()Ldalvik/system/VMRuntime;", static=True)
@@ -225,9 +269,7 @@ def start_application(work, android, jni, result):
            static=True, kind="Void")
 
     report["stage"] = "system-services"
-    manifests = [work.packages.manifest(), *(manifest for _, manifest in splits)]
-    definitions = activities(apk, manifests)
-    services = bind_system_services(j, work, android, info, target, definitions, manifests)
+    services = bind_system_services(j, work, android, info, target, definitions, manifests, parsed=parsed)
     android.system_services = services
 
     thread_class = j.cls("android/app/ActivityThread")
@@ -295,7 +337,7 @@ def start_application(work, android, jni, result):
 
     report["stage"] = "providers"
     _install_providers(j, process, thread_class, thread, application, info,
-                       manifests, result)
+                       manifests, result, parsed=parsed)
     report["stage"] = "onCreate"
     j.call(instr_class, instr, "callApplicationOnCreate", "(Landroid/app/Application;)V", application, kind="Void")
     report.update(stage="ready", on_create=True)

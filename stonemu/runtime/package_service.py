@@ -63,7 +63,7 @@ def _normal_permissions(android, manifests):
             and type(row.get("protectionLevel", 0)) is int and row.get("protectionLevel", 0) & 15 == 0}
 
 
-def prepare_package(j, work, android, app_info, target_sdk, definitions, manifests):
+def prepare_package(j, work, android, app_info, target_sdk, definitions, manifests, parsed=None):
     """Marshal real Framework objects outside the Binder driver's syscall callback."""
     apk = work.apk_metadata
     requested = requested_permissions(manifests)
@@ -80,6 +80,7 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
     with j.local_frame():
         application_class = j.cls("android/content/pm/ApplicationInfo")
         activity_class = j.cls("android/content/pm/ActivityInfo")
+        service_class = j.cls("android/content/pm/ServiceInfo")
         package_class = j.cls("android/content/pm/PackageInfo")
         resolve_class = j.cls("android/content/pm/ResolveInfo")
         # GET_META_DATA changes both the application and component payloads.
@@ -93,9 +94,14 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                 component_array = j.checked("NewObjectArray", len(definitions), activity_class, 0)
                 for index, definition in enumerate(definitions.values()):
                     with j.local_frame():
-                        _, component = activity_info(j, apk, definition, application, target_sdk)
-                        if not metadata:
-                            j.set(activity_class, component, "metaData", "Landroid/os/Bundle;", 0)
+                        if parsed is None:
+                            _, component = activity_info(j, apk, definition, application, target_sdk)
+                            if not metadata:
+                                j.set(activity_class, component, "metaData", "Landroid/os/Bundle;", 0)
+                        else:
+                            component = parsed.activities[definition.name, metadata]
+                            j.set(activity_class, component, "applicationInfo",
+                                  "Landroid/content/pm/ApplicationInfo;", application)
                         row.activities[definition.name, metadata] = j.parcel_bytes(activity_class, component)
                         j.checked("SetObjectArrayElement", component_array, index, component, required=False)
                         resolved = j.new(resolve_class)
@@ -106,9 +112,20 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                         j.set(resolve_class, resolved, "isDefault", "Z", int(any(DEFAULT_CATEGORY in item["categories"]
                                                                               for item in definition.filters)))
                         row.resolved[definition.name, metadata] = j.parcel_bytes(resolve_class, resolved)
+                if parsed is not None:
+                    # PackageParser objects belong to this process's ART VM. Marshal
+                    # them here instead of retaining a JNI reference in the shared
+                    # cross-process PackageManager database.
+                    for definition in row.service_definitions.values():
+                        component = parsed.services[definition.name, metadata]
+                        j.set(service_class, component, "applicationInfo",
+                              "Landroid/content/pm/ApplicationInfo;", application)
+                        row.services[definition.name, metadata] = j.parcel_bytes(service_class, component)
                 info = j.new(package_class)
-                j.text_fields(package_class, info, {"packageName": row.name, "versionName": apk["version_name"]})
-                j.set(package_class, info, "versionCode", "I", apk["version_code"] or 0)
+                version_name = parsed.summary["version_name"] if parsed is not None else apk["version_name"]
+                version_code = parsed.summary["version_code"] if parsed is not None else apk["version_code"]
+                j.text_fields(package_class, info, {"packageName": row.name, "versionName": version_name})
+                j.set(package_class, info, "versionCode", "I", (version_code or 0) & 0xFFFFFFFF)
                 j.set(package_class, info, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", application)
                 splits = [manifest.get("split") for manifest in manifests[1:]]
                 if splits and all(splits):
