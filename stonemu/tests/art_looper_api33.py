@@ -35,6 +35,7 @@ public final class Main extends Activity {
         super.onResume();
         Handler main = new Handler(Looper.getMainLooper());
         long start = SystemClock.uptimeMillis();
+        Log.i("StonemuNativeLoop", "scheduled");
         Looper.myQueue().addIdleHandler(() -> { Log.i("StonemuNativeLoop", "idle"); return false; });
         HandlerThread worker = new HandlerThread("looper-waker");
         worker.start();
@@ -67,17 +68,19 @@ def main(argv=None):
             return status
         result = json.loads(report.read_bytes())
         events = [row for row in result["logcat"] if row.get("tag") == "StonemuNativeLoop"]
-        if [row["message"] for row in events] != ["idle", "worker-wake", "delayed"]:
+        if [row["message"] for row in events] != ["scheduled", "idle", "worker-wake", "delayed"]:
             raise ArtifactError("unexpected real-ART Looper event order")
         if any(row["pid"] != row["tid"] for row in events):
             raise ArtifactError("Looper callback ran outside the main thread")
-        if events[1]["time_ns"] - events[0]["time_ns"] < 35_000_000 or events[2]["time_ns"] - events[0]["time_ns"] < 100_000_000:
+        posted = events[0]["time_ns"]
+        if events[2]["time_ns"] - posted < 35_000_000 or events[3]["time_ns"] - posted < 100_000_000:
             raise ArtifactError("native Looper delivered a message before its deadline")
         loop = result["main_loop"]
         if loop["stop_reason"] != "epoll_idle" or loop["returned"] or loop["elapsed_ns"] < 100_000_000:
             raise ArtifactError("unexpected native Looper idle boundary")
         waits = [int(row["args"][3], 16) & 0xFFFFFFFF for row in result["substitutions"] if row.get("number") == 22]
-        if 35 not in waits or 100 not in waits or 0xFFFFFFFF not in waits:
+        # The first frame and worker wakeup can interrupt the main Looper's wait for the 100 ms message.
+        if 35 not in waits or 0xFFFFFFFF not in waits or not any(35 < delay <= 100 for delay in waits):
             raise ArtifactError("real-ART Looper regression is missing native epoll waits")
         return 0
     except (ArtifactError, OSError, subprocess.SubprocessError) as error:

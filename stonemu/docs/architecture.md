@@ -54,7 +54,9 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `runtime/__init__.py` | Android 资源清单、文件校验、ELF 身份检查和库路径查询 |
 | `runtime/platform.py` | 按 SONAME 解析依赖，保存并重放平台配置，合并运行环境和挂载 SDK 文件 |
 | `runtime/collect_art.py`、`runtime/art.py`、`runtime/application.py` | 采集并导入 Android 13 ARM64 平台，在真实 ART 中创建应用上下文、启动 Application 和 Provider，并进入 Framework 主 Looper |
-| `runtime/activity.py`、`runtime/services.py` | Activity 生命周期及状态恢复、客体 Binder 系统服务 |
+| `runtime/activity.py`、`runtime/services.py` | 单 Activity 诊断及状态恢复、客体 Binder 系统服务 |
+| `runtime/processes.py`、`runtime/transactions.py` | 通过 `IApplicationThread` 投递原版 `ClientTransaction`，调度同一 APK 的 Activity 和远程 Service |
+| `runtime/window_session.py`、`runtime/display_events.py` | 窗口会话、Binder 输入通道、原版 `DisplayEventReceiver` 所需的虚拟 VSYNC |
 | `kernel/tasks.py`、`kernel/eventpoll.py` | 客体线程上下文、futex、信号等待及真实 Looper 所需的 eventfd、epoll、定时等待和空闲挂起 |
 | `kernel/binder.py` | 客体 ARM64 Binder 驱动协议、独立地址空间间事务、回调及 FD 传输 |
 | `resources/android/sdk33/` | API 33 的 `lib64/`、`system/build.prop`、`platform.json` 与 `manifest.json` |

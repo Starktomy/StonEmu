@@ -59,6 +59,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.view.Choreographer;
+import android.view.View;
 import static stonemu.acceptance.Scenario.*;
 
 public final class LauncherActivity extends Activity {
@@ -78,11 +80,23 @@ public final class LauncherActivity extends Activity {
         if (launched) return;
         launched = true;
         step("launcher-resumed");
+        Choreographer.getInstance().postFrameCallback(frameTimeNanos -> {
+            requireMainThread();
+            require(frameTimeNanos > 0 && frameTimeNanos <= System.nanoTime(), "invalid frame timestamp");
+            step("launcher-frame");
+            launchDetailAfterDelay();
+        });
+    }
+
+    private void launchDetailAfterDelay() {
         long scheduledAt = SystemClock.uptimeMillis();
         Handler handler = new Handler(Looper.getMainLooper());
         require(handler.postDelayed(() -> {
             requireMainThread();
             require(SystemClock.uptimeMillis() - scheduledAt >= DELAY_MS, "message ran before its deadline");
+            View decor = getWindow().getDecorView();
+            require(decor.isAttachedToWindow() && decor.isLaidOut() && decor.getWidth() > 0,
+                    "launcher window was not attached and laid out");
             step("delay-fired");
             Intent detail = new Intent(this, DetailActivity.class)
                     .putExtra(VALUE, 21).putExtra(CALLER_PID, Process.myPid());
@@ -207,11 +221,16 @@ public final class RemoteProbeService extends Service {
 
 # Per-process log order remains meaningful even if logs are collected separately.
 STEPS = (
-    ("launcher-resumed", "main"), ("delay-posted", "main"), ("delay-fired", "main"), ("launcher-paused", "main"),
+    ("launcher-resumed", "main"), ("launcher-frame", "main"), ("delay-posted", "main"),
+    ("delay-fired", "main"), ("launcher-paused", "main"),
     ("detail-created", "main"), ("detail-resumed", "main"), ("bind-requested", "main"),
     ("service-created", "remote"), ("service-bound", "remote"), ("service-connected", "main"), ("aidl-call", "remote"),
     ("detail-result-42", "main"), ("launcher-result-42", "main"), ("launcher-returned", "main"),
 )
+NATIVE_WINDOW_BINDINGS = {
+    ("_ZN7android12InputChannel14readFromParcelEPKNS_6ParcelE", "libinput.so"),
+    ("_ZN7android22DisplayEventDispatcher13scheduleVsyncEv", "libgui.so"),
+}
 
 
 def assess(report, status):
@@ -221,6 +240,9 @@ def assess(report, status):
     summary = {"ok": False, "runner_exit_code": status, "events": observed, "expected_next": next_event}
     if status or not report.get("ok"):
         summary["error"] = report.get("java_exception_text") or report.get("error") or "stonemu run failed"
+    elif any(row.get("tag") == "MessageQueue" and row.get("message", "").startswith("IdleHandler threw exception")
+             for row in report.get("logcat", [])):
+        summary["error"] = "an exception escaped a Framework Looper idle callback"
     elif next_event:
         summary["error"] = "APK run ended before the scenario completed"
     else:
@@ -234,10 +256,25 @@ def assess(report, status):
             if actual != expected:
                 summary["error"] = f"unexpected {role} process event order"
                 return summary
+        binder = report.get("binder", [])
+        bindings = {(row.get("name"), row.get("provider")) for row in report.get("loader", {}).get("bindings", [])
+                    if row.get("image") == "libandroid_runtime.so"}
         if not any(row.get("kind") == "binder-transaction" and row.get("sender_pid") == main
                    and row.get("target_pid") == remote and row.get("code") == 1 and row.get("oneway") is False
-                   for row in report.get("binder", [])):
+                   for row in binder):
             summary["error"] = "missing synchronous cross-process AIDL transaction"
+        elif sum(row.get("kind") == "binder-fd-transfer" and row.get("descriptor") == "android.view.IWindowSession"
+                 and row.get("target_pid") == main and row.get("count") == 1 and row.get("reply") is True
+                 for row in binder) != 2:
+            summary["error"] = "expected one native InputChannel descriptor per Activity window"
+        elif sum(row.get("kind") == "binder-system-call" and row.get("service") == "window_session"
+                 and row.get("method") == "remove" and row.get("pid") == main for row in binder) != 2:
+            summary["error"] = "both Activity windows must be removed through IWindowSession"
+        elif not NATIVE_WINDOW_BINDINGS <= bindings:
+            summary["error"] = "missing original libinput or libgui bindings in libandroid_runtime"
+        elif (len(report.get("activities", [])) != 2 or any(row.get("stage") != "destroyed" for row in report["activities"])
+              or len(report.get("services", [])) != 1 or report["services"][0].get("stage") != "destroyed"):
+            summary["error"] = "expected the two Activities and the bound Service to finish destruction"
         else:
             summary.update(ok=True, main_pid=main, remote_pid=remote, value=42)
     return summary
@@ -246,8 +283,8 @@ def assess(report, status):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="new directory for the APK and reports")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--bundle", type=Path, help="exported Android 13 ARM64 ART runtime")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bundle", type=Path, help="override the installed Android 13 ARM64 ART runtime")
     mode.add_argument("--build-only", action="store_true", help="build the APK for a separate run")
     parser.add_argument("--android-jar", type=Path, required=True)
     parser.add_argument("--build-tools", type=Path, required=True)
@@ -259,8 +296,9 @@ def main(argv=None):
             print(apk)
             return 0
         report = args.directory / "report.json"
-        command = [sys.executable, "-m", "stonemu", "run", str(apk), "--headless", "--bundle", str(args.bundle),
-                   "--report", str(report), "--quiet"]
+        command = [sys.executable, "-m", "stonemu", "run", str(apk), "--headless", "--report", str(report), "--quiet"]
+        if args.bundle is not None:
+            command.extend(("--bundle", str(args.bundle)))
         status = subprocess.run(command, timeout=600, check=False).returncode
         if not report.is_file():
             raise ArtifactError(f"stonemu run exited with status {status} without a report")

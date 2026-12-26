@@ -122,7 +122,11 @@ py -3.10 -m stonemu run example.apk --headless `
 
 `--loop-ms 0` 可用于只执行启动流程，`--application-only` 用于启动 Application。`--main-messages N` 派发最多 N 条已就绪的主线程消息，`--entry` 和 `--expect` 检查业务方法，`--activity-action` 执行指定生命周期操作。这些诊断入口默认采用有界执行。`--workspace` 可保留新建的工作区，后续使用 `art-probe --activity --loop-ms 30000` 重放。
 
-当前已验证 Android 13 ARM64 的真实 DEX/JNI、APK 资源、应用私有 VFS、单 Activity 生命周期及状态恢复，以及独立 ART 进程之间的 Binder 回调和 FD 传输。系统服务覆盖 PackageManager、ActivityTaskManager、DisplayManager 等已实现事务。跨 Activity 任务栈、Service 组件调度及完整窗口服务仍在开发中。
+默认启动通过 Binder 将 `ClientTransaction` 投递给原版 `ActivityThread`。应用可以在同进程内启动下一个 Activity 并接收结果，也可以绑定 Manifest 中声明在独立进程的 Service。两个进程各自运行 ART，通过客体 Binder 传递 AIDL 请求。窗口通过 `IWindowSession` 获取布局和输入描述符，`libinput.so` 加载输入通道，`libgui.so` 通过原版 Looper 接收虚拟显示的 VSYNC。窗口当前覆盖无界面的添加、布局和销毁流程，图形合成与真实设备输入仍需独立接入。
+
+单 Activity 的实例状态恢复可通过 `--activity-action recreate` 验证。`art-ipc` 可单独验证独立 ART 进程之间的 Binder 回调和 FD 传输。
+
+运行端到端验收可使用 `py -3.10 -m stonemu.tests.art_apk_acceptance --help` 查看构建参数。样例使用本地 SDK 33 ART 资源，检查首帧、延迟消息、两个 Activity 的窗口和销毁流程、远程 AIDL 调用及返回值 `42`。
 
 可用 `py -3.10 -m stonemu.tests.art_api33 --help` 查看真实 ART 回归样例的构建参数。样例覆盖 Provider 顺序、资源、文件读写、主线程消息、`JNI_OnLoad` 及 Native 回调 Java。
 `py -3.10 -m stonemu.tests.art_looper_api33 --help` 提供原生 Looper 专项回归，覆盖 IdleHandler、跨线程唤醒及 100 毫秒延迟消息，并检查实际 ARM64 epoll 调用。
