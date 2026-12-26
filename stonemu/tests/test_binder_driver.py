@@ -94,6 +94,26 @@ class BinderDriverTests(unittest.TestCase):
         self.assertEqual(server.exchange(struct.pack("<I", binder.BC_ENTER_LOOPER), read=False), (0, []))
         return self.client.lookup("stonemu.files")
 
+    def test_system_oneway_preserves_binder_objects_and_sender_identity(self):
+        self.publish()
+        node = self.domain.services["stonemu.files"][0]
+        descriptor = "android.app.IApplicationThread"
+        payload = binder.ParcelWriter(exception=False).int(42).binder(node).finish()
+        self.domain.send_oneway(node, descriptor, 53, payload)
+        status, commands = self.server.exchange()
+        self.assertEqual(status, 0)
+        raw = next(value for code, value in commands if code == binder.BR_TRANSACTION)
+        target, cookie, code, flags, sender, uid, size, offsets_size, data, offsets = binder.TRANSACTION.unpack(raw)
+        self.assertEqual((target, cookie, code, flags, sender, uid),
+                         (node.pointer, node.cookie, 53, binder.TF_ONE_WAY, 0, 1000))
+        self.assertEqual(offsets_size, 8)
+        header = struct.pack("<IiI", 0, -1, 0x53595354) + string16(descriptor) + struct.pack("<i", 42)
+        actual = self.server.m.read(data, size)
+        self.assertEqual(actual[:len(header)], header)
+        self.assertEqual(self.server.m.rq(offsets), len(header))
+        self.assertEqual(binder.FLAT_OBJECT.unpack_from(actual, len(header)),
+                         (binder.TYPE_BINDER, node.flags, node.pointer, node.cookie))
+
     def test_file_descriptor_transfer_shares_offset_and_mapping(self):
         server, client = self.server, self.client
         handle = self.publish()

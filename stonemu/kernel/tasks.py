@@ -178,6 +178,9 @@ class TaskScheduler:
                         self._suspend_at_poll()
                         return "epoll_idle"
                     self._wait_external(deadline)
+                    if not self.ready and self._at_main_poll() and not self._external_wait_pending():
+                        self._suspend_at_poll()
+                        return "epoll_idle"
                 if not self.ready:
                     if m.failure is None:
                         m.failure = "guest deadlock: every runnable thread is blocked"
@@ -387,6 +390,8 @@ class TaskScheduler:
 
     def _external_wait_pending(self):
         domain = self.android.binder_domain
+        if domain is not None and domain.application_group is not None and self._at_main_poll():
+            return domain.application_group.wait_at_idle(self.android.pid)
         return domain is not None and domain.shared and any(
             task.binder_wait or (domain.shared_files and task.poll_file) for task in self.tasks.values())
 
@@ -396,6 +401,8 @@ class TaskScheduler:
         domain = self.android.binder_domain
         with domain.lock():
             while not self.ready:
+                if not self._external_wait_pending():
+                    return
                 self._poll_waiters()
                 if self.ready:
                     return

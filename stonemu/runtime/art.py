@@ -358,6 +358,12 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
           vm_options=None, environment=None, entry=None, expected=None, framework=False,
           start_application=False, main_messages=0, activity=None, activity_actions=(), loop_ms=None,
           binder_domain=None, _after_start=None):
+    if binder_domain is None and loop_ms and not (query_only or entry or main_messages or activity_actions or _after_start):
+        from .processes import run_application_group
+
+        return run_application_group(directory, timeout=timeout, instructions=instructions, vm_options=vm_options,
+                                     environment=environment, framework=framework, start_application=True,
+                                     activity=activity, loop_ms=loop_ms, expected=expected)
     from ..batch import timer_period
     from ..workspace import Workspace
 
@@ -469,8 +475,13 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                     looper, wake_file = _prepare_framework(machine, loader, jni, call, result, track_main_poll=bool(loop_ms))
                 if start_application:
                     app_loader = launch(work, android, jni, result)
+                    if android.binder_domain is not None and android.binder_domain.application_group is not None:
+                        _install_android_thread_factory(machine, loader, jni, call, result)
                     session = None
-                    if selected_activity is not None:
+                    group = android.binder_domain.application_group
+                    if group is not None:
+                        group.initialize(android, jni, selected_activity, result)
+                    elif selected_activity is not None:
                         from .activity import ActivitySession
 
                         session = ActivitySession(android, jni, selected_activity, result)
@@ -559,8 +570,10 @@ def _prepare_framework(machine, loader, jni, call, result, *, track_main_poll=Fa
             raise ExecutionError("ART could not load " + FRAMEWORK_RUNTIME)
     image = loader.images[FRAMEWORK_RUNTIME]
     _check_jni(jni, jni("PushLocalFrame", 200) & 0xFFFFFFFF == 0, "allocate framework JNI local frame", result)
-    status = call("registerFrameworkNatives", image.address("registerFrameworkNatives"), (int(result["jni_env"], 16),))
+    status = call("registerFrameworkNatives", image.address("registerFrameworkNatives"),
+                  (int(result["jni_env"], 16),))
     framework["registration_status"], = struct.unpack("<i", struct.pack("<I", status & 0xFFFFFFFF))
+    framework["registration_entrypoint"] = "registerFrameworkNatives"
     _check_jni(jni, not framework["registration_status"], "register Android Framework natives", result)
     jni("PopLocalFrame", 0)
 
@@ -589,6 +602,20 @@ def _prepare_framework(machine, loader, jni, call, result, *, track_main_poll=Fa
     _check_jni(jni, main_looper, "get the Android main Looper", result)
     framework["main_looper_prepared"] = True
     return main_looper, wake_file
+
+
+def _install_android_thread_factory(machine, loader, jni, call, result):
+    image = loader.images[FRAMEWORK_RUNTIME]
+    vm_slot = image.address("_ZN7android14AndroidRuntime7mJavaVME")
+    vm = int(result["java_vm"], 16)
+    if not machine.contains(vm_slot, 8, 3) or machine.rq(vm_slot) not in (0, vm):
+        raise ExecutionError("invalid AndroidRuntime JavaVM slot")
+    machine.wq(vm_slot, vm)
+    status = call("AndroidRuntime::startReg", image.address("_ZN7android14AndroidRuntime8startRegEP7_JNIEnv"),
+                  (int(result["jni_env"], 16),))
+    if status & 0xFFFFFFFF:
+        raise ExecutionError("AndroidRuntime::startReg failed after Application initialization")
+    result["framework"]["thread_factory"] = "AndroidRuntime::startReg"
 
 
 def _run_entry(machine, jni, entry, expected, result, *, app_loader=None):
