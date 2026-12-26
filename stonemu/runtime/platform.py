@@ -11,10 +11,42 @@ from . import ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _validate_pl
 DEFAULT_RUNTIME = "api33"
 RUNTIMES = (DEFAULT_RUNTIME, "none")
 THREAD_OVERRIDES = ("pthread_create", "pthread_join", "pthread_detach")
+NATIVE_FIRST_LIBRARIES = frozenset({"libandroid.so"})
+
+
+def _library_bundle(root, bundle):
+    """Add bundled Android system libraries without widening the base SDK."""
+    path = Path(root) / "art" / "manifest.json"
+    base_names = {row["soname"] for row in bundle["libraries"]}
+    if not path.is_file():
+        return bundle
+    from .art import _read_catalog, SONAME
+
+    _, _, _, available = _read_catalog(path.parent, None)
+    candidates = {}
+    for guest, (host, sha, size) in available.items():
+        name = Path(guest).name
+        if not guest.endswith(".so") or not SONAME.fullmatch(name) or name in base_names:
+            continue
+        previous = candidates.get(name)
+        if previous is not None and previous[3:] != (sha, size):
+            raise ArtifactError("conflicting bundled libraries for SONAME: " + name)
+        # Duplicate ART entries are byte-identical. Prefer the public system path
+        # when another image happens to have the same SONAME.
+        priority = 0 if guest.startswith("/system/lib64/") else 1
+        if previous is None or priority < previous[0]:
+            candidates[name] = (priority, guest, host, sha, size)
+    rows = list(bundle["libraries"])
+    for name in sorted(candidates):
+        _, guest, host, sha, size = candidates[name]
+        rows.append({"soname": name, "file": Path(host).relative_to(Path(root)).as_posix(),
+                     "sha256": sha, "size": size, "auto_load": True, "guest_path": guest})
+    return {**bundle, "libraries": rows, "_native_libraries": tuple(candidates)}
 
 
 def platform_overrides(profile, libraries, single_thread):
-    names = [name for dep, symbols in profile["overrides"].items() if dep in libraries
+    names = [name for dep, symbols in profile["overrides"].items()
+             if dep in libraries and dep not in NATIVE_FIRST_LIBRARIES
              for name in symbols if name not in THREAD_OVERRIDES or single_thread]
     if "ALooper_prepare" in names:
         from ..android.events import EVENT_SYMBOLS
@@ -41,6 +73,7 @@ def resolve_runtime(name, loaded, packages=None):
         raise ArtifactError("unsupported Android runtime: " + str(name))
     path = ANDROID_API33_MANIFEST
     bundle = load_manifest(path)
+    bundle = _library_bundle(path.parent, bundle)
     platform = _platform(path.parent, bundle)
     platform["_tzbytes"] = _resource(path.parent, bundle.get("tzdata"), TZDATA)
     platform["tzdata"] = bundle["tzdata"]
@@ -52,6 +85,10 @@ def resolve_runtime(name, loaded, packages=None):
     if packages:
         supplied.update(packages.libraries)
     env = platform["environment"]
+    if bundle.get("_native_libraries"):
+        # Native framework constructors and their dynamic clients probe optional
+        # vendor properties. They read as empty strings in the captured runtime too.
+        env["missing_property"] = "empty"
     for row in bundle["libraries"]:
         dep = row["soname"]
         if not row.get("auto_load", True) and dep not in supplied and dep in platform["overrides"]:

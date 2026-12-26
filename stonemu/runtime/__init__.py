@@ -15,6 +15,18 @@ ANDROID_API33_ART = ANDROID_API33_SDK / "art"
 TZDATA = "apex/com.android.tzdata/etc/tz/tzdata"
 
 
+def _manifest_library_file(name, filename):
+    parts = filename.split("/")
+    if filename in (name, "lib64/" + name):
+        return True
+    if parts[:2] != ["art", "rootfs"] or parts[-1:] != [name]:
+        return False
+    if parts[2:] == ["system", "lib64", name]:
+        return True
+    return (len(parts) in (6, 7) and parts[2] == "apex" and parts[4] == "lib64"
+            and (len(parts) == 6 or parts[5] == "bionic"))
+
+
 def load_manifest(path=ANDROID_API33_MANIFEST):
     path = Path(path)
     try:
@@ -42,7 +54,7 @@ def validate_manifest(document):
             raise ArtifactError("invalid runtime library entry")
         name = item["soname"]
         if (name in seen or name in (".", "..") or any(c in name for c in "/\\:\0")
-                or item["file"] not in (name, "lib64/" + name)):
+                or not _manifest_library_file(name, item["file"])):
             raise ArtifactError("duplicate or unsafe runtime library entry")
         seen.add(item["soname"])
     archives = document.get("archived_platforms", [])

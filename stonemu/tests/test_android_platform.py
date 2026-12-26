@@ -165,30 +165,34 @@ class AndroidPlatformTests(unittest.TestCase):
             self.assertEqual(m.call(getcwd, [out, 1]), 0)
             self.assertEqual(int.from_bytes(m.read(android.errno, 4), "little"), 34)
 
-    def test_libandroid_auto_loads_with_real_dependencies_and_platform_overrides(self):
+    def test_libandroid_uses_bundled_native_system_libraries(self):
         raw, at = elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])
         self.source.write_bytes(raw)
         doc = create(self.work, self.source)
         auto = doc["runtime"]["auto_dependencies"]
         self.assertTrue({"libandroid.so", "libutils.so", "libactivitymanager_aidl.so"} <= set(auto))
-        self.assertNotIn("libsqlite.so", auto)
+        self.assertTrue({"libsensor.so", "libgui.so", "libinput.so", "libandroid_runtime.so"} <= set(auto))
         with timer_period(sys.platform == "win32"):
             m, android, loader = Workspace(self.work, strict_elf=True).build()
             loader.initialize("primary")
         self.assertTrue(all(image.initialized for image in loader.images.values()))
-        self.assertEqual(sum(r["image"] == "libandroid.so" for r in loader.initialization_reports), 5)
-        self.assertEqual(len(android.data_symbol_models), 5)
+        self.assertGreater(len(loader.initialization_reports), len(loader.images))
+        self.assertEqual(len(android.data_symbol_models), 0)
         self.assertNotIn("_ZN7android12IUidObserver10descriptorE", android.data_symbol_models)
         got = loader.images["primary"].base + at["got"]
-        self.assertEqual(m.rq(got), android.resolve("ALooper_prepare"))
-        self.assertTrue(m.call(m.rq(got), [1]))
+        looper_prepare = loader.images["libandroid.so"].address("ALooper_prepare")
+        self.assertEqual(m.rq(got), looper_prepare)
+        self.assertNotIn("ALooper_prepare", android.runtime_import_overrides)
+        self.assertEqual(loader.resolve("ALooper_prepare"), (looper_prepare, "libandroid.so"))
+        looper = m.call(m.rq(got), [1])
+        self.assertTrue(looper)
         handle = m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
         self.assertTrue(handle)
         addr = m.call(android.resolve("dlsym"), [handle, m.alloc(b"ALooper_prepare\0")])
         self.assertEqual(addr, m.rq(got))
         for symbol in ("ASensorManager_getSensorList", "AChoreographer_postVsyncCallback"):
             self.assertEqual(m.call(android.resolve("dlsym"), [handle, m.alloc(symbol.encode() + b"\0")]),
-                             android.resolve(symbol))
+                             loader.images["libandroid.so"].address(symbol))
         self.assertEqual(loader.images["libandroid.so"].references, 1)
         self.assertEqual(len(loader.images), len(auto) + 1)
 
@@ -219,7 +223,7 @@ class AndroidPlatformTests(unittest.TestCase):
             self.assertEqual(loader.resolve("_ZN7android15ActivityManagerC1Ev")[1], "libactivitymanager_aidl.so")
             self.assertEqual(loader.resolve("_ZN7android8String16C1ERKS0_")[1], "libutils.so")
 
-    def test_bundled_libandroid_loads_with_explicit_data_symbol_models(self):
+    def test_explicit_libandroid_uses_native_dependencies_without_placeholders(self):
         source = self.root / "main-libandroid.so"
         source.write_bytes(elf_image(needed=["libandroid.so"], imports=["ALooper_prepare"])[0])
         work = self.root / "work-libandroid"
@@ -235,11 +239,11 @@ class AndroidPlatformTests(unittest.TestCase):
             self.assertEqual(loader.resolve("_ZN7android12IUidObserver10descriptorE")[1],
                              "libactivitymanager_aidl.so")
         modeled = [item for item in machine.substitutions if item["kind"] == "data-symbol-model"]
-        self.assertEqual(len(modeled), 5)
-        self.assertTrue(all(item["image"] == "explicit.so" for item in modeled))
-        self.assertEqual(sum(item["size"] for item in modeled), 8 + 8 + 104 + 56 + 8)
-        self.assertTrue(any(item["needed"] == "libhwui.so" for item in loader.missing_dependencies))
-        self.assertIn("ALooper_prepare", android.runtime_import_overrides)
+        self.assertEqual(modeled, [])
+        self.assertEqual(android.data_symbol_models, {})
+        self.assertFalse(any(item["needed"] == "libhwui.so" for item in loader.missing_dependencies))
+        self.assertNotIn("ALooper_prepare", android.runtime_import_overrides)
+        self.assertEqual(loader.resolve("ALooper_prepare")[1], "explicit.so")
 
     def test_bundled_ndk_graphics_and_sqlite_libraries_load(self):
         for target in ("libEGL.so", "libGLESv2.so", "libGLESv3.so", "libnativewindow.so",
@@ -315,7 +319,7 @@ class AndroidPlatformTests(unittest.TestCase):
         self.assertEqual(android.props["ro.build.version.sdk"], "33")
         self.assertEqual(android.props["ro.arch"], "arm64-v8a")
         self.assertEqual(android.props["ro.product.cpu.abi"], "arm64-v8a")
-        self.assertEqual(android.missing_property, "error")
+        self.assertEqual(android.missing_property, "empty")
         self.assertIn(b"ro.build.version.release=test\n", android.files["/system/build.prop"]["content"])
         self.assertEqual(android.files["/system/lib64/libdl.so"]["content"], b"explicit")
         _, android, _ = work.build(environment={"files": {"/system/build.prop": {"text": "custom"}}})

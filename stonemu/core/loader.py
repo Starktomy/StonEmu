@@ -567,7 +567,7 @@ class Loader:
                 m.write(address, struct.pack("<H", value), force=True)
         m.substitute("linker-cfi", shadow=hex(self.cfi_shadow), images=len(self.images))
 
-    def initialize(self, key, *, timeout=10, max_instructions=1_000_000, total_timeout=None,
+    def initialize(self, key, *, timeout=10, max_instructions=100_000_000, total_timeout=None,
                    profile=False):
         if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
             raise ArtifactError("invalid constructor execution budget")
