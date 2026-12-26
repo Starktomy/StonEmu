@@ -1,9 +1,8 @@
 """Android 13 system-server ClientTransaction and application-thread parcels."""
-from ..errors import ArtifactError, ExecutionError
 import struct
-from ..io import checked_bytes
+
+from ..errors import ArtifactError, ExecutionError
 from ..kernel.binder_parcel import BinderObject, Parcel, ParcelWriter
-from . import ANDROID_API33_SDK
 from .package_service import _intent
 
 
@@ -29,32 +28,6 @@ def read_intent(reader, *, nullable=False):
     if any(not isinstance(value, BinderObject) for value in objects.values()):
         raise ValueError("unsupported Binder object in Intent")
     return intent, Parcel(reader.parcel.data[start:reader.offset], objects)
-
-
-def headless_callbacks(j, application):
-    """Register the small guest-side visibility callback through real ART JNI."""
-    dex = checked_bytes(ANDROID_API33_SDK / "headless" / "HeadlessCallbacks.dex",
-                        "b7c215bc9155b1cfcee84672ce06a7b0be624bad82762e058283f81bfec85f0f")
-    with j.local_frame():
-        # ActivityThread.handleLaunchActivity otherwise preloads HWUI, whose
-        # render thread waits for a display compositor in a headless process.
-        renderer = j.cls("android/view/ThreadedRenderer")
-        j.set(renderer, renderer, "sRendererEnabled", "Z", 0, static=True)
-        array = j.checked("NewByteArray", len(dex))
-        data = j.machine.alloc(dex)
-        j.checked("SetByteArrayRegion", array, 0, len(dex), data, required=False)
-        j.machine.free(data)
-        byte_buffer = j.cls("java/nio/ByteBuffer")
-        buffer = j.call(byte_buffer, byte_buffer, "wrap", "([B)Ljava/nio/ByteBuffer;", array, static=True)
-        class_loader = j.cls("java/lang/ClassLoader")
-        parent = j.call(class_loader, class_loader, "getSystemClassLoader", "()Ljava/lang/ClassLoader;", static=True)
-        loader = j.new(j.cls("dalvik/system/InMemoryDexClassLoader"),
-                       "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V", buffer, parent)
-        clazz = j.call(class_loader, loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;",
-                       j.string("stonemu.runtime.HeadlessCallbacks"))
-        callback = j.new(clazz)
-        j.call(j.cls("android/app/Application"), application, "registerActivityLifecycleCallbacks",
-               "(Landroid/app/Application$ActivityLifecycleCallbacks;)V", callback, kind="Void")
 
 
 class ClientTransactions:

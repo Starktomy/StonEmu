@@ -7,7 +7,7 @@ from ..kernel.binder import BinderDomain, UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import BinderNode, Parcel
 from .application import _FrameworkJNI
 from .services import ActivityState
-from .transactions import ClientTransactions, headless_callbacks, read_intent, start_binder_pool
+from .transactions import ClientTransactions, read_intent, start_binder_pool
 
 
 @dataclass
@@ -80,8 +80,9 @@ class ApplicationGroup:
             thread_class = j.cls("android/app/ActivityThread")
             thread = j.call(thread_class, thread_class, "currentActivityThread", "()Landroid/app/ActivityThread;", static=True)
             caller = j.call(thread_class, thread, "getApplicationThread", "()Landroid/app/ActivityThread$ApplicationThread;")
-            application = j.call(thread_class, thread_class, "currentApplication", "()Landroid/app/Application;", static=True)
-            headless_callbacks(j, application)
+            # Suppress the HWUI preload that requires a compositor. ViewRootImpl still owns the window.
+            renderer = j.cls("android/view/ThreadedRenderer")
+            j.set(renderer, renderer, "sRendererEnabled", "Z", 0, static=True)
             manager = j.cls("android/app/ActivityManager")
             service = j.call(manager, manager, "getService", "()Landroid/app/IActivityManager;", static=True)
             j.call(j.cls("android/app/IActivityManager"), service, "attachApplication",

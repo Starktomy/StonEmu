@@ -5,7 +5,9 @@ import struct
 from ..errors import ArtifactError
 from ..kernel.binder import UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import BinderNode, Parcel, ParcelWriter
+from .display_events import DISPLAY_EVENT_CONNECTION, FRAME_INTERVAL_NS, DisplayEventConnection
 from .package_service import PackageService, prepare_package
+from .window_session import WindowSessions
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ class DisplayProfile:
             j.set(clazz, info, name, "I", value)
         for name in ("physicalXDpi", "physicalYDpi"):
             j.set(clazz, info, name, "F", float(self.density_dpi))
-        j.set(clazz, info, "presentationDeadlineNanos", "J", 16666666)
+        j.set(clazz, info, "presentationDeadlineNanos", "J", FRAME_INTERVAL_NS)
         mode_class = j.cls("android/view/Display$Mode")
         refresh, = struct.unpack("<I", struct.pack("<f", 60.0))
         mode = j.new(mode_class, "(IIIF)V", 1, self.width, self.height, refresh)
@@ -117,7 +119,7 @@ class SystemServices:
             "getStableDisplaySize",
         )),
         "window": ("android.view.IWindowManager", (
-            "getCurrentAnimatorScale", "getAnimationScale", "getAnimationScales", "useBLAST", "isSafeModeEnabled",
+            "openSession", "getCurrentAnimatorScale", "getAnimationScale", "getAnimationScales", "useBLAST", "isSafeModeEnabled",
             "getInitialDisplaySize", "getBaseDisplaySize", "getInitialDisplayDensity", "getBaseDisplayDensity",
             "getDefaultDisplayRotation", "isWindowToken", "getWindowingMode", "shouldShowSystemDecors",
             "isKeyguardLocked", "isKeyguardSecure", "hasNavigationBar",
@@ -149,9 +151,9 @@ class SystemServices:
                 stub = j.cls(descriptor + "$Stub")
                 self.tables[name] = {j.get(stub, stub, "TRANSACTION_" + method, "I", static=True): method
                                      for method in methods}
-        with j.local_frame():
-            clazz, value = display.configuration(j)
-            self.configuration = j.parcel_bytes(clazz, value)
+        with j.local_frame(64):
+            clazz, configuration = display.configuration(j)
+            self.configuration = j.parcel_bytes(clazz, configuration)
             clazz, value = display.display_info(j)
             self.display_info = j.parcel_bytes(clazz, value)
             clazz = j.cls("android/content/pm/UserInfo")
@@ -159,9 +161,8 @@ class SystemServices:
             self.user_info = j.parcel_bytes(clazz, user)
             clazz = j.cls("android/content/pm/ConfigurationInfo")
             self.device_configuration = j.parcel_bytes(clazz, j.new(clazz))
-            insets_class = j.cls("android/view/InsetsState")
-            self.insets_state = j.parcel_bytes(insets_class, j.new(insets_class))
             self._prepare_settings(j)
+            self.windows = WindowSessions(domain, j, display, configuration)
 
     def _prepare_settings(self, j):
         application_class = j.cls("android/content/pm/ApplicationInfo")
@@ -209,8 +210,6 @@ class SystemServices:
         self.domain.service("audio", "android.media.IAudioService", self._audio_direct)
         self.surface_composer_client = BinderNode(descriptor="android.ui.ISurfaceComposerClient",
                                                   handler=self._surface_composer_client, pinned=True)
-        self.window_session = BinderNode(descriptor="android.view.IWindowSession",
-                                         handler=self._window_session_direct, pinned=True)
         self.settings_provider = BinderNode(descriptor="android.content.IContentProvider", handler=self._settings_call,
                                             pinned=True)
 
@@ -236,9 +235,6 @@ class SystemServices:
 
         def dispatch(process, code, reader, flags):
             method = self.tables[name].get(code)
-            if method is None and name == "window" and code == 4:
-                # openSession is the fourth transaction in IWindowManager.
-                method = "openSession"
             if method is None:
                 self.domain.event("binder-system-unsupported", service=name, code=code, pid=process.android.pid)
                 return Parcel(status=UNKNOWN_TRANSACTION)
@@ -420,7 +416,7 @@ class SystemServices:
     def _window(self, process, method, reader):
         response = ParcelWriter()
         if method == "openSession":
-            return response.binder(self.window_session).finish()
+            return response.binder(self.windows.open(process, reader)).finish()
         if method in ("getCurrentAnimatorScale", "getAnimationScale"):
             return response.float(0.0).finish()
         if method == "getAnimationScales":
@@ -437,23 +433,6 @@ class SystemServices:
             state = self.tokens.get(reader.binder())
             return response.int(state is not None and state.state != "destroyed").finish()
         return response.int(0).finish()
-
-    def _window_session_direct(self, process, code, reader, flags):
-        response = ParcelWriter()
-        if code in (1, 2):  # addToDisplay / addToDisplayAsUser
-            response.int(0)  # ADD_OKAY
-            read_record, _ = self._display_event_channel(process)
-            input_channel = (ParcelWriter(exception=False).int(1).binder(None)
-                             .string("stonemu-input").fd(read_record).finish())
-            response.typed(input_channel.data)
-            response.typed(self.insets_state)
-            response.int(0)  # no InsetsSourceControl entries
-            return response.finish()
-        if code == 3:  # addToDisplayWithoutInputChannel
-            return response.int(0).typed(self.insets_state).finish()
-        if code == 5:  # relayout
-            return Parcel(status=-22)
-        return response.finish()
 
     def _permissionmgr(self, process, method, reader):
         return ParcelWriter().int(0).finish()
@@ -523,11 +502,9 @@ class SystemServices:
             # strong Binder, without a Java exception header.
             return ParcelWriter(exception=False).binder(self.surface_composer_client).finish()
         if code == 4:  # ISurfaceComposer::CREATE_DISPLAY_EVENT_CONNECTION
-            channel = self._display_event_channel(process)
-            node = BinderNode(descriptor="android.gui.IDisplayEventConnection",
-                              handler=self._display_event_connection(channel), pinned=True, flags=0x100)
-            parcel = ParcelWriter(exception=False).binder(node).finish()
-            return parcel
+            connection = DisplayEventConnection(process.android)
+            node = BinderNode(descriptor=DISPLAY_EVENT_CONNECTION, handler=connection.dispatch, pinned=True)
+            return ParcelWriter(exception=False).binder(node).finish()
         return ParcelWriter().finish()
 
     def _audio_direct(self, process, code, reader, flags):
@@ -540,37 +517,6 @@ class SystemServices:
     @staticmethod
     def _surface_composer_client(process, code, reader, flags):
         return ParcelWriter(exception=False).finish()
-
-    @staticmethod
-    def _display_event_channel(process):
-        android = process.android
-        read_fd = android.next_fd
-        write_fd = read_fd + 1
-        while write_fd in android.fds:
-            write_fd += 1
-        android.next_fd = write_fd + 1
-        while android.next_fd in android.fds:
-            android.next_fd += 1
-        pipe = {"buffer": bytearray(), "read_closed": False, "write_closed": False}
-        common = {"pipe": pipe, "flags": 0x800, "file": {"content": bytearray(), "mtime": android.now // 10**9,
-                                                               "mode": 0o010600, "inode": 0}}
-        read_record = {**common, "read": True, "socket": True}
-        write_record = {**common, "read": False, "flags": 0x801, "socket": True}
-        android.fds[read_fd] = read_record
-        android.fds[write_fd] = write_record
-        android.fd_flags[read_fd] = android.fd_flags[write_fd] = 0
-        return read_record, write_record
-
-    @staticmethod
-    def _display_event_connection(channel):
-        def dispatch(process, code, reader, flags):
-            if code == 1:  # stealReceiveChannel(BitTube)
-                read_record, write_record = channel
-                # AIDL's non-null Parcelable contract prefixes BitTube with a
-                # presence flag before its two native file descriptors.
-                return ParcelWriter().int(1).fd(read_record).fd(write_record).finish()
-            return ParcelWriter().finish()
-        return dispatch
 
 
 def bind_system_services(j, work, android, app_info, target_sdk, definitions, manifests):

@@ -733,7 +733,7 @@ class BinderProcess:
         if installed:
             self.domain.event("binder-fd-transfer", sender_pid=item.sender.android.pid if item.sender is not None else 1,
                               target_pid=self.android.pid,
-                              code=item.code, count=len(installed), reply=item.reply)
+                              descriptor=item.target.descriptor, code=item.code, count=len(installed), reply=item.reply)
         if item.reply:
             self._finish_wait(tid, item.reply_to)
         elif not item.flags & TF_ONE_WAY:

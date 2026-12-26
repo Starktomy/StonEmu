@@ -1166,7 +1166,7 @@ class Android(SyscallHandler):
             return self.error(-result) if result < 0 else result
         if "epoll" in record:
             return self.error(22)
-        if record.get("socket"):
+        if record.get("socket") and "pipe" not in record:
             return self.error(11)
         if "pipe" in record:
             if not record["read"]:
@@ -1227,7 +1227,7 @@ class Android(SyscallHandler):
             return self.error(-result) if result < 0 else result
         if "epoll" in record:
             return self.error(22)
-        if record.get("socket"):
+        if record.get("socket") and "pipe" not in record:
             if not record.get("logd"):
                 return self.error(89)
             return self.logcat.datagram(self.m.read(pointer, size))
@@ -2692,7 +2692,7 @@ class Android(SyscallHandler):
                                  result="-ENETUNREACH")
                     return -101
                 raise Unsupported("sendto with destination address is not modeled")
-            if record.get("local_log"):
+            if record.get("local_log") or "pipe" in record:
                 return self._write(fd, buffer, length)
             m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
                          flags=flags, result=length)

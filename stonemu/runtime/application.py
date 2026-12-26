@@ -247,6 +247,8 @@ def start_application(work, android, jni, result):
     j.set(bind_class, bind, "appInfo", "Landroid/content/pm/ApplicationInfo;", info)
     j.set(bind_class, bind, "processName", "Ljava/lang/String;", j.string(process))
     j.set(thread_class, thread, "mBoundApplication", "Landroid/app/ActivityThread$AppBindData;", bind)
+    profiler_class = j.cls("android/app/ActivityThread$Profiler")
+    j.set(thread_class, thread, "mProfiler", "Landroid/app/ActivityThread$Profiler;", j.new(profiler_class))
     compat_class = j.cls("android/content/res/CompatibilityInfo")
     compat = j.static_object(compat_class, "DEFAULT_COMPATIBILITY_INFO", "Landroid/content/res/CompatibilityInfo;")
     j.set(bind_class, bind, "compatInfo", "Landroid/content/res/CompatibilityInfo;", compat)

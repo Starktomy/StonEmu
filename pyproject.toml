@@ -23,5 +23,4 @@ packages = ["stonemu", "stonemu.core", "stonemu.android", "stonemu.kernel", "sto
 stonemu = ["examples/*.json", "docs/*.md", "resources/android/sdk*/*.json", "resources/android/sdk*/*.md",
            "resources/android/sdk*/lib64/*.so", "resources/android/sdk*/system/build.prop",
            "resources/android/sdk*/apex/com.android.tzdata/etc/tz/tzdata",
-           "resources/android/sdk*/art/manifest.json", "resources/android/sdk*/art/rootfs/**/*",
-           "resources/android/sdk*/headless/*.java", "resources/android/sdk*/headless/*.dex"]
+           "resources/android/sdk*/art/manifest.json", "resources/android/sdk*/art/rootfs/**/*"]

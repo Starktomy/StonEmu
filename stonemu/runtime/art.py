@@ -519,6 +519,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
             if domain.platform_services is not None:
                 with domain.lock():
                     domain.platform_services.running.pop(android.pid, None)
+                    domain.platform_services.windows.close_process(android)
             if binder_domain is None:
                 result["binder"] = list(android.binder_domain.events)
             else:
