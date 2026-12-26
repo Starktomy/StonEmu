@@ -272,6 +272,8 @@ def start_application(work, android, jni, result):
     context_class = j.cls("android/app/ContextImpl")
     context = j.call(context_class, context_class, "createAppContext", "(Landroid/app/ActivityThread;"
                      "Landroid/app/LoadedApk;)Landroid/app/ContextImpl;", thread, loaded, static=True)
+    services.packages.materialize_services(j, apk,
+                                           services.packages.packages[android.uid // 100000, apk["package"]], info)
     instr_class = j.cls("android/app/Instrumentation")
     instr = j.new(instr_class)
     j.call(instr_class, instr, "basicInit", "(Landroid/app/ActivityThread;)V", thread, kind="Void")

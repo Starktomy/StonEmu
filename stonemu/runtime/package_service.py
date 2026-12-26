@@ -80,7 +80,6 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
     with j.local_frame():
         application_class = j.cls("android/content/pm/ApplicationInfo")
         activity_class = j.cls("android/content/pm/ActivityInfo")
-        service_class = j.cls("android/content/pm/ServiceInfo")
         package_class = j.cls("android/content/pm/PackageInfo")
         resolve_class = j.cls("android/content/pm/ResolveInfo")
         # GET_META_DATA changes both the application and component payloads.
@@ -107,14 +106,6 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                         j.set(resolve_class, resolved, "isDefault", "Z", int(any(DEFAULT_CATEGORY in item["categories"]
                                                                               for item in definition.filters)))
                         row.resolved[definition.name, metadata] = j.parcel_bytes(resolve_class, resolved)
-                service_array = j.checked("NewObjectArray", len(row.service_definitions), service_class, 0)
-                for index, definition in enumerate(row.service_definitions.values()):
-                    with j.local_frame():
-                        _, component = service_info(j, apk, definition, application)
-                        if not metadata:
-                            j.set(service_class, component, "metaData", "Landroid/os/Bundle;", 0)
-                        row.services[definition.name, metadata] = j.parcel_bytes(service_class, component)
-                        j.checked("SetObjectArrayElement", service_array, index, component, required=False)
                 info = j.new(package_class)
                 j.text_fields(package_class, info, {"packageName": row.name, "versionName": apk["version_name"]})
                 j.set(package_class, info, "versionCode", "I", apk["version_code"] or 0)
@@ -127,16 +118,36 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                 for include_activities in (False, True):
                     j.set(package_class, info, "activities", "[Landroid/content/pm/ActivityInfo;",
                           component_array if include_activities else 0)
-                    for include_services in (False, True):
-                        j.set(package_class, info, "services", "[Landroid/content/pm/ServiceInfo;",
-                              service_array if include_services else 0)
-                        for include_permissions in (False, True):
-                            j.set(package_class, info, "requestedPermissions", "[Ljava/lang/String;",
-                                  permissions if include_permissions else 0)
-                            j.set(package_class, info, "requestedPermissionsFlags", "[I",
-                                  permission_flags if include_permissions else 0)
-                            row.package[metadata, include_activities, include_services, include_permissions] = j.parcel_bytes(package_class, info)
+                    for include_permissions in (False, True):
+                        j.set(package_class, info, "requestedPermissions", "[Ljava/lang/String;",
+                              permissions if include_permissions else 0)
+                        j.set(package_class, info, "requestedPermissionsFlags", "[I",
+                              permission_flags if include_permissions else 0)
+                        row.package[metadata, include_activities, include_permissions] = j.parcel_bytes(package_class, info)
     return row
+
+
+def materialize_services(j, apk, row, application):
+    """Build ServiceInfo parcels after ContextImpl has been created.
+
+    ServiceInfo is needed only when a package queries or starts a service. It
+    is deliberately marshalled after the application context exists so the
+    framework startup path does not pay for every declared service up front.
+    """
+    if not row.service_definitions:
+        return
+    service_class = j.cls("android/content/pm/ServiceInfo")
+    with j.local_frame():
+        for metadata in (False, True):
+            for definition in row.service_definitions.values():
+                key = definition.name, metadata
+                if key in row.services:
+                    continue
+                with j.local_frame():
+                    _, component = service_info(j, apk, definition, application)
+                    if not metadata:
+                        j.set(service_class, component, "metaData", "Landroid/os/Bundle;", 0)
+                    row.services[key] = j.parcel_bytes(service_class, component)
 
 
 def _component(reader):
@@ -208,10 +219,19 @@ class PackageService:
         old = self.packages.get(key)
         if old is not None and (old.uid != package.uid or old.apk_hashes != package.apk_hashes or old.granted != package.granted):
             raise ArtifactError("conflicting installed package identity: " + package.name)
+        if old is not None:
+            # A second process may register the same APK before its delayed
+            # ServiceInfo materialization has run. Preserve any parcels that
+            # were already built by an earlier process.
+            package.services.update(old.services)
         self.packages[key] = package
 
     def by_uid(self, uid):
         return sorted((row for row in self.packages.values() if row.uid == uid), key=lambda row: row.name)
+
+    @staticmethod
+    def materialize_services(j, apk, row, application):
+        materialize_services(j, apk, row, application)
 
     def permission(self, name, uid):
         return 0 if any(name in row.granted for row in self.by_uid(uid)) else -1
@@ -243,8 +263,7 @@ class PackageService:
 
     @staticmethod
     def _package_bytes(row, flags):
-        return row.package[bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES), bool(flags & GET_SERVICES),
-                           bool(flags & GET_PERMISSIONS)]
+        return row.package[bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES), bool(flags & GET_PERMISSIONS)]
 
     def dispatch(self, process, method, reader):
         response = ParcelWriter()
