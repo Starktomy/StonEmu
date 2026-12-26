@@ -6,6 +6,7 @@ from ..errors import ArtifactError
 from ..kernel.binder import UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import BinderNode, Parcel, ParcelWriter
 from .display_events import DISPLAY_EVENT_CONNECTION, FRAME_INTERVAL_NS, DisplayEventConnection
+from .native_events import NativeInputPool, NativeVsyncPool
 from .package_service import PackageService, prepare_package
 from .parcel import parcelable, parceled_list_slice
 from .window_session import WindowSessions
@@ -137,7 +138,7 @@ class SystemServices:
         "appops": ("com.android.internal.app.IAppOpsService", ("checkOperation", "checkOperationRaw", "checkPackage")),
     }
 
-    def __init__(self, domain, j, display, features, settings):
+    def __init__(self, domain, j, display, features, settings, android):
         self.domain, self.display = domain, display
         self.packages = PackageService(features, parceled_list_slice(j, ()))
         self.activities = {}
@@ -165,6 +166,9 @@ class SystemServices:
             self.device_configuration = j.parcel_bytes(clazz, j.new(clazz))
             self._prepare_settings(j)
             self.windows = WindowSessions(domain, j, display, configuration)
+            self.vsync_pool = NativeVsyncPool.create(android)
+            self.input_pool = NativeInputPool.create(android)
+            self.windows.input_pool = self.input_pool
 
     def _prepare_settings(self, j):
         application_class = j.cls("android/content/pm/ApplicationInfo")
@@ -504,7 +508,8 @@ class SystemServices:
             # strong Binder, without a Java exception header.
             return ParcelWriter(exception=False).binder(self.surface_composer_client).finish()
         if code == 4:  # ISurfaceComposer::CREATE_DISPLAY_EVENT_CONNECTION
-            connection = DisplayEventConnection(process.android)
+            native = self.vsync_pool.take(process.android) if self.vsync_pool is not None else None
+            connection = DisplayEventConnection(process.android, native=native)
             node = BinderNode(descriptor=DISPLAY_EVENT_CONNECTION, handler=connection.dispatch, pinned=True)
             return ParcelWriter(exception=False).binder(node).finish()
         return ParcelWriter().finish()
@@ -538,7 +543,7 @@ def install_system_services(j, android):
     with domain.lock():
         services = domain.platform_services
     if services is None:
-        candidate = SystemServices(domain, j, profile, features, settings)
+        candidate = SystemServices(domain, j, profile, features, settings, android)
         with domain.lock():
             if domain.platform_services is None:
                 candidate.install()

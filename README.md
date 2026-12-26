@@ -122,7 +122,7 @@ py -3.10 -m stonemu run example.apk --headless `
 
 `--loop-ms 0` 可用于只执行启动流程，`--application-only` 用于启动 Application。`--main-messages N` 派发最多 N 条已就绪的主线程消息，`--entry` 和 `--expect` 检查业务方法，`--activity-action` 执行指定生命周期操作。这些诊断入口默认采用有界执行。`--workspace` 可保留新建的工作区，后续使用 `art-probe --activity --loop-ms 30000` 重放。
 
-默认启动通过 Binder 将 `ClientTransaction` 投递给原版 `ActivityThread`。应用可以在同进程内启动下一个 Activity 并接收结果，也可以绑定 Manifest 中声明在独立进程的 Service。两个进程各自运行 ART，通过客体 Binder 传递 AIDL 请求。窗口通过 `IWindowSession` 获取布局和输入描述符，`libinput.so` 加载输入通道，`libgui.so` 通过原版 Looper 接收虚拟显示的 VSYNC。窗口当前覆盖无界面的添加、布局和销毁流程，图形合成与真实设备输入仍需独立接入。
+默认启动通过 Binder 将 `ClientTransaction` 投递给原版 `ActivityThread`。应用可以在同进程内启动下一个 Activity 并接收结果，也可以绑定 Manifest 中声明在独立进程的 Service。两个进程各自运行 ART，通过客体 Binder 传递 AIDL 请求。Framework 的 `PackageParser` 解析基础和分包 APK，`PackageManager` 保存并返回由 Framework 对象预编码的 `ApplicationInfo`、`ActivityInfo`、`ServiceInfo` 和 `ParceledListSlice`。窗口通过 `IWindowSession` 获取布局和输入描述符，`libinput.so` 加载输入通道，`libgui.so` 通过原版 Looper 接收虚拟显示的 VSYNC。`libstonemu_events.so` 只提供 C ABI 桥接：客体原生线程调用原版 `InputPublisher`、`DisplayEventReceiver` 与 `BitTube`，通过建模的双向 `SOCK_SEQPACKET` 描述符发布输入和帧事件。
 
 单 Activity 的实例状态恢复可通过 `--activity-action recreate` 验证。`art-ipc` 可单独验证独立 ART 进程之间的 Binder 回调和 FD 传输。
 

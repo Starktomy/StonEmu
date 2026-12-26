@@ -271,6 +271,10 @@ def _bind_application(work, android, j, result, parsed, definitions, manifests,
     report["stage"] = "system-services"
     services = bind_system_services(j, work, android, info, target, definitions, manifests, parsed=parsed)
     android.system_services = services
+    result["native_events"] = {
+        "vsync": "DisplayEventReceiver+BitTube" if services.vsync_pool is not None else "python-fallback",
+        "input": "InputPublisher" if services.input_pool is not None else "python-fallback",
+    }
 
     thread_class = j.cls("android/app/ActivityThread")
     thread = j.new(thread_class)

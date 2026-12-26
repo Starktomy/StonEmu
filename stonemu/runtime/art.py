@@ -358,12 +358,13 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
           vm_options=None, environment=None, entry=None, expected=None, framework=False,
           start_application=False, main_messages=0, activity=None, activity_actions=(), loop_ms=None,
           binder_domain=None, _after_start=None):
-    if binder_domain is None and loop_ms and not (query_only or entry or main_messages or activity_actions or _after_start):
+    if binder_domain is None and loop_ms and not (query_only or entry or main_messages or activity_actions):
         from .processes import run_application_group
 
         return run_application_group(directory, timeout=timeout, instructions=instructions, vm_options=vm_options,
                                      environment=environment, framework=framework, start_application=True,
-                                     activity=activity, loop_ms=loop_ms, expected=expected)
+                                     activity=activity, loop_ms=loop_ms, expected=expected,
+                                     _after_start=_after_start)
     from ..batch import timer_period
     from ..workspace import Workspace
 
@@ -486,6 +487,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
 
                         session = ActivitySession(android, jni, selected_activity, result)
                         session.launch()
+                        _install_android_thread_factory(machine, loader, jni, call, result)
                         for action in activity_actions:
                             session.action(action)
                     if main_messages:

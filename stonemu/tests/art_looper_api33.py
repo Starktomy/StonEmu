@@ -78,6 +78,8 @@ def main(argv=None):
         loop = result["main_loop"]
         if loop["stop_reason"] != "epoll_idle" or loop["returned"] or loop["elapsed_ns"] < 100_000_000:
             raise ArtifactError("unexpected native Looper idle boundary")
+        if result.get("native_events", {}).get("vsync") != "DisplayEventReceiver+BitTube":
+            raise ArtifactError("Looper regression used the Python Vsync fallback")
         waits = [int(row["args"][3], 16) & 0xFFFFFFFF for row in result["substitutions"] if row.get("number") == 22]
         # The first frame and worker wakeup can interrupt the main Looper's wait for the 100 ms message.
         if 35 not in waits or 0xFFFFFFFF not in waits or not any(35 < delay <= 100 for delay in waits):

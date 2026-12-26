@@ -1764,6 +1764,11 @@
       "size": 1166360
     },
     {
+      "guest_path": "/system/lib64/libstonemu_events.so",
+      "sha256": "f1bcf6dc3872269cbbb95959b2008a0bac767ae1eb60eba46f6c90953d36fdc4",
+      "size": 158040
+    },
+    {
       "guest_path": "/system/lib64/libstagefright.so",
       "sha256": "1d25d202ab946572447d4f7f6a5e71cbe155f297dfd1e26136fb2f07862da407",
       "size": 1899864

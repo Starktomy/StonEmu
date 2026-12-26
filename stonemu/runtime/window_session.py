@@ -4,7 +4,7 @@ import struct
 from ..errors import ExecutionError
 from ..kernel.binder import UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import BinderNode, Parcel, ParcelWriter
-from .display_events import event_channel
+from .display_events import FRAME_INTERVAL_NS, event_channel
 from .transactions import transaction_codes
 
 
@@ -49,6 +49,8 @@ class WindowSessions:
     def __init__(self, domain, j, display, configuration):
         self.domain = domain
         self.windows = {}
+        self.input_pool = None
+        self.pending_input = []
         self.touch_mode = False
         self.compat_scale = _has_compat_scale(j)
         variants = ("relayoutAsync", "cancelDraw") if self.compat_scale else ("updateVisibility", "updateLayout")
@@ -125,12 +127,25 @@ class WindowSessions:
             if has_input:
                 response.typed(None)
         elif has_input:
-            receive, send = event_channel(process.android)
+            receive, send = event_channel(process.android, duplex=True)
+            producer = self.input_pool.take(process.android) if self.input_pool is not None else None
+            if producer is not None:
+                producer.attach(send)
             # AIDL presence and the InputChannel JNI initialization marker precede libinput's payload.
             # Write into the reply itself so Binder retains the token and file descriptor offsets.
             token = BinderNode(handler=lambda *_: Parcel(status=UNKNOWN_TRANSACTION), pinned=True)
             response.int(1).int(1).binder(token).string("StonEMU window").fd(receive)
-            self.windows[window] = send
+            self.windows[window] = {"producer": producer, "pipe": send["pipe"]} if producer else send
+            if producer is not None and self.pending_input:
+                pending, self.pending_input = self.pending_input, []
+                scheduler = process.android.scheduler
+                if scheduler is None:
+                    for command in pending:
+                        self._deliver_input(*command)
+                else:
+                    deadline = process.android.clocks[1] + 2 * FRAME_INTERVAL_NS
+                    for command in pending:
+                        scheduler.call_at(deadline, self._deliver_input, *command)
         else:
             self.windows[window] = None
         response.typed(self.insets)
@@ -161,9 +176,42 @@ class WindowSessions:
             response.typed(None)
 
     def _remove(self, window):
-        send = self.windows.pop(window, None)
-        if send is not None:
-            send["pipe"]["write_closed"] = True
+        state = self.windows.pop(window, None)
+        if isinstance(state, dict):
+            state["pipe"]["write_closed"] = True
+        elif state is not None:
+            state["pipe"]["write_closed"] = True
+
+    def publish_focus(self, event_id, source, has_focus):
+        return self._publish_input("focus", event_id, source, has_focus)
+
+    def publish_touch_mode(self, event_id, source, in_touch_mode):
+        return self._publish_input("touch", event_id, source, in_touch_mode)
+
+    def publish_capture(self, event_id, source, captured):
+        return self._publish_input("capture", event_id, source, captured)
+
+    def _publish_input(self, kind, event_id, source, value):
+        producers = [state.get("producer") for state in self.windows.values()
+                     if isinstance(state, dict) and state.get("producer") is not None]
+        if not producers:
+            self.pending_input.append((kind, event_id, source, value))
+            return 1
+        return self._deliver_input(kind, event_id, source, value)
+
+    def _deliver_input(self, kind, event_id, source, value):
+        delivered = 0
+        for state in self.windows.values():
+            producer = state.get("producer") if isinstance(state, dict) else None
+            if producer is None:
+                continue
+            method = {"focus": producer.publish_focus, "touch": producer.publish_touch_mode,
+                      "capture": producer.publish_capture}[kind]
+            delivered += int(method(event_id, source, value))
+        if delivered:
+            self.domain.event("input-publisher", producer="android::InputPublisher", action=kind,
+                              source=source, value=value, windows=delivered)
+        return delivered
 
     def close_process(self, android):
         for window in tuple(self.windows):

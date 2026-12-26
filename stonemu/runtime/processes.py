@@ -213,7 +213,8 @@ class ApplicationGroup:
         pid = max(self.process_names.values()) + 1000
         self.process_names[key] = pid
         environment = {**(self.options.get("environment") or {}), "pid": pid, "uid": uid, "process_name": name}
-        options = {**self.options, "environment": environment, "activity": False, "start_application": True}
+        options = {key: value for key, value in self.options.items() if key != "_after_start"}
+        options.update(environment=environment, activity=False, start_application=True)
         future = self.pool.submit(self._run_process, options)
         self.futures[pid] = future
         future.add_done_callback(lambda completed: self._process_exited(pid, completed))
