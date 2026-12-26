@@ -8,6 +8,7 @@ from ..android.axml import parse_axml
 from ..errors import ArtifactError
 from ..kernel.binder_parcel import COMMAND_LIMIT, Parcel, ParcelWriter
 from .components import activity_info, requested_permissions, service_info, services
+from .parcel import parceled_list_slice
 
 
 GET_ACTIVITIES = 1
@@ -32,6 +33,9 @@ class InstalledPackage:
     definitions: dict
     service_definitions: dict = field(default_factory=dict)
     services: dict = field(default_factory=dict)
+    application_slices: dict = field(default_factory=dict)
+    package_slices: dict = field(default_factory=dict)
+    resolved_slices: dict = field(default_factory=dict)
 
     @property
     def user(self):
@@ -91,6 +95,7 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                     application = j.new(application_class, "(Landroid/content/pm/ApplicationInfo;)V", app_info)
                     j.set(application_class, application, "metaData", "Landroid/os/Bundle;", 0)
                 row.application[metadata] = j.parcel_bytes(application_class, application)
+                row.application_slices[metadata] = parceled_list_slice(j, (application,))
                 component_array = j.checked("NewObjectArray", len(definitions), activity_class, 0)
                 for index, definition in enumerate(definitions.values()):
                     with j.local_frame():
@@ -112,6 +117,7 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                         j.set(resolve_class, resolved, "isDefault", "Z", int(any(DEFAULT_CATEGORY in item["categories"]
                                                                               for item in definition.filters)))
                         row.resolved[definition.name, metadata] = j.parcel_bytes(resolve_class, resolved)
+                        row.resolved_slices[definition.name, metadata] = parceled_list_slice(j, (resolved,))
                 if parsed is not None:
                     # PackageParser objects belong to this process's ART VM. Marshal
                     # them here instead of retaining a JNI reference in the shared
@@ -141,6 +147,7 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                         j.set(package_class, info, "requestedPermissionsFlags", "[I",
                               permission_flags if include_permissions else 0)
                         row.package[metadata, include_activities, include_permissions] = j.parcel_bytes(package_class, info)
+                        row.package_slices[metadata, include_activities, include_permissions] = parceled_list_slice(j, (info,))
     return row
 
 
@@ -227,9 +234,10 @@ class PackageService:
         "resolveIntent", "queryIntentActivities", "isProtectedBroadcast",
     )
 
-    def __init__(self, features):
+    def __init__(self, features, empty_slice):
         self.packages = {}
         self.features = features
+        self.empty_slice = empty_slice
 
     def register(self, package):
         key = package.user, package.name
@@ -266,7 +274,8 @@ class PackageService:
                     continue
                 if component is not None:
                     if component == (name, definition.name):
-                        matches.append((0, row.resolved[definition.name, metadata]))
+                        matches.append((0, row.resolved[definition.name, metadata],
+                                        row.resolved_slices[definition.name, metadata]))
                     continue
                 if mime or resolved_type:
                     continue
@@ -274,9 +283,10 @@ class PackageService:
                               if not item["data"] and action in item["actions"] and categories <= set(item["categories"])
                               and (not flags & MATCH_DEFAULT_ONLY or DEFAULT_CATEGORY in item["categories"])]
                 if priorities:
-                    matches.append((max(priorities), row.resolved[definition.name, metadata]))
+                    matches.append((max(priorities), row.resolved[definition.name, metadata],
+                                    row.resolved_slices[definition.name, metadata]))
         matches.sort(key=lambda result: result[0], reverse=True)
-        return [value for _, value in matches]
+        return [(value, encoded) for _, value, encoded in matches]
 
     @staticmethod
     def _package_bytes(row, flags):
@@ -331,14 +341,31 @@ class PackageService:
         if method in ("resolveIntent", "queryIntentActivities"):
             matches = self._resolve(reader)
             if method == "resolveIntent":
-                return response.typed(matches[0] if matches else None).finish()
-            return _list_slice("android.content.pm.ResolveInfo", matches)
+                return response.typed(matches[0][0] if matches else None).finish()
+            if not matches:
+                return response.typed(self.empty_slice).finish()
+            if len(matches) == 1:
+                return response.typed(matches[0][1]).finish()
+            # Multiple matches need a new slice around already-marshalled elements.
+            return _list_slice("android.content.pm.ResolveInfo", (value for value, _ in matches))
         if method in ("getInstalledPackages", "getInstalledApplications"):
             flags, user = reader.long(), reader.int()
             rows = [row for row in self.packages.values() if row.user == user]
             if method == "getInstalledPackages":
+                if not rows:
+                    return response.typed(self.empty_slice).finish()
+                if len(rows) == 1:
+                    row = rows[0]
+                    return response.typed(row.package_slices[
+                        bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES),
+                        bool(flags & GET_PERMISSIONS)]).finish()
                 return _list_slice("android.content.pm.PackageInfo", (self._package_bytes(row, flags) for row in rows))
-            return _list_slice("android.content.pm.ApplicationInfo", (row.application[bool(flags & GET_META_DATA)] for row in rows))
+            if not rows:
+                return response.typed(self.empty_slice).finish()
+            if len(rows) == 1:
+                return response.typed(rows[0].application_slices[bool(flags & GET_META_DATA)]).finish()
+            return _list_slice("android.content.pm.ApplicationInfo",
+                               (row.application[bool(flags & GET_META_DATA)] for row in rows))
         if method == "getAllPackages":
             return response.strings(sorted(row.name for row in self.packages.values() if row.user == caller_user)).finish()
         if method == "getComponentEnabledSetting":

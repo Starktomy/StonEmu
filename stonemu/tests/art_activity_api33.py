@@ -63,6 +63,7 @@ import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.Process;
+import android.os.UserManager;
 import android.util.DisplayMetrics;
 import android.view.View;
 
@@ -97,8 +98,12 @@ public final class Main extends Activity {
             check(launcher != null && launcher.getComponent().getClassName().equals("stonemu.activity.Launcher"), "intent resolution");
             check(pm.getPackageUid(getPackageName(), 0) == Process.myUid(), "package uid");
             check(pm.getInstalledPackages(0).size() == 1, "installed package list");
+            check(pm.getInstalledApplications(0).size() == 1, "installed application list");
+            check(pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER), 0).size() == 1, "resolved Activity list");
             check(pm.checkPermission("android.permission.INTERNET", getPackageName()) == PackageManager.PERMISSION_GRANTED, "normal permission");
             check(checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_DENIED, "runtime permission");
+            check(getSystemService(UserManager.class).getUserRestrictions().isEmpty(), "user restriction Bundle");
         } catch (PackageManager.NameNotFoundException e) { throw new AssertionError(e); }
         check(getResources().getInteger(getResources().getIdentifier("marker", "integer", getPackageName())) == 42, "resources");
         View content = new View(this);

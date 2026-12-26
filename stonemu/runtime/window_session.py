@@ -57,6 +57,8 @@ class WindowSessions:
         self.methods = {code: name for name, code in transaction_codes(j, DESCRIPTOR, methods).items()}
         rect_class = j.cls("android/graphics/Rect")
         rect = j.new(rect_class, "(IIII)V", 0, 0, display.width, display.height)
+        attached = j.new(rect_class, "(IIII)V", 0, 0, -1, -1)
+        self.attached_frame = j.parcel_bytes(rect_class, attached)
         insets_class = j.cls("android/view/InsetsState")
         insets = j.new(insets_class)
         j.call(insets_class, insets, "setDisplayFrame", "(Landroid/graphics/Rect;)V", rect, kind="Void")
@@ -136,7 +138,7 @@ class WindowSessions:
             self._write_controls(response, sizes[0])
         if self.compat_scale:
             # An invalid attached frame denotes a top-level window. Scale is 1:1.
-            response.typed(struct.pack("<4i", 0, 0, -1, -1)).int(sizes[-1])
+            response.typed(self.attached_frame).int(sizes[-1])
             for _ in range(sizes[-1]):
                 response.float(1.0)
         return response.finish()

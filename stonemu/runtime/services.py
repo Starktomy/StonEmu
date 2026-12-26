@@ -7,6 +7,7 @@ from ..kernel.binder import UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import BinderNode, Parcel, ParcelWriter
 from .display_events import DISPLAY_EVENT_CONNECTION, FRAME_INTERVAL_NS, DisplayEventConnection
 from .package_service import PackageService, prepare_package
+from .parcel import parcelable, parceled_list_slice
 from .window_session import WindowSessions
 
 
@@ -138,7 +139,7 @@ class SystemServices:
 
     def __init__(self, domain, j, display, features, settings):
         self.domain, self.display = domain, display
-        self.packages = PackageService(features)
+        self.packages = PackageService(features, parceled_list_slice(j, ()))
         self.activities = {}
         self.tokens = {}
         self.running = {}
@@ -159,6 +160,7 @@ class SystemServices:
             clazz = j.cls("android/content/pm/UserInfo")
             user = j.new(clazz, "(ILjava/lang/String;I)V", 0, j.string("Owner"), 0x13)
             self.user_info = j.parcel_bytes(clazz, user)
+            self.user_restrictions = parcelable(j, "android.os.Bundle")
             clazz = j.cls("android/content/pm/ConfigurationInfo")
             self.device_configuration = j.parcel_bytes(clazz, j.new(clazz))
             self._prepare_settings(j)
@@ -455,7 +457,7 @@ class SystemServices:
         if method in ("getUserSerialNumber", "getUserHandle"):
             return response.int(0 if user == 0 else -1).finish()
         if method == "getUserRestrictions":
-            return response.typed(struct.pack("<i", 0)).finish()
+            return response.typed(self.user_restrictions).finish()
         if method in ("isUserUnlocked", "isUserUnlockingOrUnlocked", "isUserRunning", "isUserForeground"):
             return response.int(user == 0).finish()
         return response.int(0).finish()
