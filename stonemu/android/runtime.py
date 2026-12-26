@@ -2697,6 +2697,14 @@ class Android(SyscallHandler):
             m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
                          flags=flags, result=length)
             return length
+        if number == 207:  # recvfrom on in-process display event channels.
+            fd, buffer, length, flags, address, address_length = args
+            record = self.fds.get(fd)
+            if record is not None and "pipe" in record:
+                return self._read(fd, buffer, length)
+            if record is None or not record.get("socket"):
+                return -9
+            return self.error(11)
         if number == 209:  # getsockopt on offline guest descriptors.
             fd, level, option, output, length = args[:5]
             result = self._getsockopt(fd & 0xFFFFFFFF, level & 0xFFFFFFFF, option & 0xFFFFFFFF, output, length)

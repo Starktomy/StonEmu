@@ -167,10 +167,33 @@ class ParcelWriter:
         self.int(12 if node else 0)  # Stability::SYSTEM, or UNDECLARED for null.
         return self
 
+    def fd(self, record):
+        if not isinstance(record, dict):
+            raise ValueError("Binder file descriptor needs a file record")
+        self.objects[len(self.data)] = BinderFile(record)
+        # Match Parcel::writeFileDescriptor.  The accepts-fds bit is part of
+        # the native flat_binder_object contract even though the local driver
+        # does not otherwise inspect the descriptor flags.
+        self.data.extend(FLAT_OBJECT.pack(TYPE_FD, 0x17F, 0, 1))
+        return self
+
     def typed(self, data):
         self.int(int(data is not None))
         if data is not None:
             self.data.extend(data)
+        return self
+
+    def append(self, parcel):
+        """Append a parcel fragment while preserving its portable Binder references."""
+        if parcel.status is not None or len(parcel.data) % 4 or len(self.data) + len(parcel.data) > COMMAND_LIMIT:
+            raise ValueError("invalid Binder parcel fragment")
+        base = len(self.data)
+        for offset, reference in parcel.objects.items():
+            if (not isinstance(reference, BinderObject) or offset < 0 or offset % 4 or
+                    offset + FLAT_OBJECT.size + 4 > len(parcel.data)):
+                raise ValueError("unsupported object in Binder parcel fragment")
+            self.objects[base + offset] = reference
+        self.data.extend(parcel.data)
         return self
 
     def finish(self):

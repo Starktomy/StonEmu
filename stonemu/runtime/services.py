@@ -95,10 +95,13 @@ class SystemServices:
             "checkPermission", "getConfiguration", "getCurrentUserId", "getCurrentUser", "isUserRunning",
             "isUidActive", "getUidProcessState", "getPackageProcessState", "getContentProvider",
             "waitForNetworkStateUpdate", "getLaunchedFromPackage", "getLaunchedFromUid",
+            "attachApplication",
+            "bindService", "bindServiceInstance", "unbindService", "publishService", "serviceDoneExecuting", "unbindFinished",
         )),
         "activity_task": ("android.app.IActivityTaskManager", (
             "getActivityClientController", "isTopActivityImmersive", "isInLockTaskMode", "getLockTaskModeState",
             "getTasks", "getAppTasks", "getDeviceConfigurationInfo",
+            "startActivity",
         )),
         "activity_client": ("android.app.IActivityClientController", (
             "activityIdle", "activityResumed", "activityTopResumedStateLost", "activityPaused", "activityStopped",
@@ -156,6 +159,8 @@ class SystemServices:
             self.user_info = j.parcel_bytes(clazz, user)
             clazz = j.cls("android/content/pm/ConfigurationInfo")
             self.device_configuration = j.parcel_bytes(clazz, j.new(clazz))
+            insets_class = j.cls("android/view/InsetsState")
+            self.insets_state = j.parcel_bytes(insets_class, j.new(insets_class))
             self._prepare_settings(j)
 
     def _prepare_settings(self, j):
@@ -194,6 +199,18 @@ class SystemServices:
                 self.activity_client = BinderNode(descriptor=descriptor, handler=handler, pinned=True)
             else:
                 self.domain.service(name, descriptor, handler)
+        # ContextImpl asks ServiceManager for these endpoints while the
+        # application context is being created.  They belong to the platform
+        # service namespace, so install them with the other system services
+        # before any application process is attached.
+        self.domain.service("input_method", "com.android.internal.view.IInputMethodManager",
+                           self._input_method_direct)
+        self.domain.service("SurfaceFlinger", "android.ui.ISurfaceComposer", self._surfaceflinger)
+        self.domain.service("audio", "android.media.IAudioService", self._audio_direct)
+        self.surface_composer_client = BinderNode(descriptor="android.ui.ISurfaceComposerClient",
+                                                  handler=self._surface_composer_client, pinned=True)
+        self.window_session = BinderNode(descriptor="android.view.IWindowSession",
+                                         handler=self._window_session_direct, pinned=True)
         self.settings_provider = BinderNode(descriptor="android.content.IContentProvider", handler=self._settings_call,
                                             pinned=True)
 
@@ -219,6 +236,9 @@ class SystemServices:
 
         def dispatch(process, code, reader, flags):
             method = self.tables[name].get(code)
+            if method is None and name == "window" and code == 4:
+                # openSession is the fourth transaction in IWindowManager.
+                method = "openSession"
             if method is None:
                 self.domain.event("binder-system-unsupported", service=name, code=code, pid=process.android.pid)
                 return Parcel(status=UNKNOWN_TRANSACTION)
@@ -263,6 +283,9 @@ class SystemServices:
         if method == "getDisplayId":
             return response.int(0).finish()
         if method in ("finishActivity", "finishActivityAffinity"):
+            group = self.domain.application_group
+            if group is not None and method == "finishActivity" and state.token in group.activities:
+                return response.int(group.finish_activity(state, reader)).finish()
             state.finishing = True
             return response.int(1).finish()
         if method in ("isTopOfTask", "willActivityBeVisible"):
@@ -283,6 +306,8 @@ class SystemServices:
                        "activityDestroyed": "destroyed"}
         if method in transitions:
             self.record_state(state, transitions[method])
+            if self.domain.application_group is not None and state.token in self.domain.application_group.activities:
+                self.domain.application_group.lifecycle(state, transitions[method])
             return response.finish()
         if method == "setRequestedOrientation":
             state.orientation = reader.int()
@@ -301,6 +326,28 @@ class SystemServices:
 
     def _activity(self, process, method, reader):
         response = ParcelWriter()
+        group = self.domain.application_group
+        if method == "attachApplication":
+            if group is None:
+                return Parcel(status=UNKNOWN_TRANSACTION)
+            caller = reader.binder()
+            reader.long()
+            group.attach(process, caller)
+            return response.finish()
+        if method in ("bindService", "bindServiceInstance", "unbindService", "publishService", "serviceDoneExecuting", "unbindFinished"):
+            if group is None:
+                return Parcel(status=UNKNOWN_TRANSACTION)
+            if method in ("bindService", "bindServiceInstance"):
+                return response.int(group.bind_service(process, reader, instance=method == "bindServiceInstance")).finish()
+            if method == "unbindService":
+                return response.int(group.unbind_service(process, reader)).finish()
+            if method == "publishService":
+                group.publish_service(process, reader)
+            elif method == "serviceDoneExecuting":
+                group.service_done(process, reader)
+            else:
+                group.unbind_finished(process, reader)
+            return response.finish()
         if method == "checkPermission":
             permission, _, uid = reader.string(), reader.int(), reader.int()
             return response.int(self.packages.permission(permission, uid)).finish()
@@ -337,6 +384,10 @@ class SystemServices:
 
     def _activity_task(self, process, method, reader):
         response = ParcelWriter()
+        if method == "startActivity":
+            group = self.domain.application_group
+            return (response.int(group.start_activity(process, reader)).finish() if group is not None
+                    else Parcel(status=UNKNOWN_TRANSACTION))
         if method == "getActivityClientController":
             return response.binder(self.activity_client).finish()
         if method in ("getTasks", "getAppTasks"):
@@ -368,6 +419,8 @@ class SystemServices:
 
     def _window(self, process, method, reader):
         response = ParcelWriter()
+        if method == "openSession":
+            return response.binder(self.window_session).finish()
         if method in ("getCurrentAnimatorScale", "getAnimationScale"):
             return response.float(0.0).finish()
         if method == "getAnimationScales":
@@ -384,6 +437,23 @@ class SystemServices:
             state = self.tokens.get(reader.binder())
             return response.int(state is not None and state.state != "destroyed").finish()
         return response.int(0).finish()
+
+    def _window_session_direct(self, process, code, reader, flags):
+        response = ParcelWriter()
+        if code in (1, 2):  # addToDisplay / addToDisplayAsUser
+            response.int(0)  # ADD_OKAY
+            read_record, _ = self._display_event_channel(process)
+            input_channel = (ParcelWriter(exception=False).int(1).binder(None)
+                             .string("stonemu-input").fd(read_record).finish())
+            response.typed(input_channel.data)
+            response.typed(self.insets_state)
+            response.int(0)  # no InsetsSourceControl entries
+            return response.finish()
+        if code == 3:  # addToDisplayWithoutInputChannel
+            return response.int(0).typed(self.insets_state).finish()
+        if code == 5:  # relayout
+            return Parcel(status=-22)
+        return response.finish()
 
     def _permissionmgr(self, process, method, reader):
         return ParcelWriter().int(0).finish()
@@ -417,6 +487,90 @@ class SystemServices:
         uid, package = reader.int(), reader.string()
         known = any(row.name == package for row in self.packages.by_uid(uid))
         return ParcelWriter().int((0 if method == "checkPackage" else 3) if known else 2).finish()
+
+    def _input_method(self, process, method, reader):
+        """Headless IME service. It preserves the Framework Binder contract and reports no IME."""
+        self.domain.event("binder-system-call", service="input_method", method=method, pid=process.android.pid)
+        if method in ("getInputMethodList", "getAwareLockedInputMethodList", "getEnabledInputMethodList"):
+            return ParcelWriter().int(0).finish()
+        if method in ("getEnabledInputMethodSubtypeList", "getLastInputMethodSubtype",
+                      "getCurrentInputMethodSubtype", "startInputOrWindowGainedFocus"):
+            return ParcelWriter().typed(None).finish()
+        if method in ("showSoftInput", "hideSoftInput", "isInputMethodPickerShownForTest", "isImeTraceEnabled"):
+            return ParcelWriter().int(0).finish()
+        if method == "getInputMethodWindowVisibleHeight":
+            return ParcelWriter().int(0).finish()
+        return ParcelWriter().finish()
+
+    def _input_method_direct(self, process, code, reader, flags):
+        # This service is registered without loading the full hidden Stub class
+        # during ContextImpl startup. The client still reaches the original
+        # Binder endpoint and receives the headless empty-IME result shapes.
+        self.domain.event("binder-system-call", service="input_method", code=code, pid=process.android.pid)
+        if code in (2, 3, 4):
+            return ParcelWriter().int(0).finish()
+        if code in (5, 6, 14, 15, 17):
+            return ParcelWriter().typed(None).finish()
+        if code in (7, 8, 16, 23):
+            return ParcelWriter().int(0).finish()
+        return ParcelWriter().finish()
+
+    def _surfaceflinger(self, process, code, reader, flags):
+        self.domain.event("binder-system-call", service="SurfaceFlinger", code=code, pid=process.android.pid)
+        if code == 2:  # ISurfaceComposer::CREATE_CONNECTION
+            # ISurfaceComposer is the legacy native Binder interface. Its
+            # hand-written BnSurfaceComposer replies start directly with the
+            # strong Binder, without a Java exception header.
+            return ParcelWriter(exception=False).binder(self.surface_composer_client).finish()
+        if code == 4:  # ISurfaceComposer::CREATE_DISPLAY_EVENT_CONNECTION
+            channel = self._display_event_channel(process)
+            node = BinderNode(descriptor="android.gui.IDisplayEventConnection",
+                              handler=self._display_event_connection(channel), pinned=True, flags=0x100)
+            parcel = ParcelWriter(exception=False).binder(node).finish()
+            return parcel
+        return ParcelWriter().finish()
+
+    def _audio_direct(self, process, code, reader, flags):
+        self.domain.event("binder-system-call", service="audio", code=code, pid=process.android.pid)
+        # AudioManager queries this boolean while resuming a headless Activity.
+        # Keep the native IAudioService endpoint alive and report the platform
+        # default for simple scalar queries.
+        return ParcelWriter().int(0).finish()
+
+    @staticmethod
+    def _surface_composer_client(process, code, reader, flags):
+        return ParcelWriter(exception=False).finish()
+
+    @staticmethod
+    def _display_event_channel(process):
+        android = process.android
+        read_fd = android.next_fd
+        write_fd = read_fd + 1
+        while write_fd in android.fds:
+            write_fd += 1
+        android.next_fd = write_fd + 1
+        while android.next_fd in android.fds:
+            android.next_fd += 1
+        pipe = {"buffer": bytearray(), "read_closed": False, "write_closed": False}
+        common = {"pipe": pipe, "flags": 0x800, "file": {"content": bytearray(), "mtime": android.now // 10**9,
+                                                               "mode": 0o010600, "inode": 0}}
+        read_record = {**common, "read": True, "socket": True}
+        write_record = {**common, "read": False, "flags": 0x801, "socket": True}
+        android.fds[read_fd] = read_record
+        android.fds[write_fd] = write_record
+        android.fd_flags[read_fd] = android.fd_flags[write_fd] = 0
+        return read_record, write_record
+
+    @staticmethod
+    def _display_event_connection(channel):
+        def dispatch(process, code, reader, flags):
+            if code == 1:  # stealReceiveChannel(BitTube)
+                read_record, write_record = channel
+                # AIDL's non-null Parcelable contract prefixes BitTube with a
+                # presence flag before its two native file descriptors.
+                return ParcelWriter().int(1).fd(read_record).fd(write_record).finish()
+            return ParcelWriter().finish()
+        return dispatch
 
 
 def bind_system_services(j, work, android, app_info, target_sdk, definitions, manifests):

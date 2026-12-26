@@ -78,6 +78,7 @@ class BinderDomain:
         self.events = []
         self.stopped = False
         self.platform_services = None
+        self.application_group = None
         self.file_transfers = []
         self.shared_files = False
         self.context = BinderNode(descriptor="android.os.IServiceManager", handler=self._service_manager)
@@ -102,6 +103,19 @@ class BinderDomain:
             if declared:
                 self.declared.add(name)
             return node
+
+    def send_oneway(self, node, descriptor, code, payload):
+        """Send a system-server transaction through the recipient's Binder queue."""
+        with self.lock():
+            if node.owner is None or not node.alive or node.owner.closed:
+                raise ValueError("Binder callback recipient is unavailable")
+            writer = ParcelWriter(exception=False).int(0).int(-1).int(SYSTEM_PARCEL_HEADER).string(descriptor)
+            parcel = writer.append(payload).finish()
+            for reference in parcel.objects.values():
+                self.pin(reference.node)
+            node.owner.enqueue(Transaction(None, 0, node, code, TF_ONE_WAY, parcel))
+            self.event("binder-transaction", sender_pid=1, target_pid=node.owner.android.pid,
+                       descriptor=descriptor, code=code, oneway=True)
 
     def stop(self):
         with self.lock():
@@ -702,7 +716,8 @@ class BinderProcess:
                     elif node.owner is self:
                         fields = TYPE_WEAK_BINDER if weak else TYPE_BINDER, node.flags, node.pointer, node.cookie
                     else:
-                        fields = TYPE_WEAK_HANDLE if weak else TYPE_HANDLE, 0, self.handle(node), 0
+                        handle = self.handle(node)
+                        fields = TYPE_WEAK_HANDLE if weak else TYPE_HANDLE, 0, handle, 0
                     FLAT_OBJECT.pack_into(data, offset, *fields)
             if pointer:
                 payload = bytes(data).ljust(_aligned(len(data)), b"\0") + offsets
@@ -716,14 +731,15 @@ class BinderProcess:
         if buffer_fds:
             self.buffer_fds[pointer] = buffer_fds
         if installed:
-            self.domain.event("binder-fd-transfer", sender_pid=item.sender.android.pid, target_pid=self.android.pid,
+            self.domain.event("binder-fd-transfer", sender_pid=item.sender.android.pid if item.sender is not None else 1,
+                              target_pid=self.android.pid,
                               code=item.code, count=len(installed), reply=item.reply)
         if item.reply:
             self._finish_wait(tid, item.reply_to)
         elif not item.flags & TF_ONE_WAY:
             self.inflight.setdefault(tid, []).append(item)
         sender_pid = item.sender.android.pid if item.sender is not None and not item.reply and not flags & TF_ONE_WAY else 0
-        sender_uid = item.sender.android.uid if item.sender is not None and not item.reply else 0
+        sender_uid = (item.sender.android.uid if item.sender is not None else 1000) if not item.reply else 0
         target, cookie = (0, 0) if item.reply else (item.target.pointer, item.target.cookie)
         offset_ptr = pointer + _aligned(len(data)) if offsets else 0
         return _command(BR_REPLY if item.reply else BR_TRANSACTION, TRANSACTION.pack(
