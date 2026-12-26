@@ -114,9 +114,17 @@ def _readiness(file):
         writable = (OUT | WRNORM) if file["eventfd"] < MAX_COUNTER else 0
         return readable | writable
     pipe = file["pipe"]
+    buffered = bool(pipe.get("buffer")) or bool(pipe.get("packets"))
+    if file.get("duplex"):
+        outgoing = file["write_pipe"]
+        readable = (IN | RDNORM) if buffered else 0
+        outgoing_size = outgoing.get("queued", 0) if "packets" in outgoing else len(outgoing["buffer"])
+        writable = (OUT | WRNORM) if outgoing_size < 64 * 1024 else 0
+        return readable | writable | (HUP if pipe["write_closed"] else 0) | (ERR if outgoing["read_closed"] else 0)
     if file["read"]:
-        return ((IN | RDNORM) if pipe["buffer"] else 0) | (HUP if pipe["write_closed"] else 0)
-    return ((OUT | WRNORM) if len(pipe["buffer"]) < 64 * 1024 else 0) | (ERR if pipe["read_closed"] else 0)
+        return ((IN | RDNORM) if buffered else 0) | (HUP if pipe["write_closed"] else 0)
+    size = pipe.get("queued", 0) if "packets" in pipe else len(pipe["buffer"])
+    return ((OUT | WRNORM) if size < 64 * 1024 else 0) | (ERR if pipe["read_closed"] else 0)
 
 
 def collect(android, file, output, count):

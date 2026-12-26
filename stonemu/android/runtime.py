@@ -9,6 +9,7 @@ import random
 import re
 import struct
 import zlib
+from collections import deque
 
 from ..errors import ArtifactError, ExecutionError, Unsupported
 from ..interfaces import SyscallHandler
@@ -1174,8 +1175,19 @@ class Android(SyscallHandler):
             if size == 0:
                 return 0
             pipe = record["pipe"]
-            data = bytes(pipe["buffer"][:size])
-            del pipe["buffer"][:len(data)]
+            if "packets" in pipe:
+                if not pipe["packets"]:
+                    if pipe["write_closed"]:
+                        return 0
+                    if record["flags"] & 0x800:
+                        return self.error(11)
+                    raise Unsupported("blocking pipe read would stall the single-thread harness")
+                packet = pipe["packets"].popleft()
+                pipe["queued"] -= len(packet)
+                data = packet[:size]
+            else:
+                data = bytes(pipe["buffer"][:size])
+                del pipe["buffer"][:len(data)]
             if data:
                 self.m.write(pointer, data)
                 return len(data)
@@ -1232,16 +1244,23 @@ class Android(SyscallHandler):
                 return self.error(89)
             return self.logcat.datagram(self.m.read(pointer, size))
         if "pipe" in record:
-            if record["read"]:
+            if record["read"] and not record.get("duplex"):
                 return self.error(9)
-            pipe = record["pipe"]
+            pipe = record.get("write_pipe", record["pipe"])
             if pipe["read_closed"]:
                 return self.error(32)  # EPIPE; signal delivery is not modeled.
-            if len(pipe["buffer"]) + size > 64 * 1024:
+            packet_queue = "packets" in pipe
+            queued = pipe.get("queued", 0) if packet_queue else len(pipe["buffer"])
+            if queued + size > 64 * 1024 or packet_queue and len(pipe["packets"]) >= 64:
                 if record["flags"] & 0x800:
                     return self.error(11)
                 raise Unsupported("blocking pipe write would stall the single-thread harness")
-            pipe["buffer"].extend(self.m.read(pointer, size))
+            data = self.m.read(pointer, size)
+            if packet_queue:
+                pipe["packets"].append(data)
+                pipe["queued"] += len(data)
+            else:
+                pipe["buffer"].extend(data)
             return size
         if record.get("directory"):
             return self.error(21)
@@ -1307,7 +1326,10 @@ class Android(SyscallHandler):
                     self.binder_domain.release_open_file(record)
             else:
                 record["poll_closed"] = True
-                if "pipe" in record:
+                if record.get("duplex"):
+                    record["pipe"]["read_closed"] = True
+                    record["write_pipe"]["write_closed"] = True
+                elif "pipe" in record:
                     record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
         return 0
 
@@ -2647,6 +2669,43 @@ class Android(SyscallHandler):
                 requested &= ~((1 << (9 - 1)) | (1 << (19 - 1)))
                 self.sigmask = self.sigmask | requested if how == 0 else self.sigmask & ~requested if how == 1 else requested
             m.substitute("signal-mask", how=how, delivery="not modeled")
+            return 0
+        if number == 208:  # setsockopt: private socket buffers retain their modeled defaults.
+            record = self.fds.get(args[0])
+            return 0 if record and record.get("socket") else -88
+        if number == 199:  # AArch64 socketpair: BitTube's private in-process transport.
+            domain, stype, protocol, output = args[:4]
+            base_type = stype & 15
+            if domain != 1 or base_type != 5 or protocol != 0:
+                return -97
+            if not m.contains(output, 8, 2):
+                return -14
+            first = self.next_fd
+            while first in self.fds:
+                first += 1
+            second = first + 1
+            while second in self.fds:
+                second += 1
+            if second >= 1 << 20:
+                return -24
+            self.next_fd = second + 1
+            forward = {"buffer": bytearray(), "packets": deque(), "queued": 0,
+                       "read_closed": False, "write_closed": False}
+            reverse = {"buffer": bytearray(), "packets": deque(), "queued": 0,
+                       "read_closed": False, "write_closed": False}
+            file = {"content": b"", "mtime": self.now // 10**9, "mode": 0o140600}
+            nonblocking = 0x800 if stype & 0x800 else 0
+            common = {"socket": True, "domain": domain, "type": base_type, "protocol": protocol,
+                      "file": file, "position": 0, "eof": False, "error": 0, "duplex": True}
+            self.fds[first] = {**common, "flags": nonblocking, "read": True,
+                               "pipe": forward, "write_pipe": reverse}
+            self.fds[second] = {**common, "flags": nonblocking | 1, "read": True,
+                                "pipe": reverse, "write_pipe": forward}
+            for fd in (first, second):
+                self.fd_flags[fd] = int(bool(stype & 0x80000))
+            m.write(output, struct.pack("<ii", first, second))
+            m.substitute("socketpair-modeled", domain=domain, first=first, second=second,
+                         transport="shared guest socket")
             return 0
         if number == 198:  # Only an in-memory destination is available to logd sockets.
             domain, stype, protocol = args[0] & 0xFFFFFFFF, args[1], args[2] & 0xFFFFFFFF

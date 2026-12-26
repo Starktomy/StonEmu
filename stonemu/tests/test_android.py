@@ -775,6 +775,35 @@ class AndroidTests(unittest.TestCase):
             with self.assertRaises(ArtifactError):
                 Android(Machine(), {"clock_step_ns": bad})
 
+    def test_socketpair_preserves_seqpacket_boundaries_and_bidirectionality(self):
+        m = Machine()
+        android = Android(m)
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        output = m.alloc(8)
+        self.assertEqual(raw(199, 1, 5, 0, output), 0)
+        first, second = struct.unpack("<ii", m.read(output, 8))
+        self.assertTrue(all(android.fds[fd].get("duplex") for fd in (first, second)))
+        self.assertEqual(raw(208, first, 1, 7, 0, 4), 0)
+
+        one = m.alloc(b"one")
+        two = m.alloc(b"two")
+        target = m.alloc(8)
+        self.assertEqual(raw(206, first, one, 3, 0, 0, 0), 3)
+        self.assertEqual(raw(206, first, two, 3, 0, 0, 0), 3)
+        self.assertEqual(raw(207, second, target, 8, 0, 0, 0), 3)
+        self.assertEqual(m.read(target, 3), b"one")
+        self.assertEqual(raw(207, second, target, 8, 0, 0, 0), 3)
+        self.assertEqual(m.read(target, 3), b"two")
+        self.assertEqual(raw(206, second, one, 3, 0, 0, 0), 3)
+        self.assertEqual(raw(207, first, target, 8, 0, 0, 0), 3)
+        self.assertEqual(m.read(target, 3), b"one")
+
     def test_offline_network_sendto_fails_deterministically(self):
         m = Machine()
         android = Android(m, {"allowed_socket_domains": [2], "offline_network": True})

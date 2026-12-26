@@ -156,7 +156,10 @@ class BinderDomain:
             return
         if "pipe" in record or "eventfd" in record:
             record["poll_closed"] = True
-            if "pipe" in record:
+            if record.get("duplex"):
+                record["pipe"]["read_closed"] = True
+                record["write_pipe"]["write_closed"] = True
+            elif "pipe" in record:
                 record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
         self.notify()
 
