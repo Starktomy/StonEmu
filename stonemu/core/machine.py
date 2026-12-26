@@ -1279,7 +1279,7 @@ class Machine:
         except Exception as error:
             self.stop(f"{type(error).__name__}: {error}")
 
-    def call(self, address, args=(), *, timeout=10, max_instructions=1_000_000, registers=None,
+    def call(self, address, args=(), *, timeout=10, max_instructions=100_000_000, registers=None,
              stack_pointer=None, event_budget=None):
         if self.scheduler and self.scheduler.suspended:
             raise ExecutionError("native task scheduler is suspended inside a guest epoll wait")

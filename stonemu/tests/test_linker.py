@@ -40,7 +40,9 @@ class DynamicLinkerTests(unittest.TestCase):
         for _ in range(2):
             handle = m.call(self.open, [self.name, 2])
             self.assertTrue(handle)
-            self.assertEqual(len(loader.images), 6)
+            self.assertEqual(len(loader.images), 8)
+            self.assertIn("libnetd_client.so", loader.images)
+            self.assertIn("libc++.so", loader.images)
             self.assertTrue(all(i.initialized for i in loader.images.values()))
             self.assertIsNotNone(loader.images["libc.so"].tls_offset)
             for symbol in ("pthread_create", "pthread_join", "pthread_detach"):
@@ -62,14 +64,15 @@ class DynamicLinkerTests(unittest.TestCase):
         self.assertEqual(list(loader.images), ["primary"])
         self.assertFalse(self.a.data_symbol_models)
         before = RuntimeCheckpoint(loader)
-        handle = m.call(self.open, [path, 2])
+        handle = m.call(self.open, [path, 2], timeout=120)
         self.assertTrue(handle)
         for name in ("libandroid.so", "libutils.so", "libactivitymanager_aidl.so"):
             self.assertTrue(loader.images[name].initialized)
-        self.assertEqual(len(self.a.data_symbol_models), 5)
-        self.assertEqual(sum(s["kind"] == "data-symbol-model" for s in m.substitutions), 5)
+        self.assertGreater(len(loader.images), 200)
+        self.assertEqual(len(self.a.data_symbol_models), 0)
+        self.assertEqual(sum(s["kind"] == "data-symbol-model" for s in m.substitutions), 0)
         self.assertEqual(m.call(self.sym, [handle, m.alloc(b"ALooper_prepare\0")]),
-                         self.a.resolve("ALooper_prepare"))
+                         loader.images["libandroid.so"].address("ALooper_prepare"))
         count = len(loader.initialization_reports)
         self.assertEqual(m.call(self.open, [path, 2]), handle)
         self.assertEqual(len(loader.initialization_reports), count)
@@ -77,13 +80,14 @@ class DynamicLinkerTests(unittest.TestCase):
         self.assertFalse(self.a.data_symbol_models)
         self.assertNotIn("libandroid.so", loader.images)
 
-    def test_cold_libandroid_respects_explicit_data_model_opt_out(self):
+    def test_native_libandroid_does_not_need_zero_filled_data_models(self):
         self.so.write_bytes(elf_image()[0])
         create(self.work, self.so)
-        m, android, _ = Workspace(self.work).build(environment={"data_symbol_models": {}})
-        with self.assertRaisesRegex(ExecutionError, "unresolved strong/data symbol"):
-            m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2])
+        m, android, loader = Workspace(self.work).build(environment={"data_symbol_models": {}})
+        self.assertTrue(m.call(android.resolve("dlopen"), [m.alloc(b"libandroid.so\0"), 2], timeout=120))
+        self.assertTrue(loader.images["libandroid.so"].initialized)
         self.assertFalse(android.data_symbol_models)
+        self.assertEqual(loader.resolve("ALooper_prepare")[1], "libandroid.so")
 
     def test_pthread_models_cover_libc_imports_and_can_be_disabled(self):
         names = ["pthread_create", "pthread_join", "pthread_detach"]
