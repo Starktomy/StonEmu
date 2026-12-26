@@ -131,7 +131,7 @@ def parse_application_package(j, work, android, definitions, service_definitions
                 parser_class, parser_class, "generateApplicationInfo",
                 "(Landroid/content/pm/PackageParser$Package;ILandroid/content/pm/pkg/FrameworkPackageUserState;I)"
                 "Landroid/content/pm/ApplicationInfo;",
-                packages[0], 0, state, 0, static=True)
+                packages[0], GET_META_DATA, state, 0, static=True)
             application = _retain(j, application, references)
             process = android.env["process_name"]
             j.text_fields(application_class, application, {
