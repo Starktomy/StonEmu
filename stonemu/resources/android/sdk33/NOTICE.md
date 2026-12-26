@@ -36,11 +36,11 @@ The previous platform profile is retained for workspaces that pin its digest.
 `manifest.json` records paths, byte sizes, SHA256 digests and ELF SONAMEs.
 Workspace creation verifies selected resources. Run `stonemu doctor` to check the entire bundle.
 
-The `art/` subtree is provisioned locally by `stonemu art-install` or
-`python -m stonemu.runtime.collect_art`. It contains a complete, hash-verified
-Android 13 export with its own manifest and guest paths under `rootfs/`.
-This preserves the build and APEX identities of the original runtime. Locally
-provisioned files can be included when building a wheel from this tree.
+The `art/` subtree is included in this repository. It contains a complete,
+hash-verified Android 13 export with its own manifest and guest paths under
+`rootfs/`. This preserves the build and APEX identities of the original
+runtime. `stonemu art-install` can verify and replace the bundle, and the
+included files are packaged when building a wheel from this tree.
 
 The IANA 2022a compiled time zone database is from
 [AOSP android-13.0.0_r1](https://android.googlesource.com/platform/system/timezone/+/android-13.0.0_r1/output_data/iana/tzdata).

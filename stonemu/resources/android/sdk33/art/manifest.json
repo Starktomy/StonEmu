@@ -1,0 +1,1927 @@
+{
+  "schema": 1,
+  "collected_utc": "2026-12-24T15:08:28.809414+00:00",
+  "properties": {
+    "ro.build.id": "TQ2B.230505.005.A1",
+    "ro.build.version.sdk": "33",
+    "ro.build.version.release": "13",
+    "ro.build.fingerprint": "qti/kalama_base/kalama:13/TQ2B.230505.005.A1/eng.work.20260708.183858:user/release-keys",
+    "ro.build.version.codename": "REL",
+    "ro.build.version.all_codenames": "REL",
+    "ro.build.version.known_codenames": "Base,Base11,Cupcake,Donut,Eclair,Eclair01,EclairMr1,Froyo,Gingerbread,GingerbreadMr1,Honeycomb,HoneycombMr1,HoneycombMr2,IceCreamSandwich,IceCreamSandwichMr1,JellyBean,JellyBeanMr1,JellyBeanMr2,Kitkat,KitkatWatch,Lollipop,LollipopMr1,M,N,NMr1,O,OMr1,P,Q,R,S,Sv2,Tiramisu",
+    "ro.build.version.incremental": "eng.work.20260708.183858",
+    "ro.build.version.release_or_codename": "13",
+    "ro.build.version.release_or_preview_display": "13",
+    "ro.build.version.preview_sdk": "0",
+    "ro.build.version.preview_sdk_fingerprint": "REL",
+    "ro.build.version.security_patch": "2023-05-05",
+    "ro.product.first_api_level": "33",
+    "ro.product.cpu.abi": "arm64-v8a",
+    "ro.product.cpu.abilist": "arm64-v8a,armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist32": "armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist64": "arm64-v8a",
+    "ro.zygote": "zygote64_32",
+    "ro.debuggable": "0",
+    "debug.atrace.tags.enableflags": "0",
+    "dalvik.vm.heapstartsize": "16m",
+    "dalvik.vm.heapgrowthlimit": "256m",
+    "dalvik.vm.heapsize": "512m",
+    "dalvik.vm.heaptargetutilization": "0.5",
+    "dalvik.vm.heapminfree": "8m",
+    "dalvik.vm.heapmaxfree": "32m"
+  },
+  "kernel": "5.15.180-2.3.0.l",
+  "pagesize": 4096,
+  "active_apex_versions": {
+    "com.android.adbd": "330400000",
+    "com.android.adservices": "330400000",
+    "com.android.appsearch": "330400000",
+    "com.android.art": "330400000",
+    "com.android.btservices": "339990000",
+    "com.android.cellbroadcast": "330400000",
+    "com.android.conscrypt": "330400000",
+    "com.android.extservices": "330400000",
+    "com.android.i18n": "1",
+    "com.android.ipsec": "330400000",
+    "com.android.media": "330400000",
+    "com.android.media.swcodec": "330400000",
+    "com.android.mediaprovider": "330400000",
+    "com.android.neuralnetworks": "330400000",
+    "com.android.ondevicepersonalization": "330400000",
+    "com.android.os.statsd": "330400000",
+    "com.android.permission": "330400000",
+    "com.android.resolv": "330400000",
+    "com.android.runtime": "1",
+    "com.android.scheduling": "330400000",
+    "com.android.sdkext": "330400000",
+    "com.android.tethering": "330400000",
+    "com.android.tzdata": "330400000",
+    "com.android.uwb": "330400000",
+    "com.android.vndk.v33": "1",
+    "com.android.wifi": "330400000"
+  },
+  "environment": {
+    "BOOTCLASSPATH": "/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.adservices/javalib/framework-adservices.jar:/apex/com.android.adservices/javalib/framework-sdksandbox.jar:/apex/com.android.appsearch/javalib/framework-appsearch.jar:/apex/com.android.btservices/javalib/framework-bluetooth.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar:/apex/com.android.media/javalib/updatable-media.jar:/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar:/apex/com.android.ondevicepersonalization/javalib/framework-ondevicepersonalization.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/apex/com.android.permission/javalib/framework-permission.jar:/apex/com.android.permission/javalib/framework-permission-s.jar:/apex/com.android.scheduling/javalib/framework-scheduling.jar:/apex/com.android.sdkext/javalib/framework-sdkextensions.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar:/apex/com.android.tethering/javalib/framework-connectivity-t.jar:/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.uwb/javalib/framework-uwb.jar:/apex/com.android.wifi/javalib/framework-wifi.jar",
+    "DEX2OATBOOTCLASSPATH": "/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/apex/com.android.i18n/javalib/core-icu4j.jar",
+    "ANDROID_ART_ROOT": "/apex/com.android.art",
+    "ANDROID_ROOT": "/system",
+    "ANDROID_I18N_ROOT": "/apex/com.android.i18n",
+    "ANDROID_TZDATA_ROOT": "/apex/com.android.tzdata"
+  },
+  "boot_classpath": [
+    "/apex/com.android.art/javalib/core-oj.jar",
+    "/apex/com.android.art/javalib/core-libart.jar",
+    "/apex/com.android.art/javalib/okhttp.jar",
+    "/apex/com.android.art/javalib/bouncycastle.jar",
+    "/apex/com.android.art/javalib/apache-xml.jar",
+    "/system/framework/framework.jar",
+    "/system/framework/framework-graphics.jar",
+    "/system/framework/ext.jar",
+    "/system/framework/telephony-common.jar",
+    "/system/framework/voip-common.jar",
+    "/system/framework/ims-common.jar",
+    "/apex/com.android.i18n/javalib/core-icu4j.jar",
+    "/apex/com.android.adservices/javalib/framework-adservices.jar",
+    "/apex/com.android.adservices/javalib/framework-sdksandbox.jar",
+    "/apex/com.android.appsearch/javalib/framework-appsearch.jar",
+    "/apex/com.android.btservices/javalib/framework-bluetooth.jar",
+    "/apex/com.android.conscrypt/javalib/conscrypt.jar",
+    "/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar",
+    "/apex/com.android.media/javalib/updatable-media.jar",
+    "/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar",
+    "/apex/com.android.ondevicepersonalization/javalib/framework-ondevicepersonalization.jar",
+    "/apex/com.android.os.statsd/javalib/framework-statsd.jar",
+    "/apex/com.android.permission/javalib/framework-permission.jar",
+    "/apex/com.android.permission/javalib/framework-permission-s.jar",
+    "/apex/com.android.scheduling/javalib/framework-scheduling.jar",
+    "/apex/com.android.sdkext/javalib/framework-sdkextensions.jar",
+    "/apex/com.android.tethering/javalib/framework-connectivity.jar",
+    "/apex/com.android.tethering/javalib/framework-connectivity-t.jar",
+    "/apex/com.android.tethering/javalib/framework-tethering.jar",
+    "/apex/com.android.uwb/javalib/framework-uwb.jar",
+    "/apex/com.android.wifi/javalib/framework-wifi.jar"
+  ],
+  "dex2oat_boot_classpath": [
+    "/apex/com.android.art/javalib/core-oj.jar",
+    "/apex/com.android.art/javalib/core-libart.jar",
+    "/apex/com.android.art/javalib/okhttp.jar",
+    "/apex/com.android.art/javalib/bouncycastle.jar",
+    "/apex/com.android.art/javalib/apache-xml.jar",
+    "/system/framework/framework.jar",
+    "/system/framework/framework-graphics.jar",
+    "/system/framework/ext.jar",
+    "/system/framework/telephony-common.jar",
+    "/system/framework/voip-common.jar",
+    "/system/framework/ims-common.jar",
+    "/apex/com.android.i18n/javalib/core-icu4j.jar"
+  ],
+  "symlinks": {
+    "/apex/com.android.art/lib64/libbacktrace.so": {
+      "target": "/system/lib64/libbacktrace.so",
+      "canonical": "/system/lib64/libbacktrace.so"
+    },
+    "/apex/com.android.art/lib64/libbase.so": {
+      "target": "/system/lib64/libbase.so",
+      "canonical": "/system/lib64/libbase.so"
+    },
+    "/apex/com.android.art/lib64/libc++.so": {
+      "target": "/system/lib64/libc++.so",
+      "canonical": "/system/lib64/libc++.so"
+    },
+    "/apex/com.android.art/lib64/libcrypto.so": {
+      "target": "/system/lib64/libcrypto.so",
+      "canonical": "/system/lib64/libcrypto.so"
+    },
+    "/apex/com.android.art/lib64/liblz4.so": {
+      "target": "/system/lib64/liblz4.so",
+      "canonical": "/system/lib64/liblz4.so"
+    },
+    "/apex/com.android.art/lib64/liblzma.so": {
+      "target": "/system/lib64/liblzma.so",
+      "canonical": "/system/lib64/liblzma.so"
+    },
+    "/apex/com.android.art/lib64/libunwindstack.so": {
+      "target": "/system/lib64/libunwindstack.so",
+      "canonical": "/system/lib64/libunwindstack.so"
+    },
+    "/apex/com.android.art/lib64/libziparchive.so": {
+      "target": "/system/lib64/libziparchive.so",
+      "canonical": "/system/lib64/libziparchive.so"
+    },
+    "/apex/com.android.conscrypt/lib64/libc++.so": {
+      "target": "/system/lib64/libc++.so",
+      "canonical": "/system/lib64/libc++.so"
+    },
+    "/apex/com.android.conscrypt/lib64/libcrypto.so": {
+      "target": "/system/lib64/libcrypto.so",
+      "canonical": "/system/lib64/libcrypto.so"
+    },
+    "/apex/com.android.conscrypt/lib64/libssl.so": {
+      "target": "/system/lib64/libssl.so",
+      "canonical": "/system/lib64/libssl.so"
+    },
+    "/apex/com.android.i18n/lib64/libbase.so": {
+      "target": "/system/lib64/libbase.so",
+      "canonical": "/system/lib64/libbase.so"
+    },
+    "/apex/com.android.i18n/lib64/libc++.so": {
+      "target": "/system/lib64/libc++.so",
+      "canonical": "/system/lib64/libc++.so"
+    },
+    "/system/framework/arm64/boot-core-icu4j.vdex": {
+      "target": "../boot-core-icu4j.vdex",
+      "canonical": "/system/framework/boot-core-icu4j.vdex"
+    },
+    "/system/framework/arm64/boot-ext.vdex": {
+      "target": "../boot-ext.vdex",
+      "canonical": "/system/framework/boot-ext.vdex"
+    },
+    "/system/framework/arm64/boot-framework-graphics.vdex": {
+      "target": "../boot-framework-graphics.vdex",
+      "canonical": "/system/framework/boot-framework-graphics.vdex"
+    },
+    "/system/framework/arm64/boot-framework.vdex": {
+      "target": "../boot-framework.vdex",
+      "canonical": "/system/framework/boot-framework.vdex"
+    },
+    "/system/framework/arm64/boot-ims-common.vdex": {
+      "target": "../boot-ims-common.vdex",
+      "canonical": "/system/framework/boot-ims-common.vdex"
+    },
+    "/system/framework/arm64/boot-telephony-common.vdex": {
+      "target": "../boot-telephony-common.vdex",
+      "canonical": "/system/framework/boot-telephony-common.vdex"
+    },
+    "/system/framework/arm64/boot-voip-common.vdex": {
+      "target": "../boot-voip-common.vdex",
+      "canonical": "/system/framework/boot-voip-common.vdex"
+    }
+  },
+  "rlimits": {
+    "3": [
+      8388608,
+      18446744073709551615
+    ],
+    "7": [
+      32768,
+      32768
+    ]
+  },
+  "files": [
+    {
+      "guest_path": "/apex/apex-info-list.xml",
+      "sha256": "f1cc42fab8178f065bfe0dbaa3623969e1c09edc167cf2ad46267053ecaa80d7",
+      "size": 7811
+    },
+    {
+      "guest_path": "/apex/com.android.adbd/lib64/libadbconnection_client.so",
+      "sha256": "3b09acae254aec321a83285d93b955602e685050ba5477bf3ea2b8ed611e9664",
+      "size": 224256
+    },
+    {
+      "guest_path": "/apex/com.android.adservices/javalib/framework-adservices.jar",
+      "sha256": "4b2fe907effd772be11622903223d54e7ee768152e401738358bb9e514c461de",
+      "size": 26233
+    },
+    {
+      "guest_path": "/apex/com.android.adservices/javalib/framework-sdksandbox.jar",
+      "sha256": "638152e3dcd3707ae10d3dfb9394b7b3ae95e99fa254bfc1729441b21dcbcc3b",
+      "size": 12261
+    },
+    {
+      "guest_path": "/apex/com.android.appsearch/javalib/framework-appsearch.jar",
+      "sha256": "235e64d4f0e97366a37070889d96f985e46c144b870e1c73ebc46f0172205695",
+      "size": 141953
+    },
+    {
+      "guest_path": "/apex/com.android.art/apex_manifest.pb",
+      "sha256": "9cd375645a13af45c1a24e445cde9c5c0f4c8cdab028f6c04b4fda976cd08114",
+      "size": 350
+    },
+    {
+      "guest_path": "/apex/com.android.art/bin/dalvikvm64",
+      "sha256": "ecfbf8680ce6d9dc51ea6dd24e4e9d3ec699f1479fbc39a7a97aac23814795eb",
+      "size": 11464
+    },
+    {
+      "guest_path": "/apex/com.android.art/javalib/apache-xml.jar",
+      "sha256": "e7f2c3bc0f927df54ea45cc8d4b20a318bded29448348ac713cb204d0ae8e9e2",
+      "size": 1230332
+    },
+    {
+      "guest_path": "/apex/com.android.art/javalib/bouncycastle.jar",
+      "sha256": "fd2a8594a8079248dc1c13b6bfb95e294a8549cfd271791836e9e8b0333e2733",
+      "size": 1477845
+    },
+    {
+      "guest_path": "/apex/com.android.art/javalib/core-libart.jar",
+      "sha256": "8d7cebe3ce878490af8bd5cf3f0468a19e97dcee4165b17ea3d85229e1ca0266",
+      "size": 563037
+    },
+    {
+      "guest_path": "/apex/com.android.art/javalib/core-oj.jar",
+      "sha256": "d1c7a931fbb8404d00a2e7bcb2c420c0017427e27c7bcddb423296dc69a2960d",
+      "size": 5290635
+    },
+    {
+      "guest_path": "/apex/com.android.art/javalib/okhttp.jar",
+      "sha256": "e9b5cac42c6a617bff2ae463800a4fcec10af3deb9e573091f29034cd22ba8e2",
+      "size": 406869
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/artd-aidl-ndk.so",
+      "sha256": "b0e483e02ec48acc29b2f20cd93bab1029f68faa4687cb59e3433399213c8277",
+      "size": 24952
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libadbconnection.so",
+      "sha256": "e3c1fa92022a3eeed73edbe27ae9ffabe148e4f9e8d6937e44d898ea89a8add4",
+      "size": 61640
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libandroidio.so",
+      "sha256": "b9b8a7c4f68eb6ea620d51913af75ee74530b5c29badce19ec9ca2dcf81280c9",
+      "size": 11160
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libart-compiler.so",
+      "sha256": "f055914679cf6004a46c5bec1e8e9ba70e74121112b550685831c787360cd5fc",
+      "size": 6455512
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libart-dexlayout.so",
+      "sha256": "12be83d80829cb233904716509e2c1d7f63660e0f56331486aebd9e242dc9645",
+      "size": 307864
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libart-disassembler.so",
+      "sha256": "a00a67fc560f5830c5765558b25a4b86704c70524bfa1173d934130d1d3e572f",
+      "size": 1139032
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libart.so",
+      "sha256": "abfe86991e92b8a0bc5721f665c1805a637353df9e6b62348a05a6cc3c949f46",
+      "size": 10155840
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libartbase.so",
+      "sha256": "ff03c67bd28aa7e005b17f5f886f0f7b190f34c71ec552bdbadf3b22c6f2faf7",
+      "size": 362736
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libartpalette.so",
+      "sha256": "2083d3c8c1e3f294c34b832c4aa6eccd41fece2101a3e1a8d11603c7f1c4dae4",
+      "size": 15000
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libartservice.so",
+      "sha256": "e69075d57478f8b24f15f1b2f8312ccec37e8f36744f03e8456d750474572243",
+      "size": 10600
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libarttools.so",
+      "sha256": "5e7c8ed358170142bae663bca1e098ec28b6140a5d4792ee857fbb9450c2b44b",
+      "size": 10600
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libbacktrace.so",
+      "sha256": "c08dabd532ae74a6df4341f40acdee30962369be6522d4fa62f1c8140059576a",
+      "size": 167984
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libbase.so",
+      "sha256": "8802a79d9d4ea05326e3d766a984b8f4c146ba0005ab2e0b03de99fe176584a7",
+      "size": 255352
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libc++.so",
+      "sha256": "1f5be66cc40e90278421d34be611d97734bf7708fab23dbeb4fdf1c27663ca7b",
+      "size": 720976
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libcrypto.so",
+      "sha256": "cf4624bfefee301dcbbb69f8b10f791419711d3f94b2c025ac52777664a863e6",
+      "size": 1294656
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libdexfile.so",
+      "sha256": "f66d0dfff9dee7fae347e04f0d01d41fb31d20c01b630e5010668b0fae549c88",
+      "size": 355328
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libdt_fd_forward.so",
+      "sha256": "3f0a67c1086cfb4c5e7f3cdddc8dffc13fe9396cc7a5b91cdbf3be3fbc6dc59c",
+      "size": 41136
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libdt_socket.so",
+      "sha256": "40a5e5162f222d7131552ce259b6c7b90d310cd0120ba3e9d3edb18ff21d3c6e",
+      "size": 23984
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libexpat.so",
+      "sha256": "d97ba3981d5619af35e8c51e0c412202df36f8e733f822ae81e63d18d762d275",
+      "size": 155056
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libjavacore.so",
+      "sha256": "1d578b3c969397cce9ad0beabd2e58524c57de5f8697aad0e74db6f984e186ae",
+      "size": 257440
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libjdwp.so",
+      "sha256": "c3c630dbb1fb3c77e51b1f5626abef1ba0bea327646bac80caab799155c25330",
+      "size": 296400
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/liblz4.so",
+      "sha256": "193deb4eff7fcec3d7603730b855333698caf8acd7b8379f5f136ea03d7eb04f",
+      "size": 154544
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/liblzma.so",
+      "sha256": "a0da2639b5bfb1055321b7687c11b0dd793b6123b872b693d4e05e96d2c9e7c2",
+      "size": 164576
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libnativebridge.so",
+      "sha256": "aaaa4bae531452642666d2adc8499857fcb99a5c97a2cca9c1e853e148135ed1",
+      "size": 19136
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libnativehelper.so",
+      "sha256": "14d55ffbdb0f39db9a423476cda9cef8757d9eaa73b3418c7a57606e39124269",
+      "size": 27312
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libnativeloader.so",
+      "sha256": "4d7b8c790e07b76925d04bfec0f04ef4ce35fa603b631024afde623876406b56",
+      "size": 152472
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libnpt.so",
+      "sha256": "6aa641d4db17b604de50f5f73a79136cdd220046479502acb450787f81e86db6",
+      "size": 11008
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libopenjdk.so",
+      "sha256": "af5975be3367a26fd26cafc1519e6220c846353e2cac98a0799094b881baffce",
+      "size": 237856
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libopenjdkjvm.so",
+      "sha256": "9f2275113a6933c7de45865a29b4d3a9d60f58934ea054788fee5c3770d39c19",
+      "size": 36608
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libopenjdkjvmti.so",
+      "sha256": "cb554c383275bbc13419cedf0159272bfcbb687fbdd6447af70f1e19b50e70d2",
+      "size": 973320
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libperfetto_hprof.so",
+      "sha256": "b117aeb3e26ac6e7efc4c06f3c01b30bf67fb8eaf72475c2da6df9c483021713",
+      "size": 561232
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libprofile.so",
+      "sha256": "4fcceb1d495c7a892c9c407c4e979b36361eeb05f7abf5c2f0e6c86cfd681215",
+      "size": 186296
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libsigchain.so",
+      "sha256": "6033a8f2dd9f1c54b1a8122afb0c99fa280b8bf0b2bea2d4ce17675fb846e35d",
+      "size": 27712
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libunwindstack.so",
+      "sha256": "7008100e9dcee021ab540514e3105b396ad053a82ede8c972838b34dade64221",
+      "size": 594464
+    },
+    {
+      "guest_path": "/apex/com.android.art/lib64/libziparchive.so",
+      "sha256": "a78e07d8f39c180e32d142f4e03fd6a04c4e9f9dbcc14875348056425805a91c",
+      "size": 83944
+    },
+    {
+      "guest_path": "/apex/com.android.btservices/javalib/framework-bluetooth.jar",
+      "sha256": "bbf1d45bb8b8a60151827fcffeb58ff69c31303dbe0c11fde1c8bb164e5179a1",
+      "size": 958117
+    },
+    {
+      "guest_path": "/apex/com.android.conscrypt/apex_manifest.pb",
+      "sha256": "4957e3b555bd88840fb63aac57a3120fefceaa8ba583dc21c6bba486de41156c",
+      "size": 103
+    },
+    {
+      "guest_path": "/apex/com.android.conscrypt/javalib/conscrypt.jar",
+      "sha256": "addc946b508989f19698ac5491bb4c94dff599293cddcde66661437e47f5e94e",
+      "size": 464421
+    },
+    {
+      "guest_path": "/apex/com.android.conscrypt/lib64/libc++.so",
+      "sha256": "1f5be66cc40e90278421d34be611d97734bf7708fab23dbeb4fdf1c27663ca7b",
+      "size": 720976
+    },
+    {
+      "guest_path": "/apex/com.android.conscrypt/lib64/libcrypto.so",
+      "sha256": "cf4624bfefee301dcbbb69f8b10f791419711d3f94b2c025ac52777664a863e6",
+      "size": 1294656
+    },
+    {
+      "guest_path": "/apex/com.android.conscrypt/lib64/libjavacrypto.so",
+      "sha256": "9e3380efd588021984cc1fc6a95770f0985ca51c519e440ccb24974283efed99",
+      "size": 320128
+    },
+    {
+      "guest_path": "/apex/com.android.conscrypt/lib64/libssl.so",
+      "sha256": "756ab17c3616d9bb0286867c346cde6662c1a696563deaafeaa79eccd282c5ea",
+      "size": 397552
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/apex_manifest.pb",
+      "sha256": "b3f750cc2e929d6a665f734411052cce2b035780d2e8539fb0df5d7b681cbf58",
+      "size": 151
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/etc/icu/icudt70l.dat",
+      "sha256": "be6077b2871815df25d225a8e246402ff00bcc65c6cb0e71530b4d3ab6c09d91",
+      "size": 26511360
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/javalib/core-icu4j.jar",
+      "sha256": "d3527b1eb2f6152b251a357f7fdef7cf4c2f132a1e9ce58cc89b49d82c4fa29c",
+      "size": 2851772
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libandroidicu.so",
+      "sha256": "3fff4eef909072c2d10862b671eefff3857d2f776bcf12496042d731d10558e1",
+      "size": 28040
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libbase.so",
+      "sha256": "8802a79d9d4ea05326e3d766a984b8f4c146ba0005ab2e0b03de99fe176584a7",
+      "size": 255352
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libc++.so",
+      "sha256": "1f5be66cc40e90278421d34be611d97734bf7708fab23dbeb4fdf1c27663ca7b",
+      "size": 720976
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libicu.so",
+      "sha256": "f76434d4f621d30d7632c83a0b20b93aa8df7fa8680ebb24d3c68ad03a5d96aa",
+      "size": 66352
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libicu_jni.so",
+      "sha256": "a930fe04f557e0f782969567cb789151fcf514f5573ef3a8856aea60f7b139f0",
+      "size": 81808
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libicui18n.so",
+      "sha256": "d105393e09bc410e351d11cfe150f4105bf0c26605783bdbc790e00d9c888373",
+      "size": 2843808
+    },
+    {
+      "guest_path": "/apex/com.android.i18n/lib64/libicuuc.so",
+      "sha256": "650a7702b04f9ddc6465b7bd32256c3da77438578f2a271277d6f9acf73e1e64",
+      "size": 1951096
+    },
+    {
+      "guest_path": "/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar",
+      "sha256": "8cda9f1cbf2af2ad36bdd6e77d41aae5eecff0ec3e04159d7f410acc19d4573c",
+      "size": 680641
+    },
+    {
+      "guest_path": "/apex/com.android.media/javalib/updatable-media.jar",
+      "sha256": "309323c09f744bb760b5d41bcb6e6935328ea9ca2432dc3858f3f04764543ded",
+      "size": 494793
+    },
+    {
+      "guest_path": "/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar",
+      "sha256": "6a59bb5ef56ef2addccb30e2ebc677d4b6328b4e9339ea293c5d890491eb49de",
+      "size": 75605
+    },
+    {
+      "guest_path": "/apex/com.android.ondevicepersonalization/javalib/framework-ondevicepersonalization.jar",
+      "sha256": "8cb28af9c5b08ad3c385216a766de8591648195c91032a61b1966c94885bb4ee",
+      "size": 9445
+    },
+    {
+      "guest_path": "/apex/com.android.os.statsd/javalib/framework-statsd.jar",
+      "sha256": "0bce3005bb34dcad4735ef13bfd72df9a12d6eafd97576270741c582c3964c90",
+      "size": 75241
+    },
+    {
+      "guest_path": "/apex/com.android.os.statsd/lib64/libstatssocket.so",
+      "sha256": "4ad9f2122812a6c9271361e26c4775466dbdb97b353d1b3462efe365a60255a9",
+      "size": 23856
+    },
+    {
+      "guest_path": "/apex/com.android.permission/javalib/framework-permission-s.jar",
+      "sha256": "a202e8be5267d1bae8bf18da7b9a13250021b2a662ea6c1d8a837ec3aadae17d",
+      "size": 177609
+    },
+    {
+      "guest_path": "/apex/com.android.permission/javalib/framework-permission.jar",
+      "sha256": "4b70e51671a446692780a63e7576ce4931456c2d920856df7c9323e137df1dea",
+      "size": 897
+    },
+    {
+      "guest_path": "/apex/com.android.runtime/apex_manifest.pb",
+      "sha256": "5cd36c6ec4280cbc51b9b6dec4841bd10e5c76266c28fed2e9b9ad3a0432e7f8",
+      "size": 49
+    },
+    {
+      "guest_path": "/apex/com.android.runtime/bin/linker64",
+      "sha256": "ed1fbdd2a017d11dd820cc22985f221ce12becfb9e3c5eaa764201dcd6b91bc4",
+      "size": 1812752
+    },
+    {
+      "guest_path": "/apex/com.android.runtime/lib64/bionic/libc.so",
+      "sha256": "551d916a4f38136a4e356b1012301be9e814336d48518aa7a655c001832e68a0",
+      "size": 1057216
+    },
+    {
+      "guest_path": "/apex/com.android.runtime/lib64/bionic/libdl.so",
+      "sha256": "5d94ec871da219cacd29fc90a26d9f774f36d5410c7b3b0ec8a9c0d892805679",
+      "size": 13808
+    },
+    {
+      "guest_path": "/apex/com.android.runtime/lib64/bionic/libdl_android.so",
+      "sha256": "f2ccb5e0647bfaed665238fa9b3c48591aad63d9880d0d8f165a8210262e7d9c",
+      "size": 10024
+    },
+    {
+      "guest_path": "/apex/com.android.runtime/lib64/bionic/libm.so",
+      "sha256": "aeb1ffb01b7f35e05f9d2aee945882415acd68014c367354d39858b3e146c614",
+      "size": 229368
+    },
+    {
+      "guest_path": "/apex/com.android.scheduling/javalib/framework-scheduling.jar",
+      "sha256": "315ba0354ba31478f4dd94dfb7abdbbe77dfb8ca37730e75042c95173f4ca267",
+      "size": 12569
+    },
+    {
+      "guest_path": "/apex/com.android.sdkext/javalib/framework-sdkextensions.jar",
+      "sha256": "9529b797e03826bf7773c572e80a235d35a15a81ef32583d4e2d9ada55aa404b",
+      "size": 6349
+    },
+    {
+      "guest_path": "/apex/com.android.tethering/javalib/framework-connectivity-t.jar",
+      "sha256": "40561ccccb7e0e6ed5fbbfe174cb9fd574ccafee9831a5cc915c65c3bc80f040",
+      "size": 380667
+    },
+    {
+      "guest_path": "/apex/com.android.tethering/javalib/framework-connectivity.jar",
+      "sha256": "f9321048f9c0e7e5906c94fbeb38668918cbb5313cd0728ec5ed7228f8414f7c",
+      "size": 497687
+    },
+    {
+      "guest_path": "/apex/com.android.tethering/javalib/framework-tethering.jar",
+      "sha256": "22e5a6e163230b924b386b83636407c21cad6e89dd4736c1995e5ef6aa853b11",
+      "size": 65313
+    },
+    {
+      "guest_path": "/apex/com.android.tzdata/apex_manifest.pb",
+      "sha256": "d74cf145878d8d6f1a1d92a053c392bae468f80c21cfdccc2f0e49811bf81670",
+      "size": 26
+    },
+    {
+      "guest_path": "/apex/com.android.tzdata/etc/icu/icu_tzdata.dat",
+      "sha256": "bf27f2ac92bc24aac6d7be1e7e35596d3ed92a2bfd88aaefa992539f3dcb56a3",
+      "size": 240720
+    },
+    {
+      "guest_path": "/apex/com.android.tzdata/etc/tz/telephonylookup.xml",
+      "sha256": "c4f513434536ad23132bf22945e187317cfb2c47a9dd767e2f809357f6a7ca9a",
+      "size": 248
+    },
+    {
+      "guest_path": "/apex/com.android.tzdata/etc/tz/tz_version",
+      "sha256": "aaab9ab74eca63b8d917370e4e01750155b4a395c40fe9363e26ec45dcd05bf9",
+      "size": 17
+    },
+    {
+      "guest_path": "/apex/com.android.tzdata/etc/tz/tzdata",
+      "sha256": "e59a68844f61767bf36d8ddadf9286f1f73306ed8db0eff1253968ebbd45854c",
+      "size": 481827
+    },
+    {
+      "guest_path": "/apex/com.android.tzdata/etc/tz/tzlookup.xml",
+      "sha256": "a4b15a17e51fe40cff9be5802c282891f7ae1ef1bd226e05246e4348d05d44e3",
+      "size": 36976
+    },
+    {
+      "guest_path": "/apex/com.android.uwb/javalib/framework-uwb.jar",
+      "sha256": "708d6d8f65918bbff9f9554e641c6d795aa5c7af7e2cdd97dfcd2013d9fc96c5",
+      "size": 100913
+    },
+    {
+      "guest_path": "/apex/com.android.wifi/javalib/framework-wifi.jar",
+      "sha256": "7db0cc6e6351f349bba2dff5216af1579101d22a6a1fedb0e197fd2f97b8d9aa",
+      "size": 1004565
+    },
+    {
+      "guest_path": "/linkerconfig/ld.config.txt",
+      "sha256": "6dd73184a6d27073239323438bb4819d60569deb0ad0f757a64e5a7fe51466a5",
+      "size": 184350
+    },
+    {
+      "guest_path": "/system/etc/public.libraries.txt",
+      "sha256": "f94e5fe464be40ba410a3a7914d186bca3be604b853aa91dde942ff4f0d59f80",
+      "size": 500
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-apache-xml.art",
+      "sha256": "11f811857aa6add8d31d418d1a46645f2e1761992f173c590387c778fd9f1889",
+      "size": 8192
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-apache-xml.oat",
+      "sha256": "8d54ba088bf29db2dbd95cc3b788bb32a5b7e78d531939cd9a9ea863b7612638",
+      "size": 21424
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-apache-xml.vdex",
+      "sha256": "25788d6c8d7a78e9fb22656ca8b1112b4337cb0bd8f3714d1fa7c123a2cba909",
+      "size": 18380
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-bouncycastle.art",
+      "sha256": "3078fe98c75b2d9ec6ab3e78657a5649a407e01c2bb7757d595796cb53c55cbf",
+      "size": 86016
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-bouncycastle.oat",
+      "sha256": "b2c1c86cc9d183a9786dcd8a4b089fa8849073e678e12c8065b7a49f01bd64a3",
+      "size": 116720
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-bouncycastle.vdex",
+      "sha256": "53beef2e7a785719f8e851dbe74e22ed8d4e264d3d64584ab00df32ed69c8be6",
+      "size": 32924
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-core-icu4j.art",
+      "sha256": "1e61f8e17a4c8c3c7725dc02ae29bee6264fb15e48ea5cd2b326ad0a442db332",
+      "size": 475136
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-core-icu4j.oat",
+      "sha256": "8080a743334a72a5306b4e3fc93324f83c3f4ba3e9f4babdba415d5c2bdc2c1c",
+      "size": 912800
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-core-icu4j.vdex",
+      "sha256": "300f2f356b2b9159441bb91b1c7bfd867c826de2e70b6ad3099a697db84af9d8",
+      "size": 33788
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-core-libart.art",
+      "sha256": "6123a7eccbb22857d87fcbf62bc85dd5abd7bc759f002f29101c89f263289052",
+      "size": 90112
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-core-libart.oat",
+      "sha256": "3a960ce5a8c9565e07faecd0c7030cf1674e4e0f2de560387004e6746107f76a",
+      "size": 318024
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-core-libart.vdex",
+      "sha256": "7422f0fef489c391577fb9afb0a316c53ec3dc7e043dd0248314f175714e33d1",
+      "size": 8216
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-ext.art",
+      "sha256": "5f7f6b4ef212f084ac93bb779bdf886af56e3c465e7be6afbd06c3b07cd58b00",
+      "size": 45056
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-ext.oat",
+      "sha256": "74a9b8ab5bc21fa174501ab752d87e3b87ff45129cfdc7c4876fc619dc8d56f3",
+      "size": 104080
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-ext.vdex",
+      "sha256": "a15b530b9aa9c9d6b1f24e61b57134fbf69bf0a6981ef28ae646a661456ff7aa",
+      "size": 2100
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-framework-graphics.art",
+      "sha256": "2deb88be4def1de991011ac52ebebea050913365098c25fb83bf7f702c91ac06",
+      "size": 8192
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-framework-graphics.oat",
+      "sha256": "794d72614d296d9d8dd9fc6e0518abcdac07bd33997d8fc10b896f33c73c210a",
+      "size": 25896
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-framework-graphics.vdex",
+      "sha256": "efde3ef7459cb6d08b2fb8a070037da5319e297df55fe34fc434bed6af0862e5",
+      "size": 124
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-framework.art",
+      "sha256": "d2737c4d6476f55c6db775aaada6008bf66a07ddaa493de4cbebb6b386ca771e",
+      "size": 3727360
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-framework.oat",
+      "sha256": "efc190fce3667c4c586839c02fe531f531cf057eea6d26667176eb26a997a722",
+      "size": 7278544
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-framework.vdex",
+      "sha256": "3c8e849b0a7616ab75797457e36cb802ed7c7cf53ae2994f1f0ece81cdc6d0c1",
+      "size": 514820
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-ims-common.art",
+      "sha256": "6b7e0e3902747f1158cce25ca3cd4f96b2b2f117c04c8d33ec398bd0171b3f0c",
+      "size": 77824
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-ims-common.oat",
+      "sha256": "08df0208751e7811ec424197b6b654074c6eef434edb84d421a4a0cfa4f7ca6c",
+      "size": 17328
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-ims-common.vdex",
+      "sha256": "379db03b09ed28d3a515ba1b32a3bfd382815efb79e3165c9e9f6ff69d86f0dc",
+      "size": 6880
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-okhttp.art",
+      "sha256": "4ac74e1757a9326693ff1f1543d8de1d2719823f7275284563c00969a43bba66",
+      "size": 61440
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-okhttp.oat",
+      "sha256": "ec4c8ec38b36751bae7480c6008eac3e063f550d03d7bc5e8ed4b4025877355c",
+      "size": 239160
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-okhttp.vdex",
+      "sha256": "11eedef5777c03145dd61e9c1143301d51297f922b19a0da48e9c511fbc06274",
+      "size": 5168
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-telephony-common.art",
+      "sha256": "bc2cbf7b89fa3e587af515dd104d1828adba69fd7f10c3aa7a24237030d8e118",
+      "size": 401408
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-telephony-common.oat",
+      "sha256": "0630506bc24032c7bc4e3e941c7c296b89260ae0d88d1b3d6a9e9454c80dcfd6",
+      "size": 33712
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-telephony-common.vdex",
+      "sha256": "8f4dc8a7b6f1d6959827be465fef46cc83d5c989e8edb199190738785a97a1ee",
+      "size": 51692
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-voip-common.art",
+      "sha256": "3a7865e606848a4eafe7568ea913d47bf246774c9e83f1a4428af2cc1f4ff5a0",
+      "size": 155648
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-voip-common.oat",
+      "sha256": "77835020dabb5d62bf1c04e8f3c2ab20a44ac2513c19e388ca6465bfdf623f60",
+      "size": 25896
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot-voip-common.vdex",
+      "sha256": "c21aee3a5d50865fd5bb3afdd796ed58d05f3d99813bf86026724d923ced6203",
+      "size": 17884
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot.art",
+      "sha256": "b65037076956a33a0ad6b88f106b31819e27e9402cd950a5af8f1b752ab70e5e",
+      "size": 815104
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot.oat",
+      "sha256": "cfbd4b23d18c9b46d8a89319fcd8f9587a84d6969493763b7b400fb144ab22de",
+      "size": 2596576
+    },
+    {
+      "guest_path": "/system/framework/arm64/boot.vdex",
+      "sha256": "7efcbf3a94a7eb5d6e03edfdcf0d755ab5a23338d1b9c1bd0c9b3c98b025257a",
+      "size": 75520
+    },
+    {
+      "guest_path": "/system/framework/ext.jar",
+      "sha256": "e027276037946a234e1ccd97a0737621c59400043558413bf7efe413f29f8e47",
+      "size": 2338493
+    },
+    {
+      "guest_path": "/system/framework/framework-graphics.jar",
+      "sha256": "83451e99b9e835fdc2213a3994525e70c4f87ae6617d0cb55328ba7dead03e79",
+      "size": 3817
+    },
+    {
+      "guest_path": "/system/framework/framework-res.apk",
+      "sha256": "3ee732fa49a5a94d21f926d0a347059922ec67fe6ce656bd9dd64df53dbf1415",
+      "size": 32503904
+    },
+    {
+      "guest_path": "/system/framework/framework.jar",
+      "sha256": "bdc52d63bad7433ad7f4da52f90301468325eade671b4694962f1cf24b868619",
+      "size": 37332400
+    },
+    {
+      "guest_path": "/system/framework/ims-common.jar",
+      "sha256": "c8551d3d0fd1c798b8c754e603ac9a0686e23a387482b870a9d673e5fe02e1c9",
+      "size": 590593
+    },
+    {
+      "guest_path": "/system/framework/telephony-common.jar",
+      "sha256": "aaa9c1f816314e5578fb07a1d12e6afa7ae208923157f63c2367ae43a6e8963b",
+      "size": 4003760
+    },
+    {
+      "guest_path": "/system/framework/voip-common.jar",
+      "sha256": "5670516f8a24e0813532c8b244cc72d4f8488e9a613fe4b3d46c4799989f8c7d",
+      "size": 823617
+    },
+    {
+      "guest_path": "/system/lib64/aaudio-aidl-cpp.so",
+      "sha256": "e263080b2c074044de131c491e49965b280f060528a54aa691223ae5c1fce0c9",
+      "size": 77736
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.camera.common@1.0.so",
+      "sha256": "2923c74a7227804a2490f121d82fb977bb2a3db348d113605b1ad80b62385148",
+      "size": 10616
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.camera.device@3.2.so",
+      "sha256": "905fe97849d3ca810498dc4845f69b36d4c80814f3036e7cc8ac77b66f5cdcb1",
+      "size": 204752
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.cas.native@1.0.so",
+      "sha256": "6670fb042673909622f4af9f468c4b14dba02e0ff86b3b3c3b42f869db1ef475",
+      "size": 88832
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.cas@1.0.so",
+      "sha256": "19c1d3e21631cd122e5be5e4302a1f0592495e881f6640a395bd96ef18c3e739",
+      "size": 234960
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.common-V2-ndk.so",
+      "sha256": "9d336fb1a3fabbea951e7e78f844b604b8774e908d96403340cd41ea92048eca",
+      "size": 15184
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.configstore-utils.so",
+      "sha256": "036982cea0b9d2b1e3fc3781e1c9d79f7a39af46575c640fdf714450120ed94e",
+      "size": 11088
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.configstore@1.0.so",
+      "sha256": "0f5463a896704b133c24c734d0f7a82fa172ea15413eb748af0c9448efef26e0",
+      "size": 120768
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.configstore@1.1.so",
+      "sha256": "1ed4e46bb76b396361a77aa841204f7d6e3b645a15f0bdfac025467166a525d6",
+      "size": 98440
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.drm-V1-ndk.so",
+      "sha256": "12dba3f898745d4b00b1dc6fa47e7428a0419c8408757cd16f47504a23cc50ca",
+      "size": 187664
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.drm@1.0.so",
+      "sha256": "1848dec2001c03746ceeab945d5d649ac516ceb7f2a2cb3f5fa63f8e436a926f",
+      "size": 373112
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.drm@1.1.so",
+      "sha256": "c16a2f85f628924f843b2509cf1ea146de3241699cf1853d0c0d1a7ab7b3dcae",
+      "size": 247488
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.drm@1.2.so",
+      "sha256": "8a6ef86642b8c0519012ca890ce48a341716495cdadab89426cb9b217393c326",
+      "size": 383080
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.drm@1.3.so",
+      "sha256": "73838259e44724c1063f3d45f7a6eb6504f7dac9e9651ab9a7f756181129d6ef",
+      "size": 145944
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.drm@1.4.so",
+      "sha256": "1955586d79f94d736634a08e2392a29640851167109197fe634344e6c865f15a",
+      "size": 338288
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.allocator-V1-ndk.so",
+      "sha256": "7c9e8a33ae7bf40f609b93f8aaee4319e134e3afa0226f3232ecbecb38145e37",
+      "size": 41976
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.allocator@2.0.so",
+      "sha256": "92c3cee9af286b5ed85d275427ded9c05f72a63b6d15068e2f7c4219f584491d",
+      "size": 84184
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.allocator@3.0.so",
+      "sha256": "ce7e1c8fa9c78a0cfe4bb06cddc1d70a36ba3284b0a6552f1dc1938a0b379330",
+      "size": 84216
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.allocator@4.0.so",
+      "sha256": "9a21dbfb12fcb870cc605169e2d71b4f42f7b64f2bc08b0c4239d39395e236e9",
+      "size": 75600
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.bufferqueue@1.0.so",
+      "sha256": "fe976beb44e06af0b06590c5ca910f19b96d801e5cc04b468e4d3b5a722bd83c",
+      "size": 206576
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.bufferqueue@2.0.so",
+      "sha256": "64230314556f21891d6235d117b963dbd865119ef66c2dadb7214fc93e0ff719",
+      "size": 184336
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.common-V3-ndk.so",
+      "sha256": "1518688b7094c858035ff98bdfee4a80db76f3c3d61639a178127b045dfe7b96",
+      "size": 27832
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.common@1.0.so",
+      "sha256": "1622052ae247d15bb5d7a74d2775480accdad81bd7cb28cbfbefc5a3b3110c44",
+      "size": 10576
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.common@1.1.so",
+      "sha256": "97d8bd76b45fdbfb95aa476ab723bed5f19901c470564b7eb71f2cdafc12306f",
+      "size": 10592
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.common@1.2.so",
+      "sha256": "78c87362aae802df91500766fc11054c00ee0da1206cdc1f20c5734ed0077c95",
+      "size": 10624
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.composer3-V1-ndk.so",
+      "sha256": "2009c043277e154aa2a0f361cf577f34c96f597d3e1d041bcd54a6f34f01d752",
+      "size": 200440
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.mapper@2.0.so",
+      "sha256": "da29e064dd352c1e9626df64ec097e29b8f3c4016ba6b54929ecffd0ddc725c5",
+      "size": 92960
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.mapper@2.1.so",
+      "sha256": "3f6a80935604b56ff1a310a38fe14a1d3596e80b219f4caa157ba70ffc742c79",
+      "size": 93792
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.mapper@3.0.so",
+      "sha256": "f83e361f067dbcfeb97fdd40d7b57fa379ddd79610c46342ca60609a599537ee",
+      "size": 98080
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.graphics.mapper@4.0.so",
+      "sha256": "6ca61af50f9d101d328318cc9b2a3a23f4a587fd56ebd65d63ebd1d06df2adab",
+      "size": 129176
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.media.bufferpool@2.0.so",
+      "sha256": "b55f7321e748c1de7e87c09854ee87edb0c63b6ed9051bf60658490cab3c2433",
+      "size": 202272
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.media.c2@1.0.so",
+      "sha256": "8b4bd0e2dc9963ec5432c6c3abfd05994b74fd11ffbde67496306c3c9e18e3e4",
+      "size": 535344
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.media.c2@1.1.so",
+      "sha256": "dfa41b540e47e6ae2aedb340a71d769533fa3fbdc1f10a6a9f980950c171d677",
+      "size": 180720
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.media.c2@1.2.so",
+      "sha256": "353800c17dda9ea4f24f228522d974a389b81a5a7ae821c51ce916eec733ca22",
+      "size": 190480
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.media.omx@1.0.so",
+      "sha256": "e183b329a7ebbf9857dbbabfe694c8588fee99c6f9071e79a9053a3da8e42c12",
+      "size": 405568
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.media@1.0.so",
+      "sha256": "a897db6c858a51a3ccc5628529ab2d9687c0ebcb267f1d0c81e8922eb1a337d3",
+      "size": 10608
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.memtrack-V1-ndk.so",
+      "sha256": "45384830eb0c2680838db9d7e08e99b62bf31dc111d43cb2cfa548b97c68a22d",
+      "size": 41864
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.memtrack@1.0.so",
+      "sha256": "14d1987a7d1499f8d8e03996ff21e69b59dccd410913c50ce4dc6a5a7de0df6e",
+      "size": 75512
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.power-V3-cpp.so",
+      "sha256": "554412965294dc51431e2995df466fb950668b6045458bfe5b990aa95f455ed7",
+      "size": 56384
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.power@1.0.so",
+      "sha256": "89a6aab3708bf7352988252c322d734cf30c442e989d692008f4809abeebf005",
+      "size": 83992
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.power@1.1.so",
+      "sha256": "625032dc89d027a316530e3038515ca0d57f58c8dbc68677db9864eed4621218",
+      "size": 89080
+    },
+    {
+      "guest_path": "/system/lib64/android.hardware.renderscript@1.0.so",
+      "sha256": "16b7d6e18f751e9f5bba62560e18c02d5481fb7ea1e1c62619ab421850fc059f",
+      "size": 314944
+    },
+    {
+      "guest_path": "/system/lib64/android.hidl.allocator@1.0.so",
+      "sha256": "ec15fb5e8d7de7a67a137737991aa71631e90e9026927f158a0a38344f36f49e",
+      "size": 80040
+    },
+    {
+      "guest_path": "/system/lib64/android.hidl.memory.token@1.0.so",
+      "sha256": "8f96002af13c553286c42950ce96b80afa58d0932e5cc3ae6f513e62bd41c9b2",
+      "size": 75368
+    },
+    {
+      "guest_path": "/system/lib64/android.hidl.memory@1.0.so",
+      "sha256": "8d106349dd66d117fbddc015e3da5be1f78ed1faa594265ae37aa84ea04b6658",
+      "size": 125144
+    },
+    {
+      "guest_path": "/system/lib64/android.hidl.safe_union@1.0.so",
+      "sha256": "5a29c32a1eb0ca19830d872b85aa3bf9982d81b68e58358110e1e0a078a2c4d6",
+      "size": 10576
+    },
+    {
+      "guest_path": "/system/lib64/android.hidl.token@1.0-utils.so",
+      "sha256": "49c3a450e76bac3044aadb5f696d1a56a3e5ac491cd2459d3c194fe518735b6e",
+      "size": 15952
+    },
+    {
+      "guest_path": "/system/lib64/android.hidl.token@1.0.so",
+      "sha256": "4275ca6229ed60f548beed23a6b5a0350d69cc5ecf577513a34979349c932c23",
+      "size": 83824
+    },
+    {
+      "guest_path": "/system/lib64/android.media.audio.common.types-V1-cpp.so",
+      "sha256": "ae3e5faa8178b3351edcb441996ead5c0a17ff36ffbbb1e8c8c1ece7c51b5fd0",
+      "size": 55024
+    },
+    {
+      "guest_path": "/system/lib64/android.system.suspend-V1-ndk.so",
+      "sha256": "e0e8fc5539c063b13b4754efda9816d3025fef39885e8c1b7f448c0e8149adb4",
+      "size": 42392
+    },
+    {
+      "guest_path": "/system/lib64/audioclient-types-aidl-cpp.so",
+      "sha256": "7a5278d83e7ef8d1cda41433b83a261f00133bd2bd57491b2480eb5011bbf009",
+      "size": 51112
+    },
+    {
+      "guest_path": "/system/lib64/audioflinger-aidl-cpp.so",
+      "sha256": "cd9521fefdbf85272c2a0844c1e43e2e76fc8fb8d69459a46c45ead62be77634",
+      "size": 279896
+    },
+    {
+      "guest_path": "/system/lib64/audiopolicy-aidl-cpp.so",
+      "sha256": "276e0a7d74e0df6b4ba0bd183c2bcc89719c740106f0cc5d7fddaa4125c2e69d",
+      "size": 261376
+    },
+    {
+      "guest_path": "/system/lib64/audiopolicy-types-aidl-cpp.so",
+      "sha256": "b67288c1de09156cd81d2d52e9977a6cfe0e728fff8802ba49f0f940a031ca54",
+      "size": 33032
+    },
+    {
+      "guest_path": "/system/lib64/av-types-aidl-cpp.so",
+      "sha256": "0503afc6d8cd3197dbb4487c82d31f8e6af4d34f22cb94684f01f7f788f530db",
+      "size": 19608
+    },
+    {
+      "guest_path": "/system/lib64/capture_state_listener-aidl-cpp.so",
+      "sha256": "472e0237c92c32639a54d850735c0cb407189bfa21c27368f4d786fa6aec95cd",
+      "size": 35736
+    },
+    {
+      "guest_path": "/system/lib64/effect-aidl-cpp.so",
+      "sha256": "afd4f657f37e08ea36f212713eaf55762c92eee944e48b9e47a76ea65561757f",
+      "size": 60280
+    },
+    {
+      "guest_path": "/system/lib64/framework-permission-aidl-cpp.so",
+      "sha256": "e49b2956ba4ac1b15ce5f40b362835399d5288e77c81c1f84483a2d30900dcd6",
+      "size": 39968
+    },
+    {
+      "guest_path": "/system/lib64/heapprofd_client_api.so",
+      "sha256": "56b2be0c721af24daf20afe65733e0af809441105fd32a5a4fef15115ad69c2a",
+      "size": 54016
+    },
+    {
+      "guest_path": "/system/lib64/ld-android.so",
+      "sha256": "67bab4d008b430fade4e01f6d997cf517d3621388e23abedcd9269d85a43022a",
+      "size": 9496
+    },
+    {
+      "guest_path": "/system/lib64/lib-platform-compat-native-api.so",
+      "sha256": "f5c56667b468d6ba152a2867e6acd5b37945112f6274ce8a1ede035146c89eac",
+      "size": 31576
+    },
+    {
+      "guest_path": "/system/lib64/libEGL.so",
+      "sha256": "eecc040678aff6eef7aae6e2337d89b988208107b9b520235aecfa4022ef0f61",
+      "size": 207600
+    },
+    {
+      "guest_path": "/system/lib64/libETC1.so",
+      "sha256": "e3bda148e1b92fb4e745a3c3bf27936b5232722416e915e58a50c3e222457bfc",
+      "size": 14848
+    },
+    {
+      "guest_path": "/system/lib64/libGLESv1_CM.so",
+      "sha256": "bce48ad1f2d443b164ec64a5860781da8a90c016730a805331c69d8163d0f5ec",
+      "size": 44152
+    },
+    {
+      "guest_path": "/system/lib64/libGLESv2.so",
+      "sha256": "45ae91b4cca7fbe246a98f8ea2d29ceb59922dc40b1048bfb8142d36436c68e4",
+      "size": 109520
+    },
+    {
+      "guest_path": "/system/lib64/libGLESv3.so",
+      "sha256": "002334c1fa0e614d8eae538726ca7b797b8a1acc26fb7b123f1907c319699e23",
+      "size": 109520
+    },
+    {
+      "guest_path": "/system/lib64/libOpenMAXAL.so",
+      "sha256": "1e6d3935a560dfd7f93ecf65bd5e8f37678100f43a32a9020e1cb4b46930006b",
+      "size": 15248
+    },
+    {
+      "guest_path": "/system/lib64/libOpenSLES.so",
+      "sha256": "8952de8b1ff65f82c7121e1f1bfb80b07ba1945f48c452ab9eff4726b097d608",
+      "size": 15344
+    },
+    {
+      "guest_path": "/system/lib64/libRS.so",
+      "sha256": "580eadf0799ff7b381c2354e9b356bfe06c7326c423cdc81265164c00b8996bc",
+      "size": 72888
+    },
+    {
+      "guest_path": "/system/lib64/libRScpp.so",
+      "sha256": "309fa261d3ffc6e20bc6e1f3e82b931cbfe1720325dd7b66f5b29b824b9a9a54",
+      "size": 283928
+    },
+    {
+      "guest_path": "/system/lib64/libSurfaceFlingerProp.so",
+      "sha256": "48b51b122150fff50be6feca26febaefdb92f83d4eace10d9dabecfa17cf4665",
+      "size": 84040
+    },
+    {
+      "guest_path": "/system/lib64/libaaudio.so",
+      "sha256": "b17ed3b0ca4ffb633ad41e39cb66749328369fb28c89432f0233a5e444814b4b",
+      "size": 36784
+    },
+    {
+      "guest_path": "/system/lib64/libaaudio_internal.so",
+      "sha256": "e6bb0273f104c7c9f3f1d2b3ab6c35208c157958e48cdcc3cf62e0b3a0a97b15",
+      "size": 399264
+    },
+    {
+      "guest_path": "/system/lib64/libactivitymanager_aidl.so",
+      "sha256": "d2a0b3079d60f4710d2143cf2df29469ad1c1132029343d5ccbbdda646f2eab1",
+      "size": 41800
+    },
+    {
+      "guest_path": "/system/lib64/libamidi.so",
+      "sha256": "8e9c4b5b6050aa47c894f1a31f3845b40c87f59742624abc92bc10968b1a8881",
+      "size": 39064
+    },
+    {
+      "guest_path": "/system/lib64/libandroid.so",
+      "sha256": "9739faf8d8d8bf1890e416c12568df81b97ed4d5f68147e9dac9e6539a433ba7",
+      "size": 186368
+    },
+    {
+      "guest_path": "/system/lib64/libandroid_net.so",
+      "sha256": "b2d20393f78411a67f0f299193ba006716954a4719b9158c92c88856e4f58eff",
+      "size": 10640
+    },
+    {
+      "guest_path": "/system/lib64/libandroid_runtime.so",
+      "sha256": "c24c4c96756ff5f137341dd2cc1380a1f6a49fe0daca936a414f9c63ee859f67",
+      "size": 2344056
+    },
+    {
+      "guest_path": "/system/lib64/libandroid_runtime_lazy.so",
+      "sha256": "92f2bb37833d1899ff6aaa3ad4ae6376f82d285442392499fb215ba63f42219e",
+      "size": 10808
+    },
+    {
+      "guest_path": "/system/lib64/libandroidfw.so",
+      "sha256": "713bc127f8e25b0302ee712d718cb81ccd414fcabe12bd95da24a20cdba100a6",
+      "size": 558816
+    },
+    {
+      "guest_path": "/system/lib64/libappfuse.so",
+      "sha256": "e939ecb6707bbe7ec91cfe2fce0742cf5ae24fff929f13d7ed2d33ac75dde7f2",
+      "size": 53424
+    },
+    {
+      "guest_path": "/system/lib64/libartpalette-system.so",
+      "sha256": "1079d484bb8bfadd4ca3e9418047180157f68e591d071a277ac2fc0e0d134e9d",
+      "size": 41800
+    },
+    {
+      "guest_path": "/system/lib64/libaudioclient.so",
+      "sha256": "d3bf47166a36979f66ec63945f34181a191c9a62722bd9f1f2eff70ee5e33260",
+      "size": 922792
+    },
+    {
+      "guest_path": "/system/lib64/libaudioclient_aidl_conversion.so",
+      "sha256": "80c3fefe958aadf5e453849fd2a212106345ee23ed6fe958b7f81ae1a6000c8d",
+      "size": 274000
+    },
+    {
+      "guest_path": "/system/lib64/libaudiofoundation.so",
+      "sha256": "af99ab0e07ad0f3a380d911347dd20b47bd4e5648e8b6f874a984d9201f12f92",
+      "size": 261064
+    },
+    {
+      "guest_path": "/system/lib64/libaudiomanager.so",
+      "sha256": "338c52a2e4dc503a6726da4089dbf850f5b8112ee0fa757a6578d3495a26d653",
+      "size": 25768
+    },
+    {
+      "guest_path": "/system/lib64/libaudiopolicy.so",
+      "sha256": "04353029fd4b003b774df44c8a01d7b6ae7e3217b229ab93388138ba034bb0ca",
+      "size": 95880
+    },
+    {
+      "guest_path": "/system/lib64/libaudioutils.so",
+      "sha256": "c26cd865a3cb3487822a7728ed7d6f641935279802c7a947426c9a901cc1fbd3",
+      "size": 149520
+    },
+    {
+      "guest_path": "/system/lib64/libbattery.so",
+      "sha256": "2add766a06df707646a8fa0580d6a5422305e3ce20ee164893dbd817881fcafb",
+      "size": 20080
+    },
+    {
+      "guest_path": "/system/lib64/libbinder.so",
+      "sha256": "901b39539680b8d5dae81327b0a73f61941d88ee93805236d5205eaf1d1d8153",
+      "size": 786640
+    },
+    {
+      "guest_path": "/system/lib64/libbinder_ndk.so",
+      "sha256": "2448a94273de67e6608212ee108fdca10e43c38f7e3b2f8fc5dac4e1fe1e838e",
+      "size": 94488
+    },
+    {
+      "guest_path": "/system/lib64/libbpf_bcc.so",
+      "sha256": "74e34b17c742a075e2c7f7ec5adbe7484ff8fd6585108018efe53a345e2e9d78",
+      "size": 47832
+    },
+    {
+      "guest_path": "/system/lib64/libbpf_minimal.so",
+      "sha256": "b537b5499559fb385ac37e8ebb04a7965477f7a468b6859f5fbcbfca538c95b2",
+      "size": 52648
+    },
+    {
+      "guest_path": "/system/lib64/libbufferhub.so",
+      "sha256": "6a284fea12055bebe49200c6835d9f18942d08ee281391a442219734965c96ba",
+      "size": 63264
+    },
+    {
+      "guest_path": "/system/lib64/libbufferhubqueue.so",
+      "sha256": "964ce5e3ad642d215c9e78d097da178d3f9e09d586c0f363a9cd568df14b95be",
+      "size": 114168
+    },
+    {
+      "guest_path": "/system/lib64/libcamera2ndk.so",
+      "sha256": "a3f3b2a210ebc7dfbb55a2d6c2ad4dd3b16417cbbc22b2ae1912bd41f9869dd3",
+      "size": 277648
+    },
+    {
+      "guest_path": "/system/lib64/libcamera_client.so",
+      "sha256": "f63d4a3e7f6956e76ec2e39849cc5047bfc0a5af70d912203154b779a96c8aae",
+      "size": 563200
+    },
+    {
+      "guest_path": "/system/lib64/libcamera_metadata.so",
+      "sha256": "9238c12b210accbc0408046439d94b856cdc5ca92bc3114e705425e5a6669267",
+      "size": 53704
+    },
+    {
+      "guest_path": "/system/lib64/libcgrouprc.so",
+      "sha256": "6b67bea29de2fb1f3d616e71b18a0071d0c0d3776b0a7d829681adf071ca3b99",
+      "size": 15608
+    },
+    {
+      "guest_path": "/system/lib64/libcodec2.so",
+      "sha256": "27fa5fb2d153be11687be5c7e577ce3ed42dd7212d6691b768772db907c2e23e",
+      "size": 10512
+    },
+    {
+      "guest_path": "/system/lib64/libcodec2_client.so",
+      "sha256": "019ed1ecff2f37e5fd654fabf90804ad2c585c29ce72242d35d009dd6064c4cc",
+      "size": 186720
+    },
+    {
+      "guest_path": "/system/lib64/libcodec2_hidl_client@1.0.so",
+      "sha256": "e727fde0596e8e8a0779c10b9c0df19e1bc5ef1a7ce2f216c0d6517e9e03bc94",
+      "size": 109304
+    },
+    {
+      "guest_path": "/system/lib64/libcodec2_hidl_client@1.1.so",
+      "sha256": "6b8f9b10ed999d71145c049dd8522b4725f5f9ddcf6e2ad9e2e60633d75f5bbd",
+      "size": 14856
+    },
+    {
+      "guest_path": "/system/lib64/libcodec2_hidl_client@1.2.so",
+      "sha256": "d41b8b84005d82d6d0f617cb5d9aad4b9e81780f9428855b840d833c739d4dd2",
+      "size": 14888
+    },
+    {
+      "guest_path": "/system/lib64/libcodec2_vndk.so",
+      "sha256": "189f21b87f0815a1bc96ef5b25f4c1eefae63ad3e38c92b7f6b6e0b7bb71b7d3",
+      "size": 718208
+    },
+    {
+      "guest_path": "/system/lib64/libcutils.so",
+      "sha256": "255ddea748e6e7ce6d11bdde5baf3a2513e0581b26c8dc3ef303e34228a19a17",
+      "size": 91296
+    },
+    {
+      "guest_path": "/system/lib64/libdataloader.so",
+      "sha256": "0f6540bd621f003e7e47a178ed2954d505d23b15a18321ac1818b1f3389eddc4",
+      "size": 74944
+    },
+    {
+      "guest_path": "/system/lib64/libdatasource.so",
+      "sha256": "3096f0dbe2acfaedb6fbf5ba2c153d76084e9b67b0da5d8b87cf845cad58b1c4",
+      "size": 82424
+    },
+    {
+      "guest_path": "/system/lib64/libdebuggerd_client.so",
+      "sha256": "1fad7c4ac8acccb5a97d3914c02863b12011f53dabb876c1db4aad6017bb26d8",
+      "size": 46024
+    },
+    {
+      "guest_path": "/system/lib64/libdmabufheap.so",
+      "sha256": "35b593529098ca31788dcb02abf1eb809e4ba201ae0db49d3d6b51d73f7a71e6",
+      "size": 87496
+    },
+    {
+      "guest_path": "/system/lib64/libdng_sdk.so",
+      "sha256": "b76e04dfe92b66d0b94749f4d94e70f28b19942d2c9cae49ae3271df97ddd802",
+      "size": 805192
+    },
+    {
+      "guest_path": "/system/lib64/libfmq.so",
+      "sha256": "0f4aee8f02f64418e6ef07d04fb720b21fddf4cdb1c42f39a21f35141ed57d4c",
+      "size": 15544
+    },
+    {
+      "guest_path": "/system/lib64/libft2.so",
+      "sha256": "9752a8efdb83025ddbbee42c1fa116365933c4aaa5935a00c0b24c42d524818d",
+      "size": 628264
+    },
+    {
+      "guest_path": "/system/lib64/libgralloctypes.so",
+      "sha256": "23f289194ee910337c307a9a33dff84216e0cbeb448602e1b4267047ccc7a7ca",
+      "size": 77904
+    },
+    {
+      "guest_path": "/system/lib64/libgraphicsenv.so",
+      "sha256": "45e98b7f8d6849c82f18633f788110ef7e0ad9758dfbc4d20eeaa995e674c2de",
+      "size": 57160
+    },
+    {
+      "guest_path": "/system/lib64/libgui.so",
+      "sha256": "a614299e8a2d24bdfa266d310af5bd918280e0283340b5f95c8b953705fbc929",
+      "size": 1374296
+    },
+    {
+      "guest_path": "/system/lib64/libhardware.so",
+      "sha256": "2a8b2bdb8d287a1d14c0d4effc04767840b34dbbd8a2f8418afce969990a9d75",
+      "size": 10848
+    },
+    {
+      "guest_path": "/system/lib64/libhardware_legacy.so",
+      "sha256": "41c8aa8f70c81ccebe6d3a4840addb97b4ad546d3b9405607a75c309669f64de",
+      "size": 28544
+    },
+    {
+      "guest_path": "/system/lib64/libharfbuzz_ng.so",
+      "sha256": "5dbb424ab2f959309acedd58518fb8d86b76207d1aa58e3a210f293887e9e73d",
+      "size": 1341808
+    },
+    {
+      "guest_path": "/system/lib64/libheif.so",
+      "sha256": "360d2953cac7e56799e8cc8711d62d4a5243fd768bddd617a1a51c0daf9647a3",
+      "size": 43368
+    },
+    {
+      "guest_path": "/system/lib64/libhidl-gen-utils.so",
+      "sha256": "8e6b4e610f85b962a3290fffc2d66f5b90a13b7946fad1ff82a965175c2c7904",
+      "size": 57368
+    },
+    {
+      "guest_path": "/system/lib64/libhidlallocatorutils.so",
+      "sha256": "7dcba9077a9351fd3b1be8e286b2e1cff4ba42cdec8ff64c2cf863a8acc1fc0a",
+      "size": 10712
+    },
+    {
+      "guest_path": "/system/lib64/libhidlbase.so",
+      "sha256": "7f9bb2c5123fc3856a66568ab4c4b6d563c2a325b2daa54624c9de776f3aac8f",
+      "size": 694472
+    },
+    {
+      "guest_path": "/system/lib64/libhidlmemory.so",
+      "sha256": "b5f45587fc1fd43b3c9b5fde85aaf9b32f63b9d57345492337b6311fa6892379",
+      "size": 25104
+    },
+    {
+      "guest_path": "/system/lib64/libhwui.so",
+      "sha256": "d339da20c49964024664503b59f0af566cf8e87947d114c405293fd2f79b4428",
+      "size": 8899544
+    },
+    {
+      "guest_path": "/system/lib64/libimg_utils.so",
+      "sha256": "d7b4cf064311c56036942a6fed3f6aba897e314d7d7dd9239666600533b1f7aa",
+      "size": 118256
+    },
+    {
+      "guest_path": "/system/lib64/libincfs.so",
+      "sha256": "8fd4db29f5dbbc4a8f942e7f167ba35a4bb91959782717067306d607127ec46b",
+      "size": 183456
+    },
+    {
+      "guest_path": "/system/lib64/libinput.so",
+      "sha256": "5b18ae692acc43dc8ae01bef2f6fe1e853acdb25823ea1ffb42d8f1061d8cfc3",
+      "size": 412272
+    },
+    {
+      "guest_path": "/system/lib64/libion.so",
+      "sha256": "b99110786df2bfe984ff3e62cbefee1fc8266a6adbe049a0781cfb9587e173f7",
+      "size": 14840
+    },
+    {
+      "guest_path": "/system/lib64/libjnigraphics.so",
+      "sha256": "6d731c2675217d8843d65c56615136cd23da622defd3703dc33be5a29d16b32c",
+      "size": 24288
+    },
+    {
+      "guest_path": "/system/lib64/libjpeg.so",
+      "sha256": "3f5b58d1e9ef31c22a30243b201b2309ca4c0d3bcaef5c9c1561ed6cc41c317d",
+      "size": 380640
+    },
+    {
+      "guest_path": "/system/lib64/liblog.so",
+      "sha256": "0b74a7a60ff75e3117613127af699c260b76d1a49d8df69af25d711d44964ed6",
+      "size": 66496
+    },
+    {
+      "guest_path": "/system/lib64/libmci.so",
+      "sha256": "89328a78bf24b542851804b1875b49fdbf428c4a26e36b3a37b1adc174475793",
+      "size": 48592
+    },
+    {
+      "guest_path": "/system/lib64/libmedia.so",
+      "sha256": "66d60d457a1b5d5317c87c4406f4f82a4b401e68f86ea6e4295d5590233c51ef",
+      "size": 664648
+    },
+    {
+      "guest_path": "/system/lib64/libmedia_codeclist.so",
+      "sha256": "08deae9c2d32cb26c8be2b9d0f0d41d8901c118fa7a39e7c5cf7f41c341388c5",
+      "size": 62392
+    },
+    {
+      "guest_path": "/system/lib64/libmedia_helper.so",
+      "sha256": "6bbd5c9532107449afcde57f208ec54ed689346ba3bbbb08c2cf28302c2a4e69",
+      "size": 126376
+    },
+    {
+      "guest_path": "/system/lib64/libmedia_jni_utils.so",
+      "sha256": "7b99ea8e2e57b23bfbbce10c961e2b6683a36ad080c9aa061e7c92f818afafbb",
+      "size": 19240
+    },
+    {
+      "guest_path": "/system/lib64/libmedia_omx.so",
+      "sha256": "d05723687e94e61d413b17ce1af504ea2754ff25cc62f50782c226f0970f6928",
+      "size": 196224
+    },
+    {
+      "guest_path": "/system/lib64/libmedia_omx_client.so",
+      "sha256": "1567b926a9e9dcb6e8fec7e003364d6c9de73897c0d570269b2f74f491ba4449",
+      "size": 24648
+    },
+    {
+      "guest_path": "/system/lib64/libmediadrm.so",
+      "sha256": "3267296461c7e78fd169207a81c59173a960dfb57b6cf7eaa49275dca92a9cae",
+      "size": 382024
+    },
+    {
+      "guest_path": "/system/lib64/libmediadrmmetrics_lite.so",
+      "sha256": "0243ef98966eb30c5c332ad4566d3cbae2507d87418bf4b4fc5e8863b8d11974",
+      "size": 119352
+    },
+    {
+      "guest_path": "/system/lib64/libmediametrics.so",
+      "sha256": "f06fde09d5d1929f47f54c705f82923999f3705d3ae8240ade9c86861b91ae66",
+      "size": 73328
+    },
+    {
+      "guest_path": "/system/lib64/libmediandk.so",
+      "sha256": "e76a52acc64e55607358217d94134668d953490c6b12821c7fcd2aa3a08cedc8",
+      "size": 233336
+    },
+    {
+      "guest_path": "/system/lib64/libmediandk_utils.so",
+      "sha256": "dea1d8448c32d6dcb27d635f3e5fdcd04ea540047799369db967cbdf0815bdd1",
+      "size": 14744
+    },
+    {
+      "guest_path": "/system/lib64/libmediautils.so",
+      "sha256": "e915ae36b44ebe53cc3f151cd78df620cc0a628adea0be3751055733c81ae5cc",
+      "size": 387288
+    },
+    {
+      "guest_path": "/system/lib64/libmeminfo.so",
+      "sha256": "e5f1e0d782a54ff2891974773fdeaec50fbfcf1f1066c0e19a2a3096b4060eef",
+      "size": 97224
+    },
+    {
+      "guest_path": "/system/lib64/libmemtrack.so",
+      "sha256": "6e180f26f3d418cd479d45e4d8b81c5087d6b4e2d4ae51d088abe42635695229",
+      "size": 19776
+    },
+    {
+      "guest_path": "/system/lib64/libmemunreachable.so",
+      "sha256": "034b45c637a49e169bd8dc7237c4338c52f0ba7029e7b1255210388448c57e9a",
+      "size": 205864
+    },
+    {
+      "guest_path": "/system/lib64/libminikin.so",
+      "sha256": "d55fd6e373109a7bf34e89297283d0cf02dac672ea3c28f22b94a2243cb8c490",
+      "size": 223632
+    },
+    {
+      "guest_path": "/system/lib64/libnativebridge_lazy.so",
+      "sha256": "07632d9d071f0450edcede2506dda246aee0ca7d314f2bc7285df37b6debb8ea",
+      "size": 10744
+    },
+    {
+      "guest_path": "/system/lib64/libnativedisplay.so",
+      "sha256": "7929b2c3e81184225e33d391c06833dd3d9347f633e15cf2f1b65755f003793b",
+      "size": 81728
+    },
+    {
+      "guest_path": "/system/lib64/libnativeloader_lazy.so",
+      "sha256": "cd7c94c07c7070276b7a2fe2e00850e776010123c725ca240956e99d4f9f4237",
+      "size": 10744
+    },
+    {
+      "guest_path": "/system/lib64/libnativewindow.so",
+      "sha256": "8d05b022796ffe077978fee89a244c15f0f3062ef488b4cb5cb615febc6356b3",
+      "size": 31880
+    },
+    {
+      "guest_path": "/system/lib64/libnblog.so",
+      "sha256": "ff620f47c567b1bd3fb2057ade50a34e24b48a819a9ae92bc38e358c8bf198ae",
+      "size": 249208
+    },
+    {
+      "guest_path": "/system/lib64/libnetd_client.so",
+      "sha256": "36de64550f539fc73aa9d43fb6ca448eef04ccd6dc0bfc9c4f33f62748dc45e3",
+      "size": 36768
+    },
+    {
+      "guest_path": "/system/lib64/libnetdutils.so",
+      "sha256": "5eddf597c70d3ce1179ecdc08972bacaafb6d66cc0f3358088771acf8b03b5d2",
+      "size": 98664
+    },
+    {
+      "guest_path": "/system/lib64/libpackagelistparser.so",
+      "sha256": "8232251be3090c4b48f8fb1c8de2dc69160caf07df46dc324f0f8233d3868a44",
+      "size": 10728
+    },
+    {
+      "guest_path": "/system/lib64/libpcre2.so",
+      "sha256": "37c89e6ddef5a6ce5d0fb76c0dd51deafaa6455bbd502917ddaf5f287dc6b16e",
+      "size": 360584
+    },
+    {
+      "guest_path": "/system/lib64/libpdfium.so",
+      "sha256": "e1337cbed67ff3398bc5b4a4a2bdb6a01c340e02e5a57846f97a0b93a35b71c4",
+      "size": 3993336
+    },
+    {
+      "guest_path": "/system/lib64/libpdx_default_transport.so",
+      "sha256": "f5c34e698df9ac14a481df5389b73bc69576317dcbccf8e025e06f8c87477f1a",
+      "size": 159224
+    },
+    {
+      "guest_path": "/system/lib64/libpermission.so",
+      "sha256": "d932619875ad6ee19c0330e5ac9a536bde6c9ed410330d669ffa691e6090f49b",
+      "size": 72456
+    },
+    {
+      "guest_path": "/system/lib64/libpiex.so",
+      "sha256": "cbd1f675ab2e50895d1fcbdff92999b86980611b4d6a6fc4271266cbfe23d6ef",
+      "size": 108896
+    },
+    {
+      "guest_path": "/system/lib64/libpng.so",
+      "sha256": "71a2ccccd1142dd9f472811e34f97d7537e4dfcacee55ac4078667e4b9cb115f",
+      "size": 238896
+    },
+    {
+      "guest_path": "/system/lib64/libpowermanager.so",
+      "sha256": "3ce95e6f2b5ce7b3d8d3154698e6faad49ad732d0a804ab432a8ecf4621437af",
+      "size": 201016
+    },
+    {
+      "guest_path": "/system/lib64/libprocessgroup.so",
+      "sha256": "ff05d9ef649c2235b391872ae397f95052e252633c4b7606907fe656e260ba41",
+      "size": 355624
+    },
+    {
+      "guest_path": "/system/lib64/libprocinfo.so",
+      "sha256": "f14c15dbc8afdba803503729ececb2196d3946d55cb6c4f8ee01984e3a344fb6",
+      "size": 15232
+    },
+    {
+      "guest_path": "/system/lib64/libprotobuf-cpp-lite.so",
+      "sha256": "d54c1beff978c0c093ac2902861c0eae439c2e2acd624bf1026461c191e29d03",
+      "size": 498928
+    },
+    {
+      "guest_path": "/system/lib64/libselinux.so",
+      "sha256": "364b8dc54d4ae0549e12cb5f809c8fc6d85fdf41497fa0d0bae162a2fe147daf",
+      "size": 109344
+    },
+    {
+      "guest_path": "/system/lib64/libsensor.so",
+      "sha256": "3090272af25402addec2d47ee1fa011584ebc4f114c7843854a6e6c89e9af9da",
+      "size": 98800
+    },
+    {
+      "guest_path": "/system/lib64/libsfplugin_ccodec.so",
+      "sha256": "8ffb5aa73354abb62fad0b8713c525d4919e478ed6de6a661ff08d48b05d820e",
+      "size": 835880
+    },
+    {
+      "guest_path": "/system/lib64/libsfplugin_ccodec_utils.so",
+      "sha256": "f6a90372f8de903a9ad5220a8cd4cbc7f9e2146b94ffebed63c7deee8d1161bd",
+      "size": 341136
+    },
+    {
+      "guest_path": "/system/lib64/libshmemcompat.so",
+      "sha256": "d69912d04224458125f495697637c3d3dd9e935819d0a8e54e2cdce0a06da61f",
+      "size": 19448
+    },
+    {
+      "guest_path": "/system/lib64/libshmemutil.so",
+      "sha256": "85a0fd01773d6e3c42f747b63a205eb9ad4b88294fa0bcb417a39c1d6406f9e0",
+      "size": 14712
+    },
+    {
+      "guest_path": "/system/lib64/libspeexresampler.so",
+      "sha256": "c4b29f18ee4a43c3fb7408fd4f38d59a3205326c18494685904ce7d874bbe365",
+      "size": 19264
+    },
+    {
+      "guest_path": "/system/lib64/libsqlite.so",
+      "sha256": "67f20a077ad71634e07b71019ab439dd12b2bd64d541e32b4c6ae0497cc9c8aa",
+      "size": 1166360
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright.so",
+      "sha256": "1d25d202ab946572447d4f7f6a5e71cbe155f297dfd1e26136fb2f07862da407",
+      "size": 1899864
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_bufferpool@2.0.1.so",
+      "sha256": "38222fcbf17b7cd71a0a444f0a21b7c943308195274cfcbe055b6335c29c1810",
+      "size": 189024
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_bufferqueue_helper.so",
+      "sha256": "0d7e00f4e74dba6495816dbad28b4eb7ff8693f043fc5e35274893e4f53d05e6",
+      "size": 94032
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_codecbase.so",
+      "sha256": "fde3e0856de28c21f75c948d617ef8fc8577cfa42e63f2ff3e8cd13ea6857bc3",
+      "size": 41952
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_foundation.so",
+      "sha256": "28b75336b21a72866b36fe063040c9b336804a2934b4f8437df83bc8c6fb89bf",
+      "size": 232584
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_framecapture_utils.so",
+      "sha256": "a8bb6767cfc9811bebe7cef6d1ae30153defc2955f5aefb3f42bfd20cb393e6f",
+      "size": 199408
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_http_support.so",
+      "sha256": "ea79f47721ab3a4ab42b452df476e0b824ec368623340ce4aa187e56040ff156",
+      "size": 14976
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_omx.so",
+      "sha256": "0153c14b72e40c3ccf1c406a96a40dfb280a673ee0fbcbef0d2343540c0e554c",
+      "size": 321800
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_omx_utils.so",
+      "sha256": "193ed64e9e504b811b0d2aea1c765fa098b59e9fbb8422d072ceee24e1094dfd",
+      "size": 19632
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_surface_utils.so",
+      "sha256": "3b8a775ecaf150113b451bef1f337068fc62e8c5e644176629eb538317ba09d4",
+      "size": 23312
+    },
+    {
+      "guest_path": "/system/lib64/libstagefright_xmlparser.so",
+      "sha256": "4b5bd4e68f6944524c4f3c46e7a548e5745e0a60c2f109f3198abc7aa0fe6278",
+      "size": 100288
+    },
+    {
+      "guest_path": "/system/lib64/libstdc++.so",
+      "sha256": "b49b29417a721cebf99366b2bab6ea5bfc7064938bfcc2935b0d3542275cf99f",
+      "size": 19376
+    },
+    {
+      "guest_path": "/system/lib64/libsync.so",
+      "sha256": "1652276fd38a28ec615ff45764704e8cc856afdc13c8c0ab08edb9a6efcc1a78",
+      "size": 10720
+    },
+    {
+      "guest_path": "/system/lib64/libtimeinstate.so",
+      "sha256": "75d4fbb56b11e5d251454996c3e42c11969f8d2a10b6ad165dee0d5190f80932",
+      "size": 52936
+    },
+    {
+      "guest_path": "/system/lib64/libtinyxml2.so",
+      "sha256": "58f607d6d3c8abf3f16aa0749ae7cc24a7e5ca92e216f3ec6d6fbb2810dec23d",
+      "size": 117008
+    },
+    {
+      "guest_path": "/system/lib64/libtombstoned_client.so",
+      "sha256": "658e2ab2ae6225cd801a19aa7c35ab6e86fe239db3c8583d5bbb9164df7e1ab6",
+      "size": 32160
+    },
+    {
+      "guest_path": "/system/lib64/libui.so",
+      "sha256": "dab0012c40eaf5638d2f95b4ffcb5541b08adda3201112cb91c2550d24b921f3",
+      "size": 340824
+    },
+    {
+      "guest_path": "/system/lib64/libusbhost.so",
+      "sha256": "9ae0d80c8a26c1b5e08a7bace030d4058001bf7f9cec62c7bcece99ad54622dc",
+      "size": 23448
+    },
+    {
+      "guest_path": "/system/lib64/libutils.so",
+      "sha256": "dcfc339a4f0c03346c08c76e4c1221689745b864be56b037608a2f601d94c0a1",
+      "size": 116720
+    },
+    {
+      "guest_path": "/system/lib64/libutilscallstack.so",
+      "sha256": "68216e1f84f0fba2489c92d95fd93a57ce24fd8f1a7563fa41158f0c8b51d80b",
+      "size": 23640
+    },
+    {
+      "guest_path": "/system/lib64/libvintf.so",
+      "sha256": "971e8441968caacf30f0f812ec5ceba252a1e214241061fb88986579fa838837",
+      "size": 597952
+    },
+    {
+      "guest_path": "/system/lib64/libvndksupport.so",
+      "sha256": "bd946b72d49bb90aec23b0acc1023bdab2cc38c8307986d867bce19f442e1e9c",
+      "size": 10872
+    },
+    {
+      "guest_path": "/system/lib64/libvulkan.so",
+      "sha256": "141bda2fef966430e776ce857dca46c94f0e920da9bfb1be42da0da8102db146",
+      "size": 189456
+    },
+    {
+      "guest_path": "/system/lib64/libwebviewchromium_plat_support.so",
+      "sha256": "cb4db1ac8a04ca1c44f34c0875b40a2435b12e5c9bd9a9b9034d2a05121a40a3",
+      "size": 20384
+    },
+    {
+      "guest_path": "/system/lib64/libwilhelm.so",
+      "sha256": "658aa54801fa7d69c5c00158809d5b847db09c64865d0f8ce5dc90ae7bf91d65",
+      "size": 277968
+    },
+    {
+      "guest_path": "/system/lib64/libxml2.so",
+      "sha256": "31acf421b5c92eefbb766ba24260b82c30b97f0413bdbd958f874be0d5f76138",
+      "size": 1297952
+    },
+    {
+      "guest_path": "/system/lib64/libz.so",
+      "sha256": "725ff5091bfe0d2ef40e69e1c6fc6a6a7774c864c5c257e2b3c61c6b3a1a07f5",
+      "size": 102208
+    },
+    {
+      "guest_path": "/system/lib64/mediametricsservice-aidl-cpp.so",
+      "sha256": "f95ef4265ced80f21ccd49cff83f18b7ea592982acc4919eec839d92d83b6292",
+      "size": 35728
+    },
+    {
+      "guest_path": "/system/lib64/packagemanager_aidl-cpp.so",
+      "sha256": "912f3eb1fe65b0cddbe74a33e96ac594326920739b99c544d203606d3ce16ad8",
+      "size": 76536
+    },
+    {
+      "guest_path": "/system/lib64/server_configurable_flags.so",
+      "sha256": "0aad89ee8dd4d03ad55720953b22c1372a87aa842dbaa6464e823feb45617714",
+      "size": 19576
+    },
+    {
+      "guest_path": "/system/lib64/shared-file-region-aidl-cpp.so",
+      "sha256": "3a03783239ea67ea0b4faa490495d88f4a04bab14da47e796f9208266c456070",
+      "size": 15104
+    },
+    {
+      "guest_path": "/system/lib64/spatializer-aidl-cpp.so",
+      "sha256": "5a88d00379868bf80acc0bc1a372be701bf7baa8bc4176139da8c2e32393e6f5",
+      "size": 97776
+    }
+  ]
+}

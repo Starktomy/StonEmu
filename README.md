@@ -83,7 +83,7 @@ py -3.10 -m stonemu boot workspace/app --logcat --report workspace/app/boot.json
 ### 验证真实 ART
 
 从可通过 ADB 读取的 Android 13 ARM64 设备采集活动 ART APEX、启动类路径、启动镜像和递归依赖。
-默认 ART 资源位于 `stonemu/resources/android/sdk33/art/`，其中 `rootfs/` 保留设备的 `/apex`、`/system` 和 `/linkerconfig` 目录结构，`manifest.json` 固定完整运行环境的版本和哈希。普通 SO 工作区仍按需加载 SDK 的基础库。已有完整导出可通过 `art-install` 校验并安装。设备导出文件依照 SDK NOTICE 在本地管理，装有 ART 资源时可随 Python wheel 一起打包。
+默认 ART 资源随仓库保存在 `stonemu/resources/android/sdk33/art/`，其中 `rootfs/` 保留设备的 `/apex`、`/system` 和 `/linkerconfig` 目录结构，`manifest.json` 固定完整运行环境的版本和哈希。普通 SO 工作区仍按需加载 SDK 的基础库。克隆仓库后可直接运行 APK，`art-install` 用于校验并更新完整导出，相关内容依照 SDK NOTICE 随 Python wheel 一起打包。
 ADB 转发连接可用 `--shell-transfer` 通过 `adb exec-out` 复制文件，`--reuse` 会复用哈希匹配的旧导出文件。
 
 ```powershell
@@ -116,7 +116,7 @@ py -3.10 -m stonemu run example.apk --headless `
   --report reports/app-start.json --quiet
 ```
 
-`run` 从 SDK 内已安装的 ART 资源准备应用工作区。可通过 `--bundle` 选择其他完整导出。运行时创建 Framework 的 `ActivityThread`、`LoadedApk` 和 `ContextImpl`，执行 `Application.attachBaseContext`、当前进程中按 `initOrder` 排序的 Provider 以及 `Application.onCreate`，随后启动 Manifest 中的 Launcher Activity。
+`run` 从随仓库提供的 ART 资源准备应用工作区。可通过 `--bundle` 选择其他完整导出。运行时创建 Framework 的 `ActivityThread`、`LoadedApk` 和 `ContextImpl`，执行 `Application.attachBaseContext`、当前进程中按 `initOrder` 排序的 Provider 以及 `Application.onCreate`，随后启动 Manifest 中的 Launcher Activity。
 
 普通 APK 启动默认进入真实的 `android.os.Looper.loop()`。Framework 通过 `MessageQueue.nativePollOnce` 调用设备版 `libandroid_runtime.so` 与 `libutils.so`，客体通过 ARM64 系统调用使用虚拟 Linux 的 epoll、eventfd、futex 和线程调度。在全部可运行线程进入等待后，调度器推进客体单调时钟。`--loop-ms N` 配置主 Looper 的虚拟时间窗口，默认为 30000 毫秒。主 Looper 空闲或达到等待窗口上限时，报告记录 `epoll_idle` 或 `epoll_virtual_timeout`，并保留客体线程的等待状态。单次 native 调用仍受 `--timeout` 和 `--instructions` 限制。
 

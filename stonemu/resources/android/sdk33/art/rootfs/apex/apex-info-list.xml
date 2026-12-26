@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<apex-info-list>
+    <apex-info moduleName="com.android.adbd" modulePath="/system/apex/com.android.adbd" preinstalledModulePath="/system/apex/com.android.adbd" versionCode="330400000" versionName="330400000" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.adservices" modulePath="/system/apex/com.android.adservices" preinstalledModulePath="/system/apex/com.android.adservices" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.appsearch" modulePath="/system/apex/com.android.appsearch" preinstalledModulePath="/system/apex/com.android.appsearch" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.art" modulePath="/system/apex/com.android.art" preinstalledModulePath="/system/apex/com.android.art" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.btservices" modulePath="/system/apex/com.android.btservices" preinstalledModulePath="/system/apex/com.android.btservices" versionCode="339990000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.cellbroadcast" modulePath="/system/apex/com.android.cellbroadcast" preinstalledModulePath="/system/apex/com.android.cellbroadcast" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.conscrypt" modulePath="/system/apex/com.android.conscrypt" preinstalledModulePath="/system/apex/com.android.conscrypt" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.extservices" modulePath="/system/apex/com.android.extservices" preinstalledModulePath="/system/apex/com.android.extservices" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.i18n" modulePath="/system/apex/com.android.i18n" preinstalledModulePath="/system/apex/com.android.i18n" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.ipsec" modulePath="/system/apex/com.android.ipsec" preinstalledModulePath="/system/apex/com.android.ipsec" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.media" modulePath="/system/apex/com.android.media" preinstalledModulePath="/system/apex/com.android.media" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.media.swcodec" modulePath="/system/apex/com.android.media.swcodec" preinstalledModulePath="/system/apex/com.android.media.swcodec" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.mediaprovider" modulePath="/system/apex/com.android.mediaprovider" preinstalledModulePath="/system/apex/com.android.mediaprovider" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.neuralnetworks" modulePath="/system/apex/com.android.neuralnetworks" preinstalledModulePath="/system/apex/com.android.neuralnetworks" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.ondevicepersonalization" modulePath="/system/apex/com.android.ondevicepersonalization" preinstalledModulePath="/system/apex/com.android.ondevicepersonalization" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.os.statsd" modulePath="/system/apex/com.android.os.statsd" preinstalledModulePath="/system/apex/com.android.os.statsd" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.permission" modulePath="/system/apex/com.android.permission" preinstalledModulePath="/system/apex/com.android.permission" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.resolv" modulePath="/system/apex/com.android.resolv" preinstalledModulePath="/system/apex/com.android.resolv" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.runtime" modulePath="/system/apex/com.android.runtime" preinstalledModulePath="/system/apex/com.android.runtime" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.scheduling" modulePath="/system/apex/com.android.scheduling" preinstalledModulePath="/system/apex/com.android.scheduling" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.sdkext" modulePath="/system/apex/com.android.sdkext" preinstalledModulePath="/system/apex/com.android.sdkext" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.tethering" modulePath="/system/apex/com.android.tethering" preinstalledModulePath="/system/apex/com.android.tethering" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.tzdata" modulePath="/system/apex/com.android.tzdata" preinstalledModulePath="/system/apex/com.android.tzdata" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.uwb" modulePath="/system/apex/com.android.uwb" preinstalledModulePath="/system/apex/com.android.uwb" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.vndk.v33" modulePath="/system/apex/com.android.vndk.current" preinstalledModulePath="/system/apex/com.android.vndk.current" versionCode="1" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+    <apex-info moduleName="com.android.wifi" modulePath="/system/apex/com.android.wifi" preinstalledModulePath="/system/apex/com.android.wifi" versionCode="330400000" versionName="" isFactory="true" isActive="true" lastUpdateMillis="0" provideSharedApexLibs="false">
+    </apex-info>
+</apex-info-list>
