@@ -2,6 +2,7 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 import struct
 import time
 
@@ -68,6 +69,8 @@ class TaskScheduler:
         self.failed = False
         self.suspended = False
         self._epoll_boundary = None
+        self._timers = []
+        self._timer_order = 0
         self.quantum = 1_000_000
 
     def _capture(self, task):
@@ -166,8 +169,7 @@ class TaskScheduler:
                     task.context = m.backend.context_save()
                     if self.action != "block":
                         self.ready.append(task.tid)
-                self._poll_waiters()
-                self._expire()
+                self._wake_due()
                 if not self.ready:
                     stop_reason = self._advance_time()
                     if stop_reason is not None:
@@ -518,7 +520,17 @@ class TaskScheduler:
     def _now(self, clock):
         return self.android.now if clock == 0 else self.android.clocks.get(clock, 0)
 
-    def _expire(self):
+    def call_at(self, deadline_ns, callback, *args):
+        """Schedule a device callback on the guest monotonic clock."""
+        self._timer_order += 1
+        heappush(self._timers, (deadline_ns, self._timer_order, callback, args))
+
+    def _wake_due(self):
+        now = self._now(1)
+        while self._timers and self._timers[0][0] <= now:
+            _, _, callback, args = heappop(self._timers)
+            callback(*args)
+        self._poll_waiters()
         for task in self.tasks.values():
             wait = task.wait
             if wait and wait["deadline"] is not None and wait["deadline"] <= self._now(wait["clock"]):
@@ -528,6 +540,8 @@ class TaskScheduler:
     def _advance_time(self):
         delays = [task.wait["deadline"] - self._now(task.wait["clock"])
                   for task in self.tasks.values() if task.wait and task.wait["deadline"] is not None]
+        if self._timers:
+            delays.append(self._timers[0][0] - self._now(1))
         duration = max(0, min(delays)) if delays else None
         reason = None
         if duration is not None:
@@ -541,7 +555,7 @@ class TaskScheduler:
                 if clock in self.android.clocks:
                     self.android.clocks[clock] += duration
             self.android.vfs.now = self.android.now
-            self._expire()
+            self._wake_due()
         return reason
 
     def summary(self):

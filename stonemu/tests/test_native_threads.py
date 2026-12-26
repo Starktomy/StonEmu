@@ -183,6 +183,17 @@ class NativeThreadTests(unittest.TestCase):
         self.assertEqual(scheduler.main.wait["deadline"], start + 20_000_000)
         self.assertEqual(self.m.last_report["stop_reason"], "epoll_virtual_timeout")
 
+    def test_device_timer_delivers_before_an_epoll_timeout_at_the_same_deadline(self):
+        counter = self.raw(19, 0, 0x80800)
+        epoll = self.raw(20, 0)
+        output = self.m.alloc(16)
+        self.assertEqual(self.raw(21, epoll, 1, counter, self.m.alloc(struct.pack("<I4xQ", 1, 71))), 0)
+        start = self.android.clocks[1]
+        self.android.scheduler.call_at(start + 5_000_000, self.android.fds[counter].__setitem__, "eventfd", 1)
+        self.assertEqual(self.raw(22, epoll, output, 1, 5, 0, 0), 1)
+        self.assertEqual(self.android.clocks[1] - start, 5_000_000)
+        self.assertEqual(struct.unpack("<I4xQ", self.m.read(output, 16)), (1, 71))
+
     def test_main_poll_does_not_mask_a_block_on_an_unrelated_epoll(self):
         counter = self.raw(19, 0, 0x80800)
         epoll = self.raw(20, 0x80000)
