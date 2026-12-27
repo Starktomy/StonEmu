@@ -10,6 +10,7 @@ use pyo3::prelude::*;
 mod io;
 mod memory;
 mod scheduler;
+mod syscall;
 mod vfs;
 
 #[pymodule]
@@ -18,6 +19,7 @@ fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     io::register(m)?;
     memory::register(m)?;
     vfs::register(m)?;
+    m.add_class::<syscall::Kernel>()?;
     Ok(())
 }
 

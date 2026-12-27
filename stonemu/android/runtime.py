@@ -15,14 +15,14 @@ from ..interfaces import SyscallHandler
 from ..io import integer
 from ..kernel import eventpoll
 from ..kernel.host import kernel
-from ..kernel.binder import BinderProcess
+from ..kernel.binder import BINDER_WRITE_READ, BinderProcess
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .properties import LONG_FLAG, LONG_OFFSET, PROP_INFO_SIZE, PROP_NAME_MAX, encode_prop_info, legacy_value
 from .vfs import MemoryVFS, O_PATH
 from .logcat import LOG_DEVICES, LOGD, Logcat
-from . import ashmem, memory, mounts
+from . import memory, mounts
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
 ENTROPY_SEED_OPS = ("srandom", "srand", "srand48")
@@ -212,6 +212,7 @@ class Android(SyscallHandler):
             self.add_file(path, content, mtime=int(value.get("mtime", self.now // 10**9)),
                           mode=int(value.get("mode", 0o100600)))
         mounts.configure(self.vfs, self.env.get("mounts", {}))
+        self.kernel = kernel.Kernel()
         self.fds = kernel.FileTable()
         self.next_fd = 10
         self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
@@ -2066,593 +2067,211 @@ class Android(SyscallHandler):
 
     def syscall(self, m, explicit=False):
         domain = self.binder_domain
-        number = m.reg(0) if explicit else m.reg(8)
-        # BinderProcess owns its own transaction lock.  Avoid taking the
-        # shared syscall lock around binder ioctl so local service handlers can
-        # issue nested calls without retaining the outer domain lock.
-        if domain is not None and domain.shared and number == 29:
-            result = self._syscall(m, explicit)
-        elif domain is not None and domain.shared:
+        number = m.reg(0 if explicit else 8)
+        # Only BINDER_WRITE_READ releases the domain lock for service callbacks.
+        shared = domain is not None and domain.shared
+        shift = int(explicit)
+        binder = (shared and number == 29 and m.reg(1 + shift) & 0xFFFFFFFF == BINDER_WRITE_READ
+                  and "binder" in self.fds.get(m.reg(shift), {}))
+        if shared and not binder:
             with domain.lock():
-                result = self._syscall(m, explicit)
+                result = self.kernel.syscall(self, m, number, explicit)
                 if domain.shared_files:
                     domain.notify()
-        else:
-            result = self._syscall(m, explicit)
-        if not explicit and result == -1:
-            code, = struct.unpack("<i", m.read(self.errno, 4))
-            return -code
-        return result
+                return result
+        return self.kernel.syscall(self, m, number, explicit)
 
-    def _syscall(self, m, explicit):
-        number = m.reg(0) if explicit else m.reg(8)
-        args = [m.reg(i + (1 if explicit else 0)) for i in range(6)]
-        m.substitute("syscall", number=number, args=[hex(value) for value in args[:4]])
-        if 19 <= number <= 22:
-            if number == 19:  # eventfd2
-                result = eventpoll.eventfd(self, *args[:2])
-            elif number == 20:  # epoll_create1
-                result = eventpoll.create(self, args[0])
-            elif number == 21:  # epoll_ctl
-                result = eventpoll.control(self, *args[:4])
-            else:  # epoll_pwait
-                timeout = args[3] & 0xFFFFFFFF
-                if timeout >= 1 << 31:
-                    timeout -= 1 << 32
-                result = eventpoll.wait(self, *args[:3], timeout, args[4], explicit=explicit)
-            return self.error(-result) if result == -1 or explicit and result < 0 else result
-        if self.scheduler:
-            if number == 220:
-                result = self.scheduler.clone(*args[:5])
-                return self.error(-result) if explicit and result < 0 else result
-            if number == 98:
-                result = self.scheduler.futex(*args, explicit=explicit)
-                return self.error(-result) if explicit and result < 0 else result
-            if number == 137:  # rt_sigtimedwait.
-                result = self.scheduler.wait_signal(*args[:4], explicit=explicit)
-                return self.error(-result) if explicit and result < 0 else result
-            if number in (129, 130, 131):  # kill, tkill, tgkill within the guest.
-                if number == 129:
-                    if args[0] not in (0, self.pid):
-                        return -3
-                    result = self.scheduler.send_process_signal(args[1])
-                    return self.error(-result) if explicit and result < 0 else result
-                elif number == 130:
-                    tid, signal = args[0], args[1]
-                else:
-                    if args[0] != self.pid:
-                        return -3
-                    tid, signal = args[1:3]
-                result = self.scheduler.send_signal(tid, signal, code=-6)
-                return self.error(-result) if explicit and result < 0 else result
-            if number == 136:  # rt_sigpending.
-                if args[1] != 8:
-                    return -22
-                if not m.contains(args[0], 8, 2):
-                    return -14
-                pending = {signal for signal, _ in self.scheduler.current.signals}
-                m.wq(args[0], sum(1 << (signal - 1) for signal in pending))
-                return 0
-            if number in (101, 115):  # nanosleep / clock_nanosleep.
-                result = self.scheduler.sleep(1, 0, args[0], explicit=explicit) if number == 101 else (
-                    self.scheduler.sleep(*args[:3], explicit=explicit))
-                return self.error(-result) if explicit and result < 0 else result
-            if number == 124:
-                return self.scheduler.yield_current()
-            if number == 96:  # set_tid_address.
-                self.scheduler.current.clear_tid = args[0]
-                return self._active_tid
-            if number == 93:  # exit, one thread.
-                return self.scheduler.exit_current(args[0] & 0xFF)
-            if number == 94:  # exit_group.
-                raise ExecutionError(f"guest process exited with status {args[0] & 0xFF}")
-        if number == 124 and self.env.get("single_thread"):
-            return self._yield_thread(m)
-        if number == 17:  # AArch64 getcwd. The guest process has a fixed cwd of /.
-            if args[1] < 2:
-                return -34  # ERANGE
-            if not m.contains(args[0], 2, 2):
-                return -14
-            m.write(args[0], b"/\0")
-            return 2
-        if number == 29:  # ioctl
-            record = self.fds.get(args[0])
-            if not record or record.get("flags", 0) & O_PATH:
-                return -9
-            if "binder" in record:
-                result = record["binder"].ioctl(args[1] & 0xFFFFFFFF, args[2], explicit=explicit,
-                                               nonblocking=bool(record["flags"] & 0x800))
-                return self.error(-result) if result == -1 or explicit and result < 0 else result
-            area = record.get("file", {}).get("ashmem")
-            if area is None:
-                return -25
-            return ashmem.ioctl(m, area, args[1] & 0xffffffff, args[2])
-        if number in (43, 44):  # AArch64 statfs / fstatfs.
-            query = mounts.statfs if number == 43 else mounts.fstatfs
-            result = query(self, *args[:2])
-            return self.error(-result) if explicit and result < 0 else result
-        if number in (82, 83):  # fsync / fdatasync on the guest's in-memory filesystem.
-            fd = args[0]
-            record = self.fds.get(fd)
-            if record is None or record.get("flags", 0) & O_PATH:
-                return self.error(9) if explicit else -9
-            file = record.get("file", {})
-            if file.get("mode", 0) & 0o170000 not in (0o100000, 0o040000):
-                return self.error(22) if explicit else -22
-            self._sync_file_mmaps(fd=fd)
-            return 0
-        if number == 48:  # AArch64 faccessat.
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
-                return -9  # Only AT_FDCWD is modeled.
-            if args[3] != 0 or args[2] & ~7:
-                return -22
-            try:
-                path = self._vfs_path(m, args[1])
-            except ExecutionError:
-                return -14
-            return self._access(path, args[2])
-        if number == 78:  # readlinkat
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
-                return -9
-            return self._readlink(self._vfs_path(m, args[1]), args[2], args[3])
-        if number == 34:  # AArch64 mkdirat.
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
-                return -9
-            try:
-                path = self._vfs_path(m, args[1])
-            except ExecutionError:
-                return -14
-            status = self.files.mkdir(self.directories, path)
-            if status:
-                return status
-            m.substitute("vfs-mkdir", path=path, mode=args[2] & 0o7777)
-            return 0
-        if number == 35:  # AArch64 unlinkat.
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C:
-                return -9
-            try:
-                path = self._vfs_path(m, args[1])
-            except ExecutionError:
-                return -14
-            flags = args[2]
-            if self.vfs.protected(path):
-                return -30
-            if flags & ~0x200:
-                return -22
-            return self.files.unlink(self.directories, path, bool(flags & 0x200))
-        if number == 79:  # AArch64 newfstatat.
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):
-                return -22
-            try:
-                path = self._vfs_path(m, args[1])
-            except ExecutionError:
-                return -14
-            return self._stat_raw(path, args[2], bool(args[3] & 0x100))
-        if number == 80:  # AArch64 fstat.
-            if args[0] not in self.fds:
-                return -9
-            self._stat_record(self.fds[args[0]]["file"], args[1])
-            return 0
-        if number == 278:  # AArch64 getrandom.
-            pointer, size, flags = args[:3]
-            if flags & ~1:
-                return -22
-            if size > 16 * 1024 * 1024:
-                raise ExecutionError("getrandom size budget")
-            data = self._entropy_buffer("getrandom", m, size)
-            m.write(pointer, self.rng.randbytes(size) if data is None else data)
-            return size
-        if number == 163:  # AArch64 getrlimit.
-            resource, pointer = args[0], args[1]
-            if resource not in self.rlimits:
-                raise Unsupported(f"rlimit resource {resource} not supplied")
-            current, maximum = self.rlimits[resource]
-            m.write(pointer, struct.pack("<QQ", current, maximum))
-            return 0
-        if number == 164:  # AArch64 setrlimit.
-            resource, pointer = args[0], args[1]
-            if resource not in self.rlimits:
-                raise Unsupported(f"rlimit resource {resource} not supplied")
-            current, maximum = struct.unpack("<QQ", m.read(pointer, 16))
-            if current > maximum:
-                return -22
-            self.rlimits[resource] = (current, maximum)
-            return 0
-        if number == 59:  # AArch64 pipe2: anonymous in-process FIFO pair with bounded buffering.
-            pointer, flags = args[0], args[1] & 0xFFFFFFFF
-            if flags & ~(0x800 | 0x80000):  # O_NONBLOCK | O_CLOEXEC
-                return -22
-            if pointer == 0:
-                return -14
-            read_fd = self.next_fd
-            write_fd = read_fd + 1
-            while write_fd in self.fds:
-                write_fd += 1
-            self.next_fd = write_fd + 1
-            while self.next_fd in self.fds:
-                self.next_fd += 1
-            pipe = kernel.Pipe(False)
-            nonblock = flags & 0x800
-            for fd, is_read in ((read_fd, True), (write_fd, False)):
-                self.fds[fd] = {
-                    "pipe": pipe, "read": is_read,
-                    "flags": (0 if is_read else 1) | nonblock | (flags & 0x80000),
-                    "file": {"content": bytearray(), "mtime": self.now // 10**9,
-                             "mode": 0o010600, "inode": 0},
-                }
-            m.write(pointer, struct.pack("<ii", read_fd, write_fd))
-            m.substitute("pipe2-modeled", read_fd=read_fd, write_fd=write_fd, flags=hex(flags),
-                         buffering="in-process byte queue, no kernel wait queue")
-            return 0
-        if number in (172, 178):
-            return self.pid if number == 172 else self._active_tid
-        if number == 160:  # AArch64 uname, six 65-byte UTS fields.
-            if not m.contains(args[0], 6 * 65, 2):
-                return -14
-            release = self.env.get("kernel_release", "5.15.0")
-            if not isinstance(release, str) or len(release.encode()) > 64 or "\0" in release:
-                raise ArtifactError("invalid guest kernel release")
-            fields = ("Linux", "localhost", release, "#1 SMP PREEMPT", "aarch64", "(none)")
-            m.write(args[0], b"".join(value.encode().ljust(65, b"\0") for value in fields))
-            return 0
-        if number in (140, 141):  # AArch64 setpriority / getpriority.
-            which, who = (value & 0xffffffff for value in args[:2])
-            if which > 2:
-                return -22
-            if which == 0:
-                tids = (who or self._active_tid,)
-                if tids[0] not in self._priorities:
-                    return -3
-            else:
-                if who not in (0, self.pid if which == 1 else self.uid):
-                    return -3
-                tids = tuple(self._priorities)
-            if number == 141:
-                return 20 - min(self._priorities[tid] for tid in tids)
-            nice = args[2] & 0xffffffff
-            if nice >= 1 << 31:
-                nice -= 1 << 32
-            requested = min(19, max(-20, nice))
-            if self.uid and any(requested < self._priorities[tid] for tid in tids):
-                return -13  # EACCES for priority elevation in an unprivileged guest.
-            for tid in tids:
-                self._priorities[tid] = requested
-            return 0
-        if number == 32:  # AArch64 flock: uncontended single-process advisory lock.
-            fd, operation = args[0], args[1]
-            if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
-                return -9
-            if (operation & ~4) not in (1, 2, 8):  # LOCK_SH / LOCK_EX / LOCK_UN plus optional LOCK_NB.
-                return -22
-            m.substitute("flock", fd=fd, operation=operation, result=0)
-            return 0
-        if number == 167:  # AArch64 prctl.
-            option = args[0] & 0xFFFFFFFF
-            if option == 15:  # PR_SET_NAME
-                self.thread_name = m.strn(args[1], 16)[:15]
-                m.substitute("prctl", option="PR_SET_NAME", name=self.thread_name.decode("utf-8", "replace"))
-                return 0
-            if option == 16:  # PR_GET_NAME
-                m.write(args[1], (self.thread_name + bytes(16))[:16])
-                m.substitute("prctl", option="PR_GET_NAME")
-                return 0
-            if option == 0x53564D41:  # PR_SET_VMA (Android anonymous VMA naming).
-                if args[1] != 0:
-                    return -22
-                name = m.strn(args[4], 128).decode("utf-8", "replace") if args[4] else ""
-                m.substitute("prctl-vma-name", address=hex(args[2]), length=hex(args[3]), name=name)
-                return 0
-            if option == 3:  # PR_GET_DUMPABLE
-                return 1
-            if option in (4, 38):  # PR_SET_DUMPABLE / PR_SET_NO_NEW_PRIVS
-                m.substitute("prctl", option=hex(option), value=args[1], result=0)
-                return 0
-            if option == 39:  # PR_GET_NO_NEW_PRIVS
-                return 0
-            raise Unsupported(f"prctl option {option:#x} not modeled")
-        if number in (174, 175, 176, 177):
-            return self.uid
-        if number == 169:
-            return self._gettimeofday(args[0], args[1])
-        if number == 113:  # AArch64 clock_gettime, not the x86 syscall number.
-            return self._clock(args[0], args[1])
-        if number == 63:
-            return self._read(*args[:3])
-        if number == 38:  # AArch64 renameat.
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[2] & 0xFFFFFFFF != 0xFFFFFF9C:
-                return -9
-            try:
-                old = self._vfs_path(m, args[1])
-                new = self._vfs_path(m, args[3])
-            except ExecutionError:
-                return -14
-            if self.vfs.protected(old) or self.vfs.protected(new):
-                return -30
-            return self.files.rename(self.directories, self.inodes, old, new)
-        if number == 46:
-            return kernel.truncate(self.vfs, self.fds.get(args[0]), args[1])
-        if number == 53:  # AArch64 fchmodat.
-            if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):
-                return -22
-            try:
-                path = self._vfs_path(m, args[1])
-            except ExecutionError:
-                return -14
-            mode = args[2] & 0o7777
-            if self.vfs.protected(path):
-                return -30
-            if path in self.directories:
-                return 0
-            if path not in self.files:
-                return -2
-            self.files[path]["mode"] = 0o100000 | mode
-            return 0
-        if number == 61:  # AArch64 getdents64.
-            return self._getdents64(args[0], args[1], args[2])
-        if number == 62:
-            return self.fds.seek(*args[:3])
-        if number == 67:  # pread64 leaves the open description offset unchanged
-            fd, pointer, size, offset = args[:4]
-            entry = self.fds.get(fd)
-            if not entry or entry["flags"] & O_PATH or entry["flags"] & 3 == 1:
-                return -9
-            if "pipe" in entry or "eventfd" in entry or "epoll" in entry or "file" not in entry:
-                return -29
-            if offset >= 1 << 63 or size > 16 * 1024 * 1024:
-                return -22
-            content = memory.read_file(entry["file"], offset, size)
-            m.write(pointer, content)
-            return len(content)
-        if number == 64:
-            return self._write(*args[:3])
-        if number == 66:  # AArch64 writev
-            fd, iov, count = args[:3]
-            record = self.fds.get(fd, {})
-            channel = LOG_DEVICES.get(record.get("file", {}).get("device"))
-            if record.get("flags", 0) & O_PATH or (fd not in (1, 2) and not record.get("logd") and channel is None):
-                return -9
-            if count > 1024:
-                raise ExecutionError("writev iovec budget")
-            total = 0
-            chunks = []
-            for index in range(count):
-                base, size = struct.unpack("<QQ", m.read(iov + index * 16, 16))
-                if size > 16 * 1024 * 1024 - total:
-                    raise ExecutionError("writev size budget")
-                chunks.append(m.read(base, size))
-                total += size
-            if record.get("logd"):
-                return self.logcat.datagram(b"".join(chunks))
-            if channel is not None:
-                return self.logcat.append(channel, b"".join(chunks))
-            m.event("target-output", fd=fd, bytes=total)
-            return total
-        if number == 57:
-            return self._close(args[0])
-        if number == 23:  # dup
-            return self._duplicate(args[0])
-        if number == 24:  # dup3
-            if args[0] not in self.fds:
-                return -9
-            if args[2] & ~0x80000:
-                return -22
-            return self._duplicate(args[0], args[1], fixed=True, cloexec=bool(args[2]))
-        if number == 56 and args[0] & 0xFFFFFFFF == 0xFFFFFF9C:
-            return self._open(self._vfs_path(m, args[1]), args[2])
-        if number == 98:  # AArch64 futex; wake is truthful for one modeled thread.
-            uaddr, opcode, value = args[:3]
-            base = opcode & 0x7F
-            if base == 1:  # FUTEX_WAKE / FUTEX_WAKE_PRIVATE: no waiters exist.
-                return 0
-            if base == 0:  # FUTEX_WAIT
-                current, = struct.unpack("<I", m.read(uaddr, 4))
-                if current != value & 0xFFFFFFFF:
-                    return -11  # EAGAIN, matching the kernel compare.
-                raise Unsupported("futex wait would block the single-thread harness")
-            raise Unsupported(f"futex operation {opcode:#x} not modeled")
-        if number in (118, 119, 120, 121):  # Non-realtime policies for modeled guest tasks.
-            tid = args[0] & 0xffffffff
-            if tid & (1 << 31):
-                return -22
-            tid = tid or self._active_tid
-            if tid not in self._schedulers:
-                return -3
-            if number == 120:
-                return self._schedulers[tid]
-            params = args[2] if number == 119 else args[1]
-            if not params:
-                return -22
-            if number == 121:
-                if not m.contains(params, 4, 2):
-                    return -14
-                m.write(params, bytes(4))
-                return 0
-            if not m.contains(params, 4, 1):
-                return -14
-            policy = (args[1] & 0xffffffff) if number == 119 else self._schedulers[tid]
-            if policy in (1, 2) and self.uid:
-                return -1  # EPERM, no CAP_SYS_NICE.
-            if policy not in (0, 3, 5) or m.read(params, 4) != bytes(4):
-                return -22
-            self._schedulers[tid] = policy
-            return 0
-        if number == 123:  # AArch64 sched_getaffinity.
-            pid, size, mask = args[:3]
-            if pid not in (0, self.pid):
-                return -3
-            if size < 8:
-                return -22
-            bits = 0
-            for cpu in range(self.cpus):
-                bits |= 1 << cpu
-            m.wq(mask, bits)
-            return 8
-        if number == 25:  # AArch64 fcntl; POSIX record locking is uncontended single-process.
-            fd, command = args[0], args[1]
-            if fd not in self.fds:
-                return -9
-            record = self.fds[fd]
-            if command == 1:  # F_GETFD
-                return self.fds.flags(fd)
-            if command == 2:  # F_SETFD
-                if args[2] & ~1:
-                    return -22
-                self.fds.set_flags(fd, args[2])
-                return 0
-            if command == 3:  # F_GETFL
-                if record["flags"] & O_PATH:
-                    return record["flags"] & (O_PATH | 0x4000 | 0x20000)
-                return record["flags"] & (3 | 0x400 | 0x800)
-            if command in (0, 1030):  # F_DUPFD / F_DUPFD_CLOEXEC.
-                return self._duplicate(fd, args[2], cloexec=command == 1030)
-            if record["flags"] & O_PATH:
-                return -9
-            if command == 4:  # F_SETFL
-                if args[2] & ~(0x400 | 0x800):
-                    return -22
-                record["flags"] = (record["flags"] & ~(0x400 | 0x800)) | (args[2] & (0x400 | 0x800))
-                return 0
-            if command in (6, 7):  # F_SETLK / F_SETLKW.
-                m.substitute("fcntl-lock", fd=fd, command=command, result=0)
-                return 0
-            raise Unsupported(f"fcntl command {command:#x} not modeled")
-        if number == 132:  # AArch64 sigaltstack: record requested stack metadata only.
-            current = m.read(args[0], 24) if args[0] else self.altstack
-            if args[1]:
-                m.write(args[1], self.altstack)
-            if args[0]:
-                self.altstack = current
-            m.substitute("sigaltstack", requested=bool(args[0]), delivery="not modeled")
-            return 0
-        if number == 134:  # AArch64 rt_sigaction: metadata only, no signal delivery.
-            signum, act, oldact, sigsetsize = args[:4]
-            if not 1 <= signum <= 64 or sigsetsize != 8 or signum in (9, 19):
-                return -22
-            if oldact:
-                m.write(oldact, self.sigactions.get(signum, bytes(32)))
-            if act:
-                self.sigactions[signum] = m.read(act, 32)
-            m.substitute("signal-action", signum=signum, installed=bool(act), delivery="not modeled")
-            return 0
-        if number == 135:  # AArch64 rt_sigprocmask.
-            how, set_ptr, oldset, sigsetsize = args[:4]
-            if sigsetsize != 8 or how not in (0, 1, 2):
-                return -22
-            if oldset:
-                m.wq(oldset, self.sigmask)
-            if set_ptr:
-                requested = m.rq(set_ptr)
-                requested &= ~((1 << (9 - 1)) | (1 << (19 - 1)))
-                self.sigmask = self.sigmask | requested if how == 0 else self.sigmask & ~requested if how == 1 else requested
-            m.substitute("signal-mask", how=how, delivery="not modeled")
-            return 0
-        if number == 208:  # setsockopt: private socket buffers retain their modeled defaults.
-            record = self.fds.get(args[0])
-            return 0 if record and record.get("socket") else -88
-        if number == 199:  # AArch64 socketpair: BitTube's private in-process transport.
-            domain, stype, protocol, output = args[:4]
-            base_type = stype & 15
-            if domain != 1 or base_type != 5 or protocol != 0:
-                return -97
-            if not m.contains(output, 8, 2):
-                return -14
-            first = self.next_fd
-            while first in self.fds:
-                first += 1
-            second = first + 1
-            while second in self.fds:
-                second += 1
-            if second >= 1 << 20:
-                return -24
-            self.next_fd = second + 1
-            forward, reverse = kernel.Pipe(True), kernel.Pipe(True)
-            file = {"content": b"", "mtime": self.now // 10**9, "mode": 0o140600}
-            nonblocking = 0x800 if stype & 0x800 else 0
-            common = {"socket": True, "domain": domain, "type": base_type, "protocol": protocol,
-                      "file": file, "position": 0, "eof": False, "error": 0, "duplex": True}
-            self.fds[first] = {**common, "flags": nonblocking, "read": True,
-                               "pipe": forward, "write_pipe": reverse}
-            self.fds[second] = {**common, "flags": nonblocking | 1, "read": True,
-                                "pipe": reverse, "write_pipe": forward}
-            for fd in (first, second):
-                self.fds.set_flags(fd, int(bool(stype & 0x80000)))
-            m.write(output, struct.pack("<ii", first, second))
-            m.substitute("socketpair-modeled", domain=domain, first=first, second=second,
-                         transport="shared guest socket")
-            return 0
-        if number == 198:  # Only an in-memory destination is available to logd sockets.
-            domain, stype, protocol = args[0] & 0xFFFFFFFF, args[1], args[2] & 0xFFFFFFFF
-            local_log = bool(self.vfs.resolver and domain == 1 and stype & 15 == 2 and protocol == 0)
-            if not local_log and domain not in self.allowed_socket_domains:
-                m.substitute("socket-denied", domain=domain, type=hex(stype), result="-EACCES")
-                return -13
-            fd = self.next_fd
+    def _unavailable_clone(self, m, flags):
+        m.substitute("clone-thread-unavailable", flags=hex(flags), result="-EAGAIN")
+        return -11
+
+    def _getrandom(self, m, args):
+        pointer, size, flags = args[:3]
+        if flags & ~1:
+            return -22
+        if size > 16 * 1024 * 1024:
+            raise ExecutionError("getrandom size budget")
+        data = self._entropy_buffer("getrandom", m, size)
+        m.write(pointer, self.rng.randbytes(size) if data is None else data)
+        return size
+
+    def _pipe2(self, m, args):
+        pointer, flags = args[0], args[1] & 0xFFFFFFFF
+        if flags & ~(0x800 | 0x80000):  # O_NONBLOCK | O_CLOEXEC
+            return -22
+        if pointer == 0:
+            return -14
+        read_fd = self.next_fd
+        write_fd = read_fd + 1
+        while write_fd in self.fds:
+            write_fd += 1
+        self.next_fd = write_fd + 1
+        while self.next_fd in self.fds:
             self.next_fd += 1
-            while self.next_fd in self.fds:
-                self.next_fd += 1
-            self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
-                            "flags": 2, "position": 0, "eof": False, "error": 0, "local_log": local_log,
-                            "file": {"content": b"", "mode": 0o140777, "mtime": self.now // 10**9}}
-            self.fds.set_flags(fd, int(bool(stype & 0x80000)))
-            m.substitute("socket-modeled", domain=domain, type=hex(stype), protocol=protocol, fd=fd,
-                         transport="offline guest socket")
-            return fd
-        if number == 203:  # connect(AF_UNIX, SOCK_DGRAM)
-            fd, address, size = args[:3]
-            record = self.fds.get(fd)
-            if not record or not record.get("socket"):
-                return -9
-            if not record.get("local_log") or not 3 <= size <= 110:
-                return -13
-            dest = m.read(address, size)
-            if dest[:2] != b"\x01\0" or dest[2:].partition(b"\0")[0] != LOGD.encode():
-                return -13
-            record["logd"] = True
+        pipe = kernel.Pipe(False)
+        nonblock = flags & 0x800
+        for fd, is_read in ((read_fd, True), (write_fd, False)):
+            self.fds[fd] = {
+                "pipe": pipe, "read": is_read,
+                "flags": (0 if is_read else 1) | nonblock | (flags & 0x80000),
+                "file": {"content": bytearray(), "mtime": self.now // 10**9,
+                         "mode": 0o010600, "inode": 0},
+            }
+        m.write(pointer, struct.pack("<ii", read_fd, write_fd))
+        m.substitute("pipe2-modeled", read_fd=read_fd, write_fd=write_fd, flags=hex(flags),
+                     buffering="in-process byte queue, no kernel wait queue")
+        return 0
+
+    def _uname(self, m, args):
+        if not m.contains(args[0], 6 * 65, 2):
+            return -14
+        release = self.env.get("kernel_release", "5.15.0")
+        if not isinstance(release, str) or len(release.encode()) > 64 or "\0" in release:
+            raise ArtifactError("invalid guest kernel release")
+        fields = ("Linux", "localhost", release, "#1 SMP PREEMPT", "aarch64", "(none)")
+        m.write(args[0], b"".join(value.encode().ljust(65, b"\0") for value in fields))
+        return 0
+
+    def _prctl(self, m, args):
+        option = args[0] & 0xFFFFFFFF
+        if option == 15:  # PR_SET_NAME
+            self.thread_name = m.strn(args[1], 16)[:15]
+            m.substitute("prctl", option="PR_SET_NAME", name=self.thread_name.decode("utf-8", "replace"))
             return 0
-        if number == 206:  # AArch64 sendto on explicitly modeled socket domains.
-            fd, buffer, length, flags, address, address_length = args
-            record = self.fds.get(fd)
-            if not record or not record.get("socket"):
-                return -9  # EBADF / ENOTSOCK
-            if length > 16 * 1024 * 1024:
-                raise ExecutionError("sendto payload budget")
-            m.read(buffer, length)
-            if address != 0:
-                if self.offline_network:
-                    m.substitute("sendto-offline", fd=fd, domain=record["domain"], length=length,
-                                 address=hex(address), address_length=address_length,
-                                 result="-ENETUNREACH")
-                    return -101
-                raise Unsupported("sendto with destination address is not modeled")
-            if record.get("local_log") or "pipe" in record:
-                return self._write(fd, buffer, length)
-            m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
-                         flags=flags, result=length)
-            return length
-        if number == 207:  # recvfrom on in-process display event channels.
-            fd, buffer, length, flags, address, address_length = args
-            record = self.fds.get(fd)
-            if record is not None and "pipe" in record:
-                return self._read(fd, buffer, length)
-            if record is None or not record.get("socket"):
-                return -9
-            return self.error(11)
-        if number == 209:  # getsockopt on offline guest descriptors.
-            fd, level, option, output, length = args[:5]
-            result = self._getsockopt(fd & 0xFFFFFFFF, level & 0xFFFFFFFF, option & 0xFFFFFFFF, output, length)
-            return self.error(-result) if explicit and result < 0 else result
-        if number == 220:  # AArch64 clone: this harness has no guest thread scheduler.
-            if not self.env.get("single_thread", False):
-                raise Unsupported("clone requires an explicit thread scheduler model")
-            m.substitute("clone-thread-unavailable", flags=hex(args[0]), result="-EAGAIN")
-            return -11
-        if number in memory.SYSCALLS:
-            result = memory.SYSCALLS[number](self, *args)
-            return self.error(-result) if explicit and result < 0 else result
-        if self.mode == COMPAT:
-            m.substitute("compat-unmodeled-syscall", number=number, result=-38)
-            return -38
-        raise Unsupported(f"unmodeled syscall: {number}")
+        if option == 16:  # PR_GET_NAME
+            m.write(args[1], (self.thread_name + bytes(16))[:16])
+            m.substitute("prctl", option="PR_GET_NAME")
+            return 0
+        if option == 0x53564D41:  # PR_SET_VMA (Android anonymous VMA naming).
+            if args[1] != 0:
+                return -22
+            name = m.strn(args[4], 128).decode("utf-8", "replace") if args[4] else ""
+            m.substitute("prctl-vma-name", address=hex(args[2]), length=hex(args[3]), name=name)
+            return 0
+        if option == 3:  # PR_GET_DUMPABLE
+            return 1
+        if option in (4, 38):  # PR_SET_DUMPABLE / PR_SET_NO_NEW_PRIVS
+            m.substitute("prctl", option=hex(option), value=args[1], result=0)
+            return 0
+        if option == 39:  # PR_GET_NO_NEW_PRIVS
+            return 0
+        raise Unsupported(f"prctl option {option:#x} not modeled")
+
+    def _writev(self, m, args):
+        fd, iov, count = args[:3]
+        record = self.fds.get(fd, {})
+        channel = LOG_DEVICES.get(record.get("file", {}).get("device"))
+        if record.get("flags", 0) & O_PATH or (fd not in (1, 2) and not record.get("logd") and channel is None):
+            return -9
+        if count > 1024:
+            raise ExecutionError("writev iovec budget")
+        total = 0
+        chunks = []
+        for index in range(count):
+            base, size = struct.unpack("<QQ", m.read(iov + index * 16, 16))
+            if size > 16 * 1024 * 1024 - total:
+                raise ExecutionError("writev size budget")
+            chunks.append(m.read(base, size))
+            total += size
+        if record.get("logd"):
+            return self.logcat.datagram(b"".join(chunks))
+        if channel is not None:
+            return self.logcat.append(channel, b"".join(chunks))
+        m.event("target-output", fd=fd, bytes=total)
+        return total
+
+    def _socketpair(self, m, args):
+        domain, stype, protocol, output = args[:4]
+        base_type = stype & 15
+        if domain != 1 or base_type != 5 or protocol != 0:
+            return -97
+        if not m.contains(output, 8, 2):
+            return -14
+        first = self.next_fd
+        while first in self.fds:
+            first += 1
+        second = first + 1
+        while second in self.fds:
+            second += 1
+        if second >= 1 << 20:
+            return -24
+        self.next_fd = second + 1
+        forward, reverse = kernel.Pipe(True), kernel.Pipe(True)
+        file = {"content": b"", "mtime": self.now // 10**9, "mode": 0o140600}
+        nonblocking = 0x800 if stype & 0x800 else 0
+        common = {"socket": True, "domain": domain, "type": base_type, "protocol": protocol,
+                  "file": file, "position": 0, "eof": False, "error": 0, "duplex": True}
+        self.fds[first] = {**common, "flags": nonblocking, "read": True,
+                           "pipe": forward, "write_pipe": reverse}
+        self.fds[second] = {**common, "flags": nonblocking | 1, "read": True,
+                            "pipe": reverse, "write_pipe": forward}
+        for fd in (first, second):
+            self.fds.set_flags(fd, int(bool(stype & 0x80000)))
+        m.write(output, struct.pack("<ii", first, second))
+        m.substitute("socketpair-modeled", domain=domain, first=first, second=second,
+                     transport="shared guest socket")
+        return 0
+
+    def _socket(self, m, args):
+        domain, stype, protocol = args[0] & 0xFFFFFFFF, args[1], args[2] & 0xFFFFFFFF
+        local_log = bool(self.vfs.resolver and domain == 1 and stype & 15 == 2 and protocol == 0)
+        if not local_log and domain not in self.allowed_socket_domains:
+            m.substitute("socket-denied", domain=domain, type=hex(stype), result="-EACCES")
+            return -13
+        fd = self.next_fd
+        self.next_fd += 1
+        while self.next_fd in self.fds:
+            self.next_fd += 1
+        self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
+                        "flags": 2, "position": 0, "eof": False, "error": 0, "local_log": local_log,
+                        "file": {"content": b"", "mode": 0o140777, "mtime": self.now // 10**9}}
+        self.fds.set_flags(fd, int(bool(stype & 0x80000)))
+        m.substitute("socket-modeled", domain=domain, type=hex(stype), protocol=protocol, fd=fd,
+                     transport="offline guest socket")
+        return fd
+
+    def _connect(self, m, args):
+        fd, address, size = args[:3]
+        record = self.fds.get(fd)
+        if not record or not record.get("socket"):
+            return -9
+        if not record.get("local_log") or not 3 <= size <= 110:
+            return -13
+        dest = m.read(address, size)
+        if dest[:2] != b"\x01\0" or dest[2:].partition(b"\0")[0] != LOGD.encode():
+            return -13
+        record["logd"] = True
+        return 0
+
+    def _sendto(self, m, args):
+        fd, buffer, length, flags, address, address_length = args
+        record = self.fds.get(fd)
+        if not record or not record.get("socket"):
+            return -9  # EBADF / ENOTSOCK
+        if length > 16 * 1024 * 1024:
+            raise ExecutionError("sendto payload budget")
+        m.read(buffer, length)
+        if address != 0:
+            if self.offline_network:
+                m.substitute("sendto-offline", fd=fd, domain=record["domain"], length=length,
+                             address=hex(address), address_length=address_length,
+                             result="-ENETUNREACH")
+                return -101
+            raise Unsupported("sendto with destination address is not modeled")
+        if record.get("local_log") or "pipe" in record:
+            return self._write(fd, buffer, length)
+        m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
+                     flags=flags, result=length)
+        return length
+
+    def _recvfrom(self, m, args):
+        fd, buffer, length, flags, address, address_length = args
+        record = self.fds.get(fd)
+        if record is not None and "pipe" in record:
+            return self._read(fd, buffer, length)
+        if record is None or not record.get("socket"):
+            return -9
+        return self.error(11)
 
 
 def compare(left, right):

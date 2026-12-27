@@ -2,10 +2,26 @@ import threading
 import time
 import unittest
 
+from unicorn.arm64_const import UC_ARM64_REG_X8
+
+from stonemu.android.runtime import Android
+from stonemu.core.machine import Machine, MASK64
 from stonemu.kernel.native_core import NativeKernelCore
 
 
 class NativeKernelCoreTests(unittest.TestCase):
+    def test_guest_and_libc_use_the_same_kernel_with_distinct_errno_abis(self):
+        machine = Machine()
+        android = Android(machine)
+        code = 0x100000
+        machine.map(code, 4096, 5, "kernel-svc")
+        machine.write(code, bytes.fromhex("010000d4c0035fd6"), force=True)
+        self.assertEqual(machine.call(code, [0, 1], registers={UC_ARM64_REG_X8: 17}), -34 & MASK64)
+        self.assertEqual(machine.call(android.resolve("syscall"), [17, 0, 1]), MASK64)
+        self.assertEqual(int.from_bytes(machine.read(android.errno, 4), "little"), 34)
+        self.assertEqual(android.kernel.stats()[17], 2)
+        self.assertEqual(Android(Machine()).kernel.stats(), {})
+
     @classmethod
     def setUpClass(cls):
         cls.core = NativeKernelCore()

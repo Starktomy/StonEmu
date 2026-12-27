@@ -523,6 +523,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                         process.close()
         if android.scheduler:
             android.scheduler.shutdown()
+        result["kernel"] = {"backend": "rust", "syscalls": android.kernel.stats()}
         result.update(loader=loader.summary(), constructors=loader.initialization_reports,
                       substitutions=machine.substitutions, logcat=list(android.logcat.records),
                       deferred_threads=android.deferred_threads, committed_guest_bytes=sum(r.size for r in machine.regions),
