@@ -160,5 +160,6 @@ class CliTests(unittest.TestCase):
     def test_doctor(self):
         result = self.command(["doctor"])
         self.assertTrue(result["arm64_add"])
+        self.assertEqual(result["kernel"], {"backend": "rust", "getpid": True})
         self.assertEqual(result["runtime"]["name"], "api33")
         self.assertIn("libc.so", result["runtime"]["libraries"])

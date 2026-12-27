@@ -8,14 +8,16 @@ StonEMU 是一个基于 Unicorn 的离线 Android ARM64 模拟器。可以直接
 
 ## 快速开始
 
-以下命令在仓库根目录的 PowerShell 中运行。项目要求 Python 3.10 或更高版本，示例使用 Python 3.10。使用已激活的虚拟环境时，可将 `py -3.10` 换成 `python`。
+以下命令在仓库根目录的 PowerShell 中运行。项目要求 CPython 3.10 或更高版本。从源码运行或安装时，需要 Rust stable、Cargo 和本机链接器。Windows 需要 MSVC C++ 构建工具和 Windows SDK。安装匹配平台和 Python 版本的预编译 wheel 后无需 Rust 工具链。详见 [Rust 虚拟内核](stonemu/docs/native-kernel-core.md)。
+
+示例使用 Python 3.10。使用已激活的虚拟环境时，可将 `py -3.10` 换成 `python`。
 
 ```powershell
 py -3.10 -m pip install .
 py -3.10 -m stonemu doctor
 ```
 
-`doctor` 检查 Unicorn 和 Capstone 的版本、SDK 资源的完整性，并执行一条 ARM64 加法指令。确认输出中的 `ok` 为 `true` 后，直接用仓库自带的 `libc.so` 查询 Android API 版本。
+`doctor` 检查 Unicorn 和 Capstone 的版本、SDK 资源的完整性，并执行 ARM64 加法和 `getpid` 系统调用。确认 `ok` 和 `kernel.getpid` 为 `true`、`kernel.backend` 为 `rust` 后，直接用仓库自带的 `libc.so` 查询 Android API 版本。
 
 ```powershell
 py -3.10 -m stonemu init workspace/api33 --so stonemu/resources/android/sdk33/lib64/libc.so

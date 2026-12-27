@@ -42,7 +42,7 @@ def main(argv=None):
     if args.report and args.report.exists():
         parser.error("report destination already exists")
     root = Path(__file__).resolve().parent
-    sources = sorted(source for folder in ("", "core", "android", "runtime", "vm", "tests")
+    sources = sorted(source for folder in ("", "core", "android", "kernel", "runtime", "vm", "tests")
                      for source in (root / folder).glob("*.py"))
     for source in sources:
         ast.parse(source.read_text(encoding="utf-8"), filename=str(source))

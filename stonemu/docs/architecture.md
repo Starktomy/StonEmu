@@ -28,11 +28,11 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `core/elf.py` | 有界 ELF、动态符号、RELA / APS2 / RELR 解析 |
 | `core/loader.py` | `PT_LOAD`、多库符号、重定位、依赖构造函数顺序 |
 | `core/machine.py` | Unicorn、内存、堆、ABI 调用、探针、报告、执行上限 |
-| `android/memory.py` | ARM64 映射系统调用、页范围校验、文件视图和写回 |
+| `android/memory.py` | 将 Rust 校验过的文件映射提交给 Unicorn，维护文件视图和写回 |
 | `android/runtime.py` | 显式 Android/bionic 环境模型，不使用宿主文件或网络；实现 `SyscallHandler` |
 | `android/vfs.py` | `MemoryVFS`：`VFSProvider` 的内存虚拟文件系统实现 |
 | `android/resolver.py`、`procfs.py` | 动态虚拟文件、设备节点、进程和线程状态 |
-| `android/properties.py`、`logcat.py`、`ashmem.py` | 只读属性区、客体日志、共享页 |
+| `android/properties.py`、`logcat.py`、`ashmem.py` | 只读属性区、客体日志、ashmem 设备初始状态 |
 | `android/events.py`、`binder.py` | Looper、传感器和帧回调、可选 NDK Binder 事务回放 |
 | `android/linker.py` | 在客体调用栈上执行延迟装载的 IFUNC 与构造函数 |
 | `android/apk.py`、`assets.py` | 基础包与分包索引、NDK 资源句柄 |
@@ -57,8 +57,9 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `runtime/activity.py`、`runtime/services.py` | 单 Activity 诊断及状态恢复、客体 Binder 系统服务 |
 | `runtime/processes.py`、`runtime/transactions.py` | 通过 `IApplicationThread` 投递原版 `ClientTransaction`，调度同一 APK 的 Activity 和远程 Service |
 | `runtime/window_session.py`、`runtime/display_events.py` | 窗口会话、Binder 输入通道、原版 `DisplayEventReceiver` 所需的虚拟 VSYNC |
-| `kernel/tasks.py`、`kernel/eventpoll.py` | 客体线程上下文、futex、信号等待及真实 Looper 所需的 eventfd、epoll、定时等待和空闲挂起 |
-| `kernel/binder.py` | 客体 ARM64 Binder 驱动协议、独立地址空间间事务、回调及 FD 传输 |
+| `native/kernel_core/src/` | [Rust 虚拟内核](native-kernel-core.md) 处理 ARM64 系统调用、线程调度、地址空间、文件描述符、虚拟文件系统和 Binder 驱动状态 |
+| `kernel/host.py`、`kernel/tasks.py` | 加载宿主扩展，维护 Python 侧线程记录，衔接跨进程等待、设备回调和进程清理 |
+| `kernel/binder.py` | Binder 事务与 Parcel 转换、跨进程对象和 FD 传输、服务回调 |
 | `resources/android/sdk33/` | API 33 的 `lib64/`、`system/build.prop`、`platform.json` 与 `manifest.json` |
 | `verify.py` | 通用离线自检与外部回归插件加载 |
 

@@ -36,7 +36,7 @@ ART 工作区使用客体线程调度，Bionic 的 `pthread_create` 和 `pthread
 
 APK 正常启动路径执行真实 Framework 的 `Looper.loop()`、`MessageQueue.next()` 和原生
 `android::Looper::pollOnce()`。`libandroid_runtime.so` 和 `libutils.so` 来自固定版本的 ART 导出包。
-`kernel/eventpoll.py` 提供它们所需的 epoll 与 eventfd，`kernel/tasks.py` 处理阻塞、唤醒和客体时钟推进。
+`native/kernel_core/src/io.rs` 提供 epoll 与 eventfd，`wait.rs` 和 `scheduler.rs` 处理阻塞、唤醒和客体时钟推进。`kernel/tasks.py` 负责宿主侧设备回调与跨进程等待。
 主 Looper 进入无后续定时事件的等待时，`run` 可以停在 `epoll_idle`。超出声明的虚拟等待窗口则停在
 `epoll_virtual_timeout`，保留等待中的系统调用与 CPU 上下文。两种边界都在报告的 `main_loop` 中记录。
 `--loop-ms` 控制这段虚拟等待窗口，宿主时间和指令预算继续由 `--timeout` 与 `--instructions` 约束。

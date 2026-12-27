@@ -237,12 +237,18 @@ def doctor():
         result["runtime"] = {"name": DEFAULT_RUNTIME, "error": str(error)}
         result["ok"] = False
     if result["ok"]:
+        from unicorn.arm64_const import UC_ARM64_REG_X8
+        from .android.runtime import Android
         from .core.machine import Machine
         m = Machine()
+        android = Android(m)
         m.map(0x100000, 4096, 5, "doctor.synthetic")
         m.write(0x100000, bytes.fromhex("00040091c0035fd6"), force=True)  # add x0,x0,#1; ret
         result["arm64_add"] = m.call(0x100000, [41]) == 42
-        result["ok"] &= result["arm64_add"]
+        m.write(0x100010, bytes.fromhex("010000d4c0035fd6"), force=True)  # svc #0; ret
+        pid = m.call(0x100010, registers={UC_ARM64_REG_X8: 172})
+        result["kernel"] = {"backend": "rust", "getpid": pid == android.pid and android.kernel.stats().get(172) == 1}
+        result["ok"] &= result["arm64_add"] and result["kernel"]["getpid"]
     return result
 
 

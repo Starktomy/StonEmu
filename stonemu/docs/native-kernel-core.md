@@ -1,18 +1,34 @@
 # Rust 宿主内核
 
-ARM64 客体在 Unicorn 中执行，宿主扩展通过 PyO3 接入 CPython。直接运行源码时，首次导入会用 Cargo 编译锁定的依赖，后续运行复用当前构建。安装 wheel 时直接加载其中的 `stonemu.kernel._kernel`。没有 Python 内核回退路径。
+ARM64 客体在 Unicorn 中执行。每个 Android 进程持有自己的 Rust `Kernel`，通过 PyO3 接入 CPython。客体 `svc` 和 bionic 的 `syscall` 导入都进入 `syscall.rs`，分别按原始负 errno 和 libc 的线程局部 errno 返回。没有 Python 内核回退路径。
+
+这里实现的是 Linux ARM64 用户态 ABI 的一个子集。运行时不启动 Linux 内核镜像。真实 API 33 的 ART、Framework、bionic 和原生 Looper 继续在客体执行。
+
+## 实现范围
+
+| Rust 源文件 | 内核职责 | 宿主适配 |
+|---|---|---|
+| `syscall.rs`、`process.rs` | 寄存器解码、错误返回、资源限制、进程控制和向量写入 | 提供可重放的熵、时钟、日志和设备数据 |
+| `context.rs`、`scheduler.rs`、`wait.rs` | clone、寄存器上下文切换、运行队列、futex、信号等待和虚拟时钟 | 保存线程记录，接入 Unicorn、动态 TLS、设备回调和跨进程条件变量 |
+| `io.rs`、`transport.rs`、`vfs.rs` | 描述符、管道、离线套接字、eventfd、epoll、文件和目录状态 | 解析 Android 特殊路径，提供文件元数据和设备读写 |
+| `memory.rs`、`mapping.rs`、`ashmem.rs` | 虚拟地址区间、共享页、映射权限、mremap 决策、ashmem ioctl | 将页绑定到 Unicorn，执行文件填充、写回和回滚 |
+| `binder.rs` | 命令解析、句柄、引用、分配器、事务队列、同步调用栈和死亡通知 | 处理 Parcel、跨进程对象和 FD 转移，调用系统服务 |
+
+线程按指令预算轮转。阻塞时先保存 CPU 上下文，其他线程仍可继续运行。可运行队列为空时才推进虚拟时间。同一时间点的设备事件先于 epoll 超时处理。异步信号处理函数、完整 Linux 网络栈及所有 Android 系统服务仍未覆盖。
 
 ## 构建与验证
 
-需要 CPython 3.10 以上版本、Rust stable 和本机链接器。Windows 使用 MSVC 工具链及 Windows SDK。首次编译需要访问 crates.io 或预先缓存 `Cargo.lock` 中的依赖。
+源码构建需要 CPython 3.10 或更高版本、Rust stable 和本机链接器。Windows 使用 MSVC 工具链及 Windows SDK。首次编译需要访问 crates.io 或预先缓存 `Cargo.lock` 中的依赖。源码运行时，首次加载会执行 `cargo build --release --locked`，按平台和源码摘要在 `target/host/` 下缓存加载副本。安装 wheel 时直接加载其中的 `stonemu.kernel._kernel`。
 
 ```powershell
 cargo test --locked --manifest-path stonemu/native/kernel_core/Cargo.toml
+python -m stonemu doctor
 python -m unittest stonemu.tests.test_native_threads stonemu.tests.test_native_core
+python -m stonemu.verify
 python -m pip wheel . --no-deps --wheel-dir dist
 ```
 
-每个客体进程独立持有运行队列。Rust 管理可运行线程、futex FIFO、位集唤醒、重排和虚拟时钟截止时间。Unicorn 停在系统调用边界后由宿主恢复相应线程的寄存器。阻塞客体线程不需要阻塞执行该进程的宿主线程。
+`doctor` 在 Unicorn 中执行 `svc #0`，检查返回 PID 和 Rust 中的系统调用计数。ART 报告的 `kernel.syscalls` 按系统调用号统计次数。新增系统调用行为测试应使用客体 ARM64 指令或 bionic 导出函数，覆盖寄存器、指针校验和返回值编码。
 
 ## C 接口
 
