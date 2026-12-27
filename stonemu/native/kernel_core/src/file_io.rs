@@ -19,6 +19,7 @@ fn check(m: &Obj, ptr: u64, size: u64, prot: u32) -> PyResult<bool> {
     contains(m, ptr, size, prot)
 }
 
+#[pyfunction]
 pub fn read(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     if size > MAX {
         return Err(ExecutionError::new_err("VFS read budget"));
@@ -119,14 +120,15 @@ pub fn read(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     Ok(length)
 }
 
+#[pyfunction]
 pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     if size > MAX {
         return Err(ExecutionError::new_err("VFS write budget"));
     }
-    if !check(m, ptr, size, 1)? {
-        return fail(a, 14);
-    }
     if fd == 1 || fd == 2 {
+        if !check(m, ptr, size, 1)? {
+            return fail(a, 14);
+        }
         m.call_method1("read", (ptr, size))?;
         let event = PyDict::new(m.py());
         event.set_item("fd", fd)?;
@@ -149,6 +151,9 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
         if !row.call_method1("get", ("logd", false))?.is_truthy()? {
             return fail(a, 89);
         }
+        if !check(m, ptr, size, 1)? {
+            return fail(a, 14);
+        }
         return a
             .getattr("logcat")?
             .call_method1("datagram", (m.call_method1("read", (ptr, size))?,))?
@@ -167,6 +172,9 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
             && !row.call_method1("get", ("duplex", false))?.is_truthy()?
         {
             return fail(a, 9);
+        }
+        if !check(m, ptr, size, 1)? {
+            return fail(a, 14);
         }
         let candidate = row.call_method1("get", ("write_pipe",))?;
         let pipe = if candidate.is_none() {
@@ -202,6 +210,9 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
             .getattr("LOG_DEVICES")?
             .call_method1("get", (device,))?;
         if !channel.is_none() {
+            if !check(m, ptr, size, 1)? {
+                return fail(a, 14);
+            }
             return a
                 .getattr("logcat")?
                 .call_method1("append", (channel, m.call_method1("read", (ptr, size))?))?
@@ -211,6 +222,9 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     }
     if flags & 3 == 0 {
         return fail(a, 9);
+    }
+    if !check(m, ptr, size, 1)? {
+        return fail(a, 14);
     }
     let bytes = m.call_method1("read", (ptr, size))?.extract::<Vec<u8>>()?;
     let result = vfs::write_file(&a.getattr("vfs")?, &row, &PyBytes::new(m.py(), &bytes))?;
@@ -226,6 +240,7 @@ const O_TRUNC: u64 = 0x200;
 const O_DIRECTORY: u64 = 0x4000;
 const O_NOFOLLOW: u64 = 0x20000;
 
+#[pyfunction]
 pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
     let allowed = 3
         | O_CREAT
@@ -348,6 +363,7 @@ pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
         .extract()
 }
 
+#[pyfunction]
 pub fn close(a: &Obj, fd: u64) -> PyResult<i64> {
     let table = a.getattr("fds")?;
     let record = table.call_method1("get", (fd,))?;
@@ -391,6 +407,7 @@ pub fn close(a: &Obj, fd: u64) -> PyResult<i64> {
     Ok(0)
 }
 
+#[pyfunction]
 pub fn getdents(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     if size > MAX {
         return Err(ExecutionError::new_err("getdents64 size budget"));
@@ -521,6 +538,7 @@ fn write_stat(a: &Obj, m: &Obj, ptr: u64, data: &[u8; 128]) -> PyResult<i64> {
     Ok(0)
 }
 
+#[pyfunction]
 pub fn fstat(a: &Obj, m: &Obj, fd: u64, ptr: u64) -> PyResult<i64> {
     let table = a.getattr("fds")?;
     let row = table.call_method1("get", (fd,))?;

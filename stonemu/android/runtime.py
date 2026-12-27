@@ -20,7 +20,7 @@ from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .properties import LONG_FLAG, LONG_OFFSET, PROP_INFO_SIZE, PROP_NAME_MAX, encode_prop_info, legacy_value
 from .vfs import MemoryVFS, O_PATH
-from .logcat import LOG_DEVICES, Logcat
+from .logcat import Logcat
 from . import memory, mounts
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
@@ -543,6 +543,11 @@ class Android(SyscallHandler):
         self.m.write(self.errno, struct.pack("<i", code))
         return -1
 
+    def _kernel_result(self, result, fault=None):
+        if result == -14 and fault is not None:
+            raise ExecutionError(fault)
+        return self.error(-result) if result < 0 else result
+
     def _real_free(self):
         if getattr(self, "_real_free_address", 0):
             return self._real_free_address
@@ -733,11 +738,10 @@ class Android(SyscallHandler):
         self._sub("access", lambda m: self._access(self._vfs_path(m, m.reg(0)), m.reg(1)))
         self._sub("readlink", lambda m: self._readlink(self._vfs_path(m, m.reg(0)), m.reg(1), m.reg(2)))
         self._sub("stat", lambda m: self._stat(m.cstr(m.reg(0)).decode(), m.reg(1)))
-        self._sub("fstat", lambda m: self._stat_record(self.fds[m.reg(0)]["file"], m.reg(1)) if m.reg(0) in self.fds else self.error(9))
+        self._sub("fstat", lambda m: self._kernel_result(kernel.fstat(self, self.m, m.reg(0), m.reg(1))))
         for name, query in (("statfs", kernel.statfs), ("fstatfs", kernel.fstatfs)):
             def statfs_import(m, query=query):
-                result = query(self, m.reg(0), m.reg(1))
-                return self.error(-result) if result < 0 else result
+                return self._kernel_result(query(self, m.reg(0), m.reg(1)))
             self._sub(name, statfs_import)
             self._sub(name + "64", statfs_import)
         self._sub("fopen", self._fopen)
@@ -1033,83 +1037,17 @@ class Android(SyscallHandler):
         return result
 
     def _getdents64(self, fd, pointer, size):
-        if size > 16 * 1024 * 1024:
-            raise ExecutionError("getdents64 size budget")
-        record = self.fds.get(fd)
-        if record is None:
-            return self.error(9)
-        if record["flags"] & O_PATH:
-            return self.error(9)
-        if not record.get("directory"):
-            return self.error(20)
-        entries = self._directory_entries(record["path"])
-        start = record["dir_index"]
-        if start >= len(entries):
-            return 0
-        output = bytearray()
-        for index in range(start, len(entries)):
-            name, kind = entries[index][0], entries[index][1]
-            encoded = name.encode("utf-8") + b"\0"
-            reclen = (19 + len(encoded) + 7) & ~7
-            if len(output) + reclen > size:
-                if not output:
-                    return self.error(22)
-                break
-            output += struct.pack("<QqHB", 0x1000 + index, index + 1, reclen, kind) + encoded
-            output += bytes(reclen - 19 - len(encoded))
-            record["dir_index"] = index + 1
-        self.m.write(pointer, bytes(output))
-        return len(output)
+        result = kernel.getdents(self, self.m, fd, pointer, size)
+        return self._kernel_result(result, "getdents64 fault")
 
     def _stat_path(self, path, pointer):
-        return 0 if self._stat_raw(path, pointer) == 0 else self.error(2)
+        return self._kernel_result(self._stat_raw(path, pointer))
 
     def _stat_raw(self, path, pointer, nofollow=False):
         return kernel.stat_path(self, self.m, path, pointer, nofollow)
 
     def _open(self, raw_path, flags):
-        path = raw_path
-        self._sync_file_mmaps(path=path)
-        if flags & O_PATH:
-            return self._open_path_descriptor(path, flags)
-        if flags & ~(3 | 0x40 | 0x80 | 0x4000 | 0x8000 | 0x200 | 0x400 | 0x800 | 0x80000 | 0x20000) or flags & 3 == 3:
-            raise Unsupported(f"VFS open flags {flags:#x}")
-        if flags & 0x20000 and self.vfs.readlink(path) is not None:
-            return self.error(40)
-        if flags & 0x4000:
-            if flags & (0x40 | 0x80 | 0x200 | 0x400):
-                return self.error(22)
-            if flags & 3:
-                return self.error(21)
-            if path not in self.directories:
-                return self.error(20 if self.vfs.is_file(path) else 2)
-            pseudo = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o040755,
-                      "inode": self.inodes.get(path, 0)}
-            return self._store_open_file(path, pseudo, flags, directory=True)
-        if path in self.directories:
-            return self.error(21)  # EISDIR for a regular open.
-        file = self.vfs.lookup(path)
-        if file is None:
-            if not flags & 0x40:
-                return self.error(2)
-            if self.vfs.protected(path):
-                return self.error(30)
-            if posixpath.dirname(path) not in self.directories:
-                return self.error(2)
-            file = self.files[path] = {"content": bytearray(), "mtime": self.now // 10**9, "mode": 0o100600,
-                                "inode": self.inodes.get(path, 0)}
-        elif flags & 0x40 and flags & 0x80:
-            return self.error(17)
-        if file.get("socket"):
-            return self.error(6)
-        if file.get("readonly") and flags & (3 | 0x200):
-            return self.error(13)
-        if flags & 0x200 and not file.get("device"):
-            if not flags & 3:
-                return self.error(22)
-            memory.trim_cache(file, 0)
-            file["content"] = b""
-        return self._store_open_file(path, file, flags)
+        return self._kernel_result(kernel.open(self, self.m, raw_path, flags))
 
     def _open_path_descriptor(self, path, flags):
         flags &= O_PATH | 0x4000 | 0x20000 | 0x80000
@@ -1144,102 +1082,12 @@ class Android(SyscallHandler):
         return fd
 
     def _read(self, fd, pointer, size):
-        if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
-            return self.error(9)
-        if size > 16 * 1024 * 1024:
-            raise ExecutionError("VFS read budget")
-        record = self.fds[fd]
-        if "binder" in record:
-            return self.error(22)
-        if "eventfd" in record:
-            result = kernel.counter_io(self, record, pointer, size, False)
-            return self.error(-result) if result < 0 else result
-        if "epoll" in record:
-            return self.error(22)
-        if record.get("socket") and "pipe" not in record:
-            return self.error(11)
-        if "pipe" in record:
-            if not record["read"]:
-                return self.error(9)
-            if size == 0:
-                return 0
-            data = record["pipe"].recv(size)
-            if data is not None:
-                if data:
-                    self.m.write(pointer, data)
-                return len(data)
-            if record["flags"] & 0x800:
-                return self.error(11)
-            raise Unsupported("blocking pipe read would stall the single-thread harness")
-        if record["flags"] & 3 == 1 or record.get("directory"):
-            return self.error(21 if record.get("directory") else 9)
-        if "ashmem" in record["file"]:
-            area = record["file"]["ashmem"]
-            if not area["size"]:
-                return 0
-            if area["data"] is None:
-                return self.error(9)
-            n = min(size, max(0, area["size"] - record["position"]))
-            if n:
-                self.m.write(pointer, area["data"][record["position"]:record["position"] + n])
-                record["position"] += n
-            return n
-        if record["file"].get("device"):
-            data = self.vfs.resolver.read_device(self, record["file"]["device"], size)
-            if data:
-                self.m.write(pointer, data)
-            return len(data)
-        data = memory.read_file(record["file"], record["position"], size)
-        self.m.write(pointer, data)
-        record["position"] += len(data)
-        record["eof"] = len(data) < size
-        return len(data)
+        result = kernel.read(self, self.m, fd, pointer, size)
+        return self._kernel_result(result, "VFS read fault")
 
     def _write(self, fd, pointer, size):
-        if size > 16 * 1024 * 1024:
-            raise ExecutionError("VFS write budget")
-        record = self.fds.get(fd)
-        if record is not None and record["flags"] & O_PATH:
-            return self.error(9)
-        if fd in (1, 2):
-            self.m.read(pointer, size)
-            self.m.event("target-output", fd=fd, bytes=size)  # No secret payloads in default logs.
-            return size
-        if record is None:
-            return self.error(9)
-        if "binder" in record:
-            return self.error(22)
-        if "eventfd" in record:
-            result = kernel.counter_io(self, record, pointer, size, True)
-            return self.error(-result) if result < 0 else result
-        if "epoll" in record:
-            return self.error(22)
-        if record.get("socket") and "pipe" not in record:
-            if not record.get("logd"):
-                return self.error(89)
-            return self.logcat.datagram(self.m.read(pointer, size))
-        if "pipe" in record:
-            if record["read"] and not record.get("duplex"):
-                return self.error(9)
-            pipe = record.get("write_pipe", record["pipe"])
-            result = pipe.send(self.m.read(pointer, size))
-            if result == -11 and not record["flags"] & 0x800:
-                raise Unsupported("blocking pipe write would stall the single-thread harness")
-            return self.error(-result) if result < 0 else result
-        if record.get("directory"):
-            return self.error(21)
-        if not record["flags"] & 3:
-            return self.error(9)
-        if record["file"].get("device"):
-            if "ashmem" in record["file"]:
-                return self.error(22)
-            if record["file"]["device"] in LOG_DEVICES:
-                return self.logcat.append(LOG_DEVICES[record["path"]], self.m.read(pointer, size))
-            return size
-        result = kernel.write_file(self.vfs, record, self.m.read(pointer, size))
-        if result == -27:
-            raise ExecutionError("VFS file budget")
-        return result
+        result = kernel.write(self, self.m, fd, pointer, size)
+        return self._kernel_result(result, "VFS write fault")
 
     def _duplicate(self, fd, low=10, *, fixed=False, cloexec=False):
         if fd not in self.fds:
@@ -1254,25 +1102,7 @@ class Android(SyscallHandler):
         return low
 
     def _close(self, fd):
-        if fd not in self.fds:
-            return self.error(9)
-        record = self.fds[fd]
-        self._sync_file_mmaps(fd=fd)
-        del self.fds[fd]
-        if "binder" in record and not self.fds.has_alias(record):
-            record["binder"].close()
-        if ("pipe" in record or "eventfd" in record) and not self.fds.has_alias(record):
-            if self.binder_domain is not None and self.binder_domain.shared_files:
-                with self.binder_domain.lock():
-                    self.binder_domain.release_open_file(record)
-            else:
-                record["poll_closed"] = True
-                if record.get("duplex"):
-                    record["pipe"].read_closed = True
-                    record["write_pipe"].write_closed = True
-                elif "pipe" in record:
-                    setattr(record["pipe"], "read_closed" if record["read"] else "write_closed", True)
-        return 0
+        return self._kernel_result(kernel.close(self, fd))
 
     def _close_file_record(self, record):
         """Close every guest descriptor that still refers to an open file record."""
@@ -1305,22 +1135,6 @@ class Android(SyscallHandler):
 
     def _stat(self, path, pointer):
         return self._stat_path(path, pointer)
-
-    def _stat_record(self, file, pointer, path=None):
-        # Linux AArch64 asm-generic struct stat, 128 bytes (not host CRT stat).
-        data = bytearray(128)
-        inode = file.get("inode", self.inodes.get(path, 0) if path is not None else 0)
-        struct.pack_into("<Q", data, 8, inode)
-        struct.pack_into("<II", data, 16, file["mode"], 1)
-        struct.pack_into("<II", data, 24, file.get("uid", self.uid), file.get("gid", self.uid))
-        struct.pack_into("<Q", data, 32, file.get("rdev", 0))
-        struct.pack_into("<q", data, 48, len(file["content"]))
-        struct.pack_into("<i", data, 56, 4096)
-        struct.pack_into("<q", data, 64, (len(file["content"]) + 511) // 512)
-        for off in (72, 88, 104):
-            struct.pack_into("<q", data, off, file["mtime"])
-        self.m.write(pointer, data)
-        return 0
 
     def _fopen(self, m):
         mode = m.cstr(m.reg(1)).decode()
