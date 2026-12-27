@@ -321,6 +321,7 @@ class AndroidTests(unittest.TestCase):
         present = m.alloc(b"/fixture\0")
         self.assertEqual(raw(79, 0xFFFFFF9C, present, stat, 0), 0)
         self.assertEqual(struct.unpack("<q", m.read(stat + 48, 8))[0], 5)
+        self.assertEqual(raw(79, 0xFFFFFF9C, present, 0, 0), -14)
         self.assertEqual(raw(48, 0xFFFFFF9C, missing, 0, 0), -2)
         self.assertEqual(raw(48, 0xFFFFFF9C, present, 4, 0), 0)
         mask = m.alloc(8)

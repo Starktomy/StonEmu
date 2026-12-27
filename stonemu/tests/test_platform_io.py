@@ -100,6 +100,9 @@ class PlatformIOTests(unittest.TestCase):
         self.assertEqual(self.raw(78, -100, link, self.buf, 64), -2)
         self.assertEqual(self.read("/dev/null"), b"")
         self.assertEqual(self.a.vfs.readlink("/proc/self/exe"), "/system/bin/app_process64")
+        exe = self.m.alloc(b"/proc/self/exe\0")
+        self.assertEqual(self.raw(79, -100, exe, self.buf, 0x100), 0)
+        self.assertEqual(struct.unpack("<I", self.m.read(self.buf + 16, 4))[0], 0o120777)
 
     def test_guest_mounts_and_statfs(self):
         m, _, _ = self.work.build(environment={

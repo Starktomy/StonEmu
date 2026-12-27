@@ -1065,17 +1065,7 @@ class Android(SyscallHandler):
         return 0 if self._stat_raw(path, pointer) == 0 else self.error(2)
 
     def _stat_raw(self, path, pointer, nofollow=False):
-        record = self.vfs.lookup(path)
-        target = self.vfs.readlink(path) if nofollow else None
-        if target is not None:
-            record = {"content": target.encode(), "mtime": self.now // 10**9, "mode": 0o120777}
-        elif path in self.directories:
-            record = {"content": bytearray(), "mtime": self.now // 10**9,
-                      "mode": 0o040755, "inode": self.inodes.get(path, 0)}
-        elif record is None:
-            return -2
-        self._stat_record(record, pointer, path)
-        return 0
+        return kernel.stat_path(self, self.m, path, pointer, nofollow)
 
     def _open(self, raw_path, flags):
         path = raw_path

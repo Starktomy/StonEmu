@@ -30,6 +30,7 @@ fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vfs::register(m)?;
     m.add_function(wrap_pyfunction!(file_io::statfs, m)?)?;
     m.add_function(wrap_pyfunction!(file_io::fstatfs, m)?)?;
+    m.add_function(wrap_pyfunction!(file_io::stat_path, m)?)?;
     m.add_class::<syscall::Kernel>()?;
     Ok(())
 }
