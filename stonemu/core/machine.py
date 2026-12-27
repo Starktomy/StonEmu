@@ -13,6 +13,7 @@ from unicorn import arm64_const as a
 
 from ..errors import ArtifactError, ExecutionError
 from ..debugger import ProbeDebugger
+from ..kernel.host import kernel
 from .backend import UnicornBackend
 
 PAGE = 4096
@@ -49,7 +50,6 @@ class Machine:
         self._event_budget = None
         self.recent = deque(maxlen=64)
         self._region_index = None
-        self._reservation_index = None
         self.callbacks = {}
         self.debugger = ProbeDebugger()
         self.debugger.attach(self)
@@ -85,7 +85,7 @@ class Machine:
         self.free_blocks = []
         self.boundary_allocations = {}
         self.tail_target = None
-        self.reservations = []
+        self.reservations = kernel.Reservations()
         self.shared_views = []
         self.mmap_min = 0x10000
         self.mmap_base = self.mmap_next = 0x500000000000
@@ -263,24 +263,18 @@ class Machine:
         return False
 
     def _reservation(self, address, size):
-        if self._reservation_index is None:
-            ordered = sorted(self.reservations, key=lambda item: item["address"])
-            self._reservation_index = ([item["address"] for item in ordered], ordered)
-        starts, ordered = self._reservation_index
-        index = bisect_right(starts, address) - 1
-        if index < 0:
+        if not 0 <= address <= MASK64 or not 0 <= size <= MASK64:
             return None
-        item = ordered[index]
-        if item["address"] <= address and address + size <= item["address"] + item["size"]:
-            return item
-        return None
+        return self.reservations.lookup(address, size)
+
+    def _can_extend(self, address, length):
+        return self._range_free(address, length, minimum=self.mmap_min)
 
     def _range_free(self, address, size, *, minimum=None):
         end = address + size
         return ((self.mmap_base if minimum is None else minimum) <= address and end <= self.mmap_limit and
                 not any(r.address < end and address < r.address + r.size for r in self.regions) and
-                not any(item["address"] < end and address < item["address"] + item["size"]
-                        for item in self.reservations))
+                self.reservations.free(address, size))
 
     def find_mmap_space(self, size):
         """Keep the normal replay order, then search holes when the cursor cannot fit."""
@@ -307,25 +301,12 @@ class Machine:
         self.mmap_next = max(self.mmap_next, address + size)
         item = {"address": address, "size": size, "label": label, "backing": backing}
         self.reservations.append(item)
-        self._reservation_index = None
         return address
 
     def _release_reservation(self, address, size):
         """Drop only the specified subrange. A released hole is distinct from PROT_NONE."""
-        item = self._reservation(address, size)
-        if item is None:
+        if not self.reservations.release(address, size):
             raise ExecutionError("unmap outside an mmap reservation")
-        start, stop = item["address"], item["address"] + item["size"]
-        end = address + size
-        self.reservations.remove(item)
-        if start < address:
-            self.reservations.append(dict(item, size=address - start))
-        if end < stop:
-            right = dict(item, address=end, size=stop - end)
-            if "offset" in right:
-                right["offset"] += end - start
-            self.reservations.append(right)
-        self._reservation_index = None
 
     def mmap_anonymous(self, size, permissions, *, label="mmap", hint=0):
         return self.mmap_new(size, permissions, label, backing="anonymous", hint=hint)
@@ -338,7 +319,7 @@ class Machine:
         cursor = self.mmap_next
         address = self.reserve(size, label, backing=backing, hint=hint)
         if max_prot != 7:
-            self.reservations[-1]["max_prot"] = max_prot
+            self._reservation(address, size)["max_prot"] = max_prot
         if backing == "anonymous" and not permissions:
             return address
         mapped = False
@@ -390,7 +371,6 @@ class Machine:
         if item["backing"] != "anonymous" or backing != "anonymous" or item.get("wipe_on_fork"):
             self._release_reservation(address, size)
             self.reservations.append(dict(address=address, size=size, label=label, backing=backing, max_prot=max_prot))
-            self._reservation_index = None
         return address
 
     def _clear_pages(self, address, size):
@@ -651,7 +631,7 @@ class Machine:
             self.regions.extend(created)
             if shared is not None:
                 self.shared_views.append((target, target + new_size, *shared))
-            self._region_index = self._reservation_index = None
+            self._region_index = None
         self.mmap_next = max(self.mmap_next, target + new_size)
         self.flush()
 

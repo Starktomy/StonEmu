@@ -7,6 +7,7 @@ import mmap
 import unicorn as u
 
 from ..interfaces import Backend
+from ..kernel.host import kernel
 
 
 class UnicornBackend(Backend):
@@ -29,6 +30,9 @@ class UnicornBackend(Backend):
         self.raw.mem_map(address, size, permissions)
 
     def mem_map_shared(self, address, size, permissions, data, offset):
+        if isinstance(data, kernel.Pages):
+            self.raw.mem_map_ptr(address, size, permissions, data.pointer(offset, size))
+            return
         if not isinstance(data, bytearray) or offset < 0 or offset + size > len(data):
             raise ValueError("shared mapping outside backing allocation")
         # Machine keeps the fixed-size buffer alive until the last alias is unmapped.

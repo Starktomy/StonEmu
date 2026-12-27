@@ -1,13 +1,13 @@
 """AArch64 mapping operations for the Android 13 guest."""
+import sys
+
 from ..core.machine import MASK64, PAGE
+from ..kernel.host import kernel
 from ..errors import ExecutionError, Unsupported
 from . import ashmem
 from .vfs import O_PATH
 
 
-MREMAP_MAYMOVE = 1
-MREMAP_FIXED = 2
-MREMAP_DONTUNMAP = 4
 MAX_LENGTH = 1 << 40
 ADDRESS_MASK = (1 << 56) - 1
 # Linux 5.15 UAPI values, including advice which depends on kernel configuration.
@@ -32,10 +32,10 @@ def _file_cache(android, file):
     buffers = {id(buf): len(buf) for _, _, buf, _ in m.shared_views if buf is not cache}
     if size + sum(buffers.values()) > m.max_memory:
         raise ExecutionError("shared file backing budget exceeded")
-    data = bytearray(size)
+    data = kernel.Pages(size)
     data[:len(file["content"])] = file["content"]
     if cache is not None:
-        data[:len(cache)] = cache
+        data[:len(cache)] = cache[:]
         m.replace_shared_buffer(cache, data)
     file["mapped"] = data
     return data
@@ -134,48 +134,20 @@ def munmap(android, address, length, *_):
 
 def mremap(android, address, old_length, new_length, flags, target, *_):
     # Android common 5.15 strips an arm64 tag only from the source pointer.
-    result = _remap(android, address & ADDRESS_MASK, old_length, new_length, flags, target)
+    try:
+        result = kernel.remap(android, sys.modules[__name__], address & ADDRESS_MASK,
+                              old_length, new_length, flags, target)
+    except (ExecutionError, MemoryError):
+        result = -12
     android.m.substitute("mremap", address=hex(address), old_length=hex(old_length),
                          new_length=hex(new_length), flags=hex(flags), target=hex(target),
                          result=hex(result))
     return result
 
 
-def _remap(android, address, old_length, new_length, flags, target):
+def _commit_remap(android, item, address, old_size, target, new_size, prot, fixed, keep):
+    """Apply a Rust-validated move and rebind the corresponding Unicorn aliases."""
     m = android.m
-    fixed = bool(flags & MREMAP_FIXED)
-    keep = bool(flags & MREMAP_DONTUNMAP)
-    may_move = bool(flags & MREMAP_MAYMOVE)
-    if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) or
-            ((fixed or keep) and not may_move) or (keep and old_length != new_length) or
-            address % PAGE or not new_length or
-            max(old_length, new_length) > MASK64 - (PAGE - 1)):
-        return -22
-    old_size, new_size = _page_size(old_length), _page_size(new_length)
-    if fixed and (target % PAGE or target + new_size > 1 << 56 or
-                  (address < target + new_size and target < address + (old_size or PAGE))):
-        return -22
-    if new_size > MAX_LENGTH:
-        return -12
-    item = m._reservation(address, old_size or 1)
-    if item is None:
-        return -14
-    if not old_size and (not may_move or not item.get("shared")):
-        return -22
-    if new_size <= old_size and not (fixed or keep):
-        if new_size < old_size:
-            error = munmap(android, address + new_size, old_size - new_size)
-            if error:
-                return error
-        return address
-    checked = min(old_size or PAGE, new_size)
-    spans = list(m.mapped_spans(address, checked))
-    permissions = {r.permissions for r in spans}
-    if sum(r.size for r in spans) < checked:
-        permissions.add(0)
-    if len(permissions) != 1:
-        return -14
-    prot = permissions.pop()
     shared = initial = None
     store = item.get("store")
     kind = item["backing"]
@@ -183,8 +155,6 @@ def _remap(android, address, old_length, new_length, flags, target):
         if store is not None:
             offset = item["offset"] + address - item["address"]
             length = len(store["content"]) if kind == "vfs" else len(store["data"])
-            if offset + new_size > _page_size(length):
-                return -95  # SIGBUS beyond the backing allocation is not simulated.
             if item["shared"]:
                 shared = (_file_cache(android, store) if kind == "vfs" else store["data"], offset)
             else:
@@ -196,17 +166,8 @@ def _remap(android, address, old_length, new_length, flags, target):
                         m.backend.mem_write(dst + i, bytes(data).ljust(n, b"\0"))
         if fixed:
             dest = m._reservation(target, new_size)
-            if not dest and not m._range_free(target, new_size):
-                return -12
             if dest and dest["backing"] == "vfs":
                 android._sync_file_mmaps(start=target, end=target + new_size)
-        elif (old_size and not keep and address + old_size == item["address"] + item["size"]
-              and m._range_free(address + old_size, new_size - old_size, minimum=m.mmap_min)):
-            target = address
-        elif may_move:
-            target = m.find_mmap_space(new_size)
-        else:
-            return -12
         if kind == "vfs" and old_size:
             android._sync_file_mmaps(start=address, end=address + old_size)
         m.remap(address, old_size, target, new_size, prot, keep=keep,

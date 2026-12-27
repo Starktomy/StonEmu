@@ -2,6 +2,7 @@
 import struct
 
 from ..errors import ExecutionError
+from ..kernel.host import kernel
 
 PAGE = 4096
 LIMIT = 64 * 1024 * 1024
@@ -74,7 +75,7 @@ def mmap(android, area, length, prot, flags, offset):
                 buffers[id(data)] = len(data)
         if total + sum(buffers.values()) > m.max_memory:
             return -12
-        area["data"] = bytearray(total)
+        area["data"] = kernel.Pages(total)
     name = area["name"].decode(errors="replace")
     try:
         label = f"ashmem:{name}@{m.find_mmap_space(size):x}"
