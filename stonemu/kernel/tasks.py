@@ -561,3 +561,26 @@ class TaskScheduler:
     def summary(self):
         return [{"tid": task.tid, "tls": hex(task.tls), "blocked": task.wait.copy() if task.wait else None}
                 for task in self.tasks.values()]
+
+    def shutdown(self):
+        """Discard guest worker contexts after the owning process has stopped.
+
+        Native helper workers are guest threads even though their producer is
+        controlled by the host.  Closing the process must release their saved
+        Unicorn contexts, wait queues and timers without attempting another
+        guest execution turn.
+        """
+        if self.running:
+            raise ExecutionError("cannot shut down a running guest scheduler")
+        children = [task for task in self.tasks.values() if task is not self.main]
+        self.ready.clear()
+        self.waiters.clear()
+        self._timers.clear()
+        self.main.wait = None
+        self.main.poll_file = None
+        self.main.binder_wait = None
+        self.tasks = {self.main.tid: self.main}
+        self.current = self.main
+        self.suspended = False
+        self._epoll_boundary = None
+        self.machine.event("task-scheduler-shutdown", children=len(children))

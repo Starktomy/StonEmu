@@ -166,9 +166,8 @@ class SystemServices:
             self.device_configuration = j.parcel_bytes(clazz, j.new(clazz))
             self._prepare_settings(j)
             self.windows = WindowSessions(domain, j, display, configuration)
-            self.vsync_pool = NativeVsyncPool.create(android)
-            self.input_pool = NativeInputPool.create(android)
-            self.windows.input_pool = self.input_pool
+            self.vsync_pools = {}
+            self.input_pools = {}
 
     def _prepare_settings(self, j):
         application_class = j.cls("android/content/pm/ApplicationInfo")
@@ -508,7 +507,8 @@ class SystemServices:
             # strong Binder, without a Java exception header.
             return ParcelWriter(exception=False).binder(self.surface_composer_client).finish()
         if code == 4:  # ISurfaceComposer::CREATE_DISPLAY_EVENT_CONNECTION
-            native = self.vsync_pool.take(process.android) if self.vsync_pool is not None else None
+            native = self._events_for(process.android)[0]
+            native = native.take(process.android) if native is not None else None
             connection = DisplayEventConnection(process.android, native=native)
             node = BinderNode(descriptor=DISPLAY_EVENT_CONNECTION, handler=connection.dispatch, pinned=True)
             return ParcelWriter(exception=False).binder(node).finish()
@@ -524,6 +524,24 @@ class SystemServices:
     @staticmethod
     def _surface_composer_client(process, code, reader, flags):
         return ParcelWriter(exception=False).finish()
+
+    def _events_for(self, android):
+        """Create native event pools inside the owning ART process."""
+        pid = android.pid
+        if pid not in self.vsync_pools:
+            self.vsync_pools[pid] = NativeVsyncPool.create(android)
+            self.input_pools[pid] = NativeInputPool.create(android)
+            self.windows.input_pools[pid] = self.input_pools[pid]
+        return self.vsync_pools[pid], self.input_pools[pid]
+
+    def close_process(self, android):
+        pid = android.pid
+        self.windows.close_process(android)
+        vsync = self.vsync_pools.pop(pid, None)
+        if vsync is not None:
+            vsync.close(android)
+        self.input_pools.pop(pid, None)
+        self.running.pop(pid, None)
 
 
 def install_system_services(j, android):

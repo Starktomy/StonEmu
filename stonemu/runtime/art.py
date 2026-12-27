@@ -510,24 +510,25 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                 except (ResearchError, OSError):
                     pass
                 result["stage"] = stage
-        result.update(loader=loader.summary(), constructors=loader.initialization_reports,
-                      substitutions=machine.substitutions, logcat=list(android.logcat.records),
-                      deferred_threads=android.deferred_threads, committed_guest_bytes=sum(r.size for r in machine.regions),
-                      memory_budget=machine.max_memory, event_overflow=machine.event_overflow)
-        if android.scheduler:
-            result["tasks"] = android.scheduler.summary()
         if android.binder_domain is not None:
             domain = android.binder_domain
             if domain.platform_services is not None:
                 with domain.lock():
-                    domain.platform_services.running.pop(android.pid, None)
-                    domain.platform_services.windows.close_process(android)
+                    domain.platform_services.close_process(android)
             if binder_domain is None:
                 result["binder"] = list(android.binder_domain.events)
             else:
                 for process in tuple(binder_domain.processes):
                     if process.android is android:
                         process.close()
+        if android.scheduler:
+            android.scheduler.shutdown()
+        result.update(loader=loader.summary(), constructors=loader.initialization_reports,
+                      substitutions=machine.substitutions, logcat=list(android.logcat.records),
+                      deferred_threads=android.deferred_threads, committed_guest_bytes=sum(r.size for r in machine.regions),
+                      memory_budget=machine.max_memory, event_overflow=machine.event_overflow)
+        if android.scheduler:
+            result["tasks"] = android.scheduler.summary()
     return result
 
 

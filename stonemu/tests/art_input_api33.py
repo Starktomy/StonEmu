@@ -63,7 +63,7 @@ def main(argv=None):
 
         def inject(android, _jni, _loader, result):
             windows = android.system_services.windows
-            pool = android.system_services.input_pool
+            pool = android.system_services.input_pools.get(android.pid)
             result["input_injection"] = {
                 "native_producers": len(pool.producers) if pool is not None else 0,
                 "touch_true": windows.publish_touch_mode(101, 1, True),

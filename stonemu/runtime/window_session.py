@@ -49,7 +49,7 @@ class WindowSessions:
     def __init__(self, domain, j, display, configuration):
         self.domain = domain
         self.windows = {}
-        self.input_pool = None
+        self.input_pools = {}
         self.pending_input = []
         self.touch_mode = False
         self.compat_scale = _has_compat_scale(j)
@@ -128,7 +128,8 @@ class WindowSessions:
                 response.typed(None)
         elif has_input:
             receive, send = event_channel(process.android, duplex=True)
-            producer = self.input_pool.take(process.android) if self.input_pool is not None else None
+            pool = self.input_pools.get(process.android.pid)
+            producer = pool.take(process.android) if pool is not None else None
             if producer is not None:
                 producer.attach(send)
             # AIDL presence and the InputChannel JNI initialization marker precede libinput's payload.
@@ -217,3 +218,6 @@ class WindowSessions:
         for window in tuple(self.windows):
             if window.owner.android is android:
                 self._remove(window)
+        pool = self.input_pools.pop(android.pid, None)
+        if pool is not None:
+            pool.close(android)

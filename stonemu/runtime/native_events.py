@@ -48,10 +48,11 @@ class NativeVsyncProducer:
         self.control = control
         self.read_file = read_file
         self.write_file = write_file
+        self.stopped = False
 
     def configure(self, rate, one_shot=False):
         machine = self.machine
-        if machine.scheduler is None or not machine.contains(self.control + STOP, 4, 2):
+        if self.stopped or machine.scheduler is None or not machine.contains(self.control + STOP, 4, 2):
             return False
         generation, = struct.unpack("<I", machine.read(self.control + GENERATION, 4))
         machine.write(self.control + RATE, struct.pack("<I", rate), force=True)
@@ -59,6 +60,22 @@ class NativeVsyncProducer:
         machine.write(self.control + GENERATION, struct.pack("<I", (generation + 1) & 0xFFFFFFFF), force=True)
         machine.scheduler.wake(self.control + GENERATION, 1, 0xFFFFFFFF)
         return True
+
+    def close(self):
+        """Stop the guest worker and close its private event descriptors."""
+        if self.stopped:
+            return
+        machine = self.machine
+        if machine.contains(self.control + STOP, 4, 2):
+            generation, = struct.unpack("<I", machine.read(self.control + GENERATION, 4))
+            machine.write(self.control + STOP, struct.pack("<I", 1), force=True)
+            machine.write(self.control + GENERATION, struct.pack("<I", (generation + 1) & 0xFFFFFFFF),
+                          force=True)
+            if machine.scheduler is not None:
+                machine.scheduler.wake(self.control + GENERATION, 1, 0xFFFFFFFF)
+        self.android._close_file_record(self.read_file)
+        self.android._close_file_record(self.write_file)
+        self.stopped = True
 
 
 class NativeVsyncPool:
@@ -70,8 +87,16 @@ class NativeVsyncPool:
             producer = self.producers.pop(0)
             if producer.android is android:
                 return producer
-            producer.configure(0, False)
+            producer.close()
         return None
+
+    def close(self, android=None):
+        producers, self.producers = self.producers, []
+        for producer in producers:
+            if android is None or producer.android is android:
+                producer.close()
+            else:
+                self.producers.append(producer)
 
     @classmethod
     def create(cls, android):
@@ -114,6 +139,8 @@ class NativeInputProducer:
         self.publisher = publisher
         self.channel = channel
         self.attached = False
+        self.send_file = None
+        self.stopped = False
 
     def attach(self, send_file):
         if self.attached:
@@ -125,12 +152,13 @@ class NativeInputProducer:
         android.next_fd = fd + 1
         android.fds[fd] = send_file
         android.fd_flags[fd] = 1
+        self.send_file = send_file
         self.machine.write(self.channel + CHANNEL_FD, struct.pack("<i", fd), force=True)
         self.attached = True
 
     def publish(self, command, event_id, source, value):
         machine = self.machine
-        if not self.attached or machine.scheduler is None:
+        if self.stopped or not self.attached or machine.scheduler is None:
             return False
         head, tail = struct.unpack("<II", machine.read(self.control + INPUT_HEAD, 8))
         if (tail - head) & 0xFFFFFFFF >= INPUT_QUEUE:
@@ -153,6 +181,21 @@ class NativeInputProducer:
     def publish_capture(self, event_id, source, captured):
         return self.publish(3, event_id, source, int(bool(captured)))
 
+    def close(self):
+        if self.stopped:
+            return
+        machine = self.machine
+        if machine.contains(self.control + STOP, 4, 2):
+            generation, = struct.unpack("<I", machine.read(self.control + GENERATION, 4))
+            machine.write(self.control + STOP, struct.pack("<I", 1), force=True)
+            machine.write(self.control + GENERATION, struct.pack("<I", (generation + 1) & 0xFFFFFFFF),
+                          force=True)
+            if machine.scheduler is not None:
+                machine.scheduler.wake(self.control + GENERATION, 1, 0xFFFFFFFF)
+        if self.send_file is not None:
+            self.android._close_file_record(self.send_file)
+        self.stopped = True
+
 
 class NativeInputPool:
     def __init__(self, producers):
@@ -163,7 +206,16 @@ class NativeInputPool:
             producer = self.producers.pop(0)
             if producer.android is android:
                 return producer
+            producer.close()
         return None
+
+    def close(self, android=None):
+        producers, self.producers = self.producers, []
+        for producer in producers:
+            if android is None or producer.android is android:
+                producer.close()
+            else:
+                self.producers.append(producer)
 
     @classmethod
     def create(cls, android):
