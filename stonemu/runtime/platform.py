@@ -6,7 +6,8 @@ from pathlib import Path
 from ..core.elf import MAX_IMAGES
 from ..errors import ArtifactError
 from ..io import child_path, checked_bytes, digest, integer, parse_json, read_bytes, write_json
-from . import ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _validate_platform, _verified_elf, load_manifest
+from . import (ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _system_fonts,
+               _validate_platform, _verified_elf, load_manifest)
 
 DEFAULT_RUNTIME = "api33"
 RUNTIMES = (DEFAULT_RUNTIME, "none")
@@ -76,6 +77,7 @@ def resolve_runtime(name, loaded, packages=None):
     bundle = _library_bundle(path.parent, bundle)
     platform = _platform(path.parent, bundle)
     platform["_tzbytes"] = _resource(path.parent, bundle.get("tzdata"), TZDATA)
+    platform["_fonts"] = _system_fonts(path.parent, bundle)
     platform["tzdata"] = bundle["tzdata"]
     platform["dynamic"] = {key: bundle[key] for key in ("libraries", "platform", "build_properties")}
     extra, matched = select_libraries(path.parent, bundle, loaded, pending, packages)
@@ -147,6 +149,16 @@ def save_runtime(root, profile):
     target.parent.mkdir(parents=True)
     with target.open("xb") as stream:
         stream.write(profile.pop("_tzbytes"))
+    fonts = []
+    for guest, data in profile.pop("_fonts", ()):
+        relative = guest.lstrip("/")
+        output = path.parent / relative
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("xb") as stream:
+            stream.write(data)
+        fonts.append({"guest_path": guest, "file": relative, "sha256": digest(data), "size": len(data)})
+    if fonts:
+        profile["system_fonts"] = fonts
     write_json(path, profile)
     data = read_bytes(path)
     return {"name": DEFAULT_RUNTIME, "api_level": profile["api_level"], "abi": profile["abi"],
@@ -175,6 +187,27 @@ def load_runtime(root, record, images):
         validate_manifest({**profile["dynamic"], "schema": 1, "api_level": 33, "abi": "arm64-v8a"})
     if "tzdata" in profile:
         profile["_tzbytes"] = _resource(root, profile["tzdata"], TZDATA)
+    fonts = profile.get("system_fonts", [])
+    if not isinstance(fonts, list) or len(fonts) > 32:
+        raise ArtifactError("invalid workspace system font records")
+    bound_fonts = []
+    seen_fonts = set()
+    for row in fonts:
+        if not isinstance(row, dict):
+            raise ArtifactError("invalid workspace system font record")
+        guest, relative = row.get("guest_path"), row.get("file")
+        if (not isinstance(guest, str) or not isinstance(relative, str)
+                or not guest.startswith("/system/") or guest != "/" + relative
+                or "\\" in relative or "\0" in relative or "\0" in guest
+                or any(part in ("", ".", "..") for part in relative.split("/"))
+                or guest in seen_fonts):
+            raise ArtifactError("invalid workspace system font path")
+        size = integer(row.get("size"), "workspace system font size", maximum=8 * 1024 * 1024)
+        if not 0 < size <= 8 * 1024 * 1024 or type(row.get("size")) is not int:
+            raise ArtifactError("invalid workspace system font size")
+        bound_fonts.append((guest, checked_bytes(child_path(root, relative), row.get("sha256"), size=size)))
+        seen_fonts.add(guest)
+    profile["_fonts"] = bound_fonts
     actual = {(elf.soname, elf.sha256) for _, elf, _ in images}
     for soname, sha in profile["libraries"].items():
         if not isinstance(sha, str) or (soname, sha) not in actual:
@@ -224,6 +257,8 @@ def mount_runtime(profile, android, images, *, packages=None, strict_elf=False, 
     if "_tzbytes" in profile:
         for path in ("/" + TZDATA, "/system/usr/share/zoneinfo/tzdata"):
             android.vfs.add_system_file(path, profile["_tzbytes"])
+    for path, data in profile.get("_fonts", ()):
+        android.vfs.add_system_file(path, data)
     # Explicit VFS files (including workspace artifacts) always win.
     if "/system/build.prop" not in android.files:
         data = "".join(f"{key}={android.props[key]}\n" for key in profile["build_properties"])

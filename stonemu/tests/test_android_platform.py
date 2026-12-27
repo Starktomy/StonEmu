@@ -326,6 +326,23 @@ class AndroidPlatformTests(unittest.TestCase):
         self.assertEqual(android.files["/system/build.prop"]["content"], b"custom")
         self.assertEqual(android.props["ro.build.version.release"], "13")
 
+    def test_platform_system_fonts_are_hash_bound_and_mounted(self):
+        self.source.write_bytes(elf_image(needed=["libdl.so"])[0])
+        create(self.work, self.source)
+        runtime = load_json(self.work / "runtime.json")
+        rows = runtime["system_fonts"]
+        self.assertEqual([row["guest_path"] for row in rows],
+                         ["/system/etc/fonts.xml", "/system/fonts/StonEMUSans-Regular.ttf"])
+        with timer_period(sys.platform == "win32"):
+            _, android, _ = Workspace(self.work).build()
+        for row in rows:
+            record = android.files[row["guest_path"]]
+            self.assertTrue(record.get("readonly"))
+            self.assertEqual(record["content"], (ANDROID_API33_SDK / row["file"]).read_bytes())
+        (self.work / "system/fonts/StonEMUSans-Regular.ttf").write_bytes(b"modified")
+        with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
+            Workspace(self.work)
+
     def test_explicit_bundled_libc_deduplicates_legacy_patches_and_rejects_conflicts(self):
         self.source.write_bytes(elf_image(needed=["libc.so"])[0])
         libc = self.root / "renamed.so"

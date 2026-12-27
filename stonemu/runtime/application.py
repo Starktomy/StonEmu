@@ -304,6 +304,12 @@ def _bind_application(work, android, j, result, parsed, definitions, manifests,
     j.set(thread_class, thread, "mBoundApplication", "Landroid/app/ActivityThread$AppBindData;", bind)
     profiler_class = j.cls("android/app/ActivityThread$Profiler")
     j.set(thread_class, thread, "mProfiler", "Landroid/app/ActivityThread$Profiler;", j.new(profiler_class))
+    # ActivityThread.handleBindApplication installs the serialized font map or
+    # falls back to the preinstalled configuration before creating the app.
+    report["stage"] = "fonts"
+    typeface_class = j.cls("android/graphics/Typeface")
+    j.call(typeface_class, typeface_class, "setSystemFontMap", "(Landroid/os/SharedMemory;)V",
+           0, static=True, kind="Void")
     compat_class = j.cls("android/content/res/CompatibilityInfo")
     compat = j.static_object(compat_class, "DEFAULT_COMPATIBILITY_INFO", "Landroid/content/res/CompatibilityInfo;")
     j.set(bind_class, bind, "compatInfo", "Landroid/content/res/CompatibilityInfo;", compat)

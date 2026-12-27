@@ -90,6 +90,31 @@ def _resource(root, row, filename):
     return checked_bytes(path, row.get("sha256"), size=row["size"])
 
 
+def _system_fonts(root, document):
+    rows = document.get("system_fonts")
+    if rows is None:
+        return []
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 32:
+        raise ArtifactError("invalid Android system font records")
+    fonts = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ArtifactError("invalid Android system font record")
+        filename = row.get("file")
+        if (not isinstance(filename, str) or not filename.startswith("system/")
+                or "\\" in filename or "\0" in filename
+                or any(part in ("", ".", "..") for part in filename.split("/"))):
+            raise ArtifactError("invalid Android system font path: " + repr(filename))
+        data = _resource(root, row, filename)
+        guest = "/" + filename
+        if guest in seen:
+            raise ArtifactError("duplicate Android system font path: " + guest)
+        seen.add(guest)
+        fonts.append((guest, data))
+    return fonts
+
+
 def _validate_platform(profile, hashes):
     if (not isinstance(profile, dict) or profile.get("schema") != 1 or profile.get("api_level") != 33
             or profile.get("abi") != "arm64-v8a" or not isinstance(profile.get("environment"), dict)
@@ -160,6 +185,7 @@ def verify_bundle(path=ANDROID_API33_MANIFEST):
         for record in document.get("archived_platforms", []):
             _resource(root, record, record["file"])
         _resource(root, document.get("tzdata"), TZDATA)
+        _system_fonts(root, document)
     for item in document["libraries"]:
         _verified_elf(root, item)
     return document

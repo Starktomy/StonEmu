@@ -60,7 +60,7 @@ ELF 支持无 section header 的动态装载，以 `PT_DYNAMIC` 为准；为兼�
 | `native/kernel_core/src/` | [Rust 虚拟内核](native-kernel-core.md) 处理 ARM64 系统调用、线程调度、地址空间、文件描述符、虚拟文件系统和 Binder 驱动状态 |
 | `kernel/host.py`、`kernel/tasks.py` | 加载宿主扩展，维护 Python 侧线程记录，衔接跨进程等待、设备回调和进程清理 |
 | `kernel/binder.py` | Binder 事务与 Parcel 转换、跨进程对象和 FD 传输、服务回调 |
-| `resources/android/sdk33/` | API 33 的 `lib64/`、`system/build.prop`、`platform.json` 与 `manifest.json` |
+| `resources/android/sdk33/` | API 33 的 `lib64/`、`system/build.prop`、`system/etc/fonts.xml`、`system/fonts/`、`platform.json` 与 `manifest.json` |
 | `verify.py` | 通用离线自检与外部回归插件加载 |
 
 ## 运行路径
@@ -111,7 +111,7 @@ compact VM 模块可发现、解析和关联，但**尚未实现通用 compact �
 运行时以 SDK 的属性、auxv 和时钟为基础，逐键合并工作区环境或 `--environment` 中的值。
 虚拟目录和导入覆盖列表合并去重。API 33 默认启用单线程模型，显式关闭时不自动覆盖
 `pthread_create`、`pthread_join` 和 `pthread_detach`。平台根据[客体运行状态](android-platform.md)生成 `/dev` 与 `/proc` 内容，将选中的 SDK 原始 ELF 映射到
-`/system/lib64/`，用生效的版本和 ABI 属性生成 `/system/build.prop`。显式 VFS 文件优先。
+`/system/lib64/`，用生效的版本和 ABI 属性生成 `/system/build.prop`，并挂载按 `system_fonts` 哈希绑定到工作区的系统字体配置与字体文件。显式 VFS 文件优先。
 三个 bionic 调试属性默认为空字符串，其他未声明的属性仍按 `missing_property` 策略处理。
 
 ## 环境模型

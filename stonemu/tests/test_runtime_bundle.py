@@ -30,6 +30,18 @@ class RuntimeBundleTests(unittest.TestCase):
         self.assertEqual(libc["sha256"], "551d916a4f38136a4e356b1012301be9e814336d48518aa7a655c001832e68a0")
         self.assertEqual(library_path("libc.so").name, "libc.so")
 
+    def test_system_font_resources_are_pinned(self):
+        document = verify_bundle()
+        rows = document.get("system_fonts", [])
+        self.assertEqual([row["file"] for row in rows],
+                         ["system/etc/fonts.xml", "system/fonts/StonEMUSans-Regular.ttf"])
+        xml = (ANDROID_API33_SDK / rows[0]["file"]).read_bytes()
+        font = (ANDROID_API33_SDK / rows[1]["file"]).read_bytes()
+        self.assertIn(b'<family name="sans-serif">', xml)
+        self.assertIn(b"StonEMUSans-Regular.ttf", xml)
+        self.assertEqual(font[:4], b"\x00\x01\x00\x00")
+        self.assertEqual(len(font), rows[1]["size"])
+
     def test_unknown_library_is_rejected(self):
         with self.assertRaises(ArtifactError):
             library_path("libmissing.so")

@@ -116,6 +116,18 @@
     "sha256": "e59a68844f61767bf36d8ddadf9286f1f73306ed8db0eff1253968ebbd45854c",
     "size": 481827
   },
+  "system_fonts": [
+    {
+      "file": "system/etc/fonts.xml",
+      "sha256": "99b3fc482c04b86e83960577560ad1b9d5375339edbf87df8fab54d9b69041f0",
+      "size": 1769
+    },
+    {
+      "file": "system/fonts/StonEMUSans-Regular.ttf",
+      "sha256": "2b87850211aea5b400a9d145831fa6f9cc15c51932c10b24ec837c65d472c4e2",
+      "size": 736
+    }
+  ],
   "archived_platforms": [
     {
       "file": "platform-0b1ae74cc301.json",
