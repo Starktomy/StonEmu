@@ -121,7 +121,7 @@ class TaskScheduler:
         if self._epoll_boundary is None or self.main.poll_file is None:
             return False
         wake_file, _ = self._epoll_boundary
-        return any(watch.enabled and watch.file is wake_file for watch in self.main.poll_file["epoll"])
+        return self.main.poll_file["epoll"].watches(wake_file)
 
     def _suspend_at_poll(self):
         self._activate(self.main)

@@ -151,7 +151,7 @@ class NativeInputProducer:
             fd += 1
         android.next_fd = fd + 1
         android.fds[fd] = send_file
-        android.fd_flags[fd] = 1
+        android.fds.set_flags(fd, 1)
         self.send_file = send_file
         self.machine.write(self.channel + CHANNEL_FD, struct.pack("<i", fd), force=True)
         self.attached = True

@@ -1,6 +1,6 @@
 """SurfaceFlinger display events for the original Android 13 BitTube client."""
 import struct
-from collections import deque
+from ..kernel.host import kernel
 
 from ..kernel.binder import UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import Parcel, ParcelWriter
@@ -16,13 +16,8 @@ TIMELINE = struct.Struct("<qqq")
 
 def event_channel(android, *, duplex=False):
     """Create pollable guest endpoints for a headless platform event channel."""
-    pipe = {"buffer": bytearray(), "read_closed": False, "write_closed": False}
-    if duplex:
-        pipe.update(packets=deque(), queued=0)
-        outgoing = {"buffer": bytearray(), "packets": deque(), "queued": 0,
-                    "read_closed": False, "write_closed": False}
-    else:
-        outgoing = pipe
+    pipe = kernel.Pipe(duplex)
+    outgoing = kernel.Pipe(True) if duplex else pipe
     file = {"content": b"", "mtime": android.now // 10**9, "mode": 0o140600}
     common = {"pipe": pipe, "socket": True, "domain": 1, "type": 5, "file": file}
     receive = {**common, "flags": 0x800, "read": True}
@@ -89,7 +84,7 @@ class DisplayEventConnection:
     def _schedule(self, one_shot=None):
         scheduler = self.android.scheduler
         pipe = self.read_file["pipe"]
-        if scheduler is None or not self.transferred or pipe["read_closed"] or pipe["write_closed"]:
+        if scheduler is None or not self.transferred or pipe.read_closed or pipe.write_closed:
             return
         requested = self.one_shot if one_shot is None else one_shot
         if self.native is not None:
@@ -105,7 +100,7 @@ class DisplayEventConnection:
     def _deliver(self, timestamp):
         self.pending = False
         pipe = self.read_file["pipe"]
-        if pipe["read_closed"] or pipe["write_closed"] or not (self.one_shot or self.rate):
+        if pipe.read_closed or pipe.write_closed or not (self.one_shot or self.rate):
             return
         self.one_shot = False
         # DisplayEventReceiver::Event carries an aligned VsyncEventData after its count.
@@ -113,7 +108,6 @@ class DisplayEventConnection:
         event = EVENT_HEADER.pack(VSYNC_EVENT, 0, timestamp, frame & 0xFFFFFFFF)
         event += struct.pack("<qI4x", FRAME_INTERVAL_NS, 0)
         event += b"".join(TIMELINE.pack(*timeline) for timeline in _timelines(timestamp))
-        if len(pipe["buffer"]) + len(event) <= 64 * 1024:
-            pipe["buffer"].extend(event)
+        pipe.send(bytes(event))
         if self.rate:
             self._schedule()

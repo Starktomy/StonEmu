@@ -157,10 +157,10 @@ class BinderDomain:
         if "pipe" in record or "eventfd" in record:
             record["poll_closed"] = True
             if record.get("duplex"):
-                record["pipe"]["read_closed"] = True
-                record["write_pipe"]["write_closed"] = True
+                record["pipe"].read_closed = True
+                record["write_pipe"].write_closed = True
             elif "pipe" in record:
-                record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
+                setattr(record["pipe"], "read_closed" if record["read"] else "write_closed", True)
         self.notify()
 
     def pin(self, node, caller=None):
@@ -778,7 +778,7 @@ class BinderProcess:
         if fd >= limit:
             raise ValueError("Binder recipient descriptor table exhausted")
         android.fds[fd] = record
-        android.fd_flags[fd] = 1  # Binder installs descriptors close-on-exec.
+        android.fds.set_flags(fd, 1)  # Binder installs descriptors close-on-exec.
         while android.next_fd in android.fds:
             android.next_fd += 1
         return fd

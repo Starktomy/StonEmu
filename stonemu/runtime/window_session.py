@@ -178,10 +178,11 @@ class WindowSessions:
 
     def _remove(self, window):
         state = self.windows.pop(window, None)
-        if isinstance(state, dict):
-            state["pipe"]["write_closed"] = True
-        elif state is not None:
-            state["pipe"]["write_closed"] = True
+        if state is not None:
+            if producer := state.get("producer"):
+                producer.close()
+            else:
+                state.get("write_pipe", state["pipe"]).write_closed = True
 
     def publish_focus(self, event_id, source, has_focus):
         return self._publish_input("focus", event_id, source, has_focus)

@@ -7,11 +7,13 @@
 
 use pyo3::prelude::*;
 
+mod io;
 mod scheduler;
 
 #[pymodule]
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
+    io::register(m)?;
     Ok(())
 }
 
@@ -479,8 +481,8 @@ pub extern "C" fn stonemu_kernel_core_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn stonemu_kernel_core_create() -> *mut StonemuKernelCore {
-    let Ok(id) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-    else {
+    #[allow(deprecated)] // Rust versions predating AtomicUsize::try_update
+    let Ok(id) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
         return ptr::null_mut();
     };
     HANDLES

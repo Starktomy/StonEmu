@@ -9,12 +9,12 @@ import random
 import re
 import struct
 import zlib
-from collections import deque
 
 from ..errors import ArtifactError, ExecutionError, Unsupported
 from ..interfaces import SyscallHandler
 from ..io import integer
 from ..kernel import eventpoll
+from ..kernel.host import kernel
 from ..kernel.binder import BinderProcess
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
@@ -212,9 +212,8 @@ class Android(SyscallHandler):
             self.add_file(path, content, mtime=int(value.get("mtime", self.now // 10**9)),
                           mode=int(value.get("mode", 0o100600)))
         mounts.configure(self.vfs, self.env.get("mounts", {}))
-        self.fds = {}
+        self.fds = kernel.FileTable()
         self.next_fd = 10
-        self.fd_flags = {}
         self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
         self.symbols, self.functions = {}, {}
         self._next_tls_key = 1
@@ -1174,27 +1173,13 @@ class Android(SyscallHandler):
                 return self.error(9)
             if size == 0:
                 return 0
-            pipe = record["pipe"]
-            if "packets" in pipe:
-                if not pipe["packets"]:
-                    if pipe["write_closed"]:
-                        return 0
-                    if record["flags"] & 0x800:
-                        return self.error(11)
-                    raise Unsupported("blocking pipe read would stall the single-thread harness")
-                packet = pipe["packets"].popleft()
-                pipe["queued"] -= len(packet)
-                data = packet[:size]
-            else:
-                data = bytes(pipe["buffer"][:size])
-                del pipe["buffer"][:len(data)]
-            if data:
-                self.m.write(pointer, data)
+            data = record["pipe"].recv(size)
+            if data is not None:
+                if data:
+                    self.m.write(pointer, data)
                 return len(data)
-            if pipe["write_closed"]:
-                return 0
             if record["flags"] & 0x800:
-                return self.error(11)  # EAGAIN for a nonblocking empty pipe.
+                return self.error(11)
             raise Unsupported("blocking pipe read would stall the single-thread harness")
         if record["flags"] & 3 == 1 or record.get("directory"):
             return self.error(21 if record.get("directory") else 9)
@@ -1247,21 +1232,10 @@ class Android(SyscallHandler):
             if record["read"] and not record.get("duplex"):
                 return self.error(9)
             pipe = record.get("write_pipe", record["pipe"])
-            if pipe["read_closed"]:
-                return self.error(32)  # EPIPE; signal delivery is not modeled.
-            packet_queue = "packets" in pipe
-            queued = pipe.get("queued", 0) if packet_queue else len(pipe["buffer"])
-            if queued + size > 64 * 1024 or packet_queue and len(pipe["packets"]) >= 64:
-                if record["flags"] & 0x800:
-                    return self.error(11)
+            result = pipe.send(self.m.read(pointer, size))
+            if result == -11 and not record["flags"] & 0x800:
                 raise Unsupported("blocking pipe write would stall the single-thread harness")
-            data = self.m.read(pointer, size)
-            if packet_queue:
-                pipe["packets"].append(data)
-                pipe["queued"] += len(data)
-            else:
-                pipe["buffer"].extend(data)
-            return size
+            return self.error(-result) if result < 0 else result
         if record.get("directory"):
             return self.error(21)
         if not record["flags"] & 3:
@@ -1291,23 +1265,12 @@ class Android(SyscallHandler):
     def _duplicate(self, fd, low=10, *, fixed=False, cloexec=False):
         if fd not in self.fds:
             return -9
-        if low >= 1 << 20:
-            return -9 if fixed else -22
-        if fixed:
-            if low == fd:
-                return -22
-            if low in self.fds:
-                self._close(low)
-        else:
-            low = max(low, 10)
-            while low in self.fds:
-                low += 1
-            if low >= 1 << 20:
-                return -24
-        self.fds[low] = self.fds[fd]
-        self.fd_flags[low] = int(cloexec)
-        while self.next_fd in self.fds:
-            self.next_fd += 1
+        if fixed and fd != low and low < 1 << 20 and low in self.fds:
+            self._close(low)
+        low = self.fds.duplicate(fd, low, fixed, cloexec)
+        if low < 0:
+            return low
+        self.next_fd = self.fds.vacant(self.next_fd, 1 << 20)
         self.m.substitute("fd-dup3" if fixed else "fd-dup", oldfd=fd, newfd=low, cloexec=cloexec)
         return low
 
@@ -1317,20 +1280,19 @@ class Android(SyscallHandler):
         record = self.fds[fd]
         self._sync_file_mmaps(fd=fd)
         del self.fds[fd]
-        self.fd_flags.pop(fd, None)
-        if "binder" in record and not any(r is record for r in self.fds.values()):
+        if "binder" in record and not self.fds.has_alias(record):
             record["binder"].close()
-        if ("pipe" in record or "eventfd" in record) and not any(r is record for r in self.fds.values()):
+        if ("pipe" in record or "eventfd" in record) and not self.fds.has_alias(record):
             if self.binder_domain is not None and self.binder_domain.shared_files:
                 with self.binder_domain.lock():
                     self.binder_domain.release_open_file(record)
             else:
                 record["poll_closed"] = True
                 if record.get("duplex"):
-                    record["pipe"]["read_closed"] = True
-                    record["write_pipe"]["write_closed"] = True
+                    record["pipe"].read_closed = True
+                    record["write_pipe"].write_closed = True
                 elif "pipe" in record:
-                    record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
+                    setattr(record["pipe"], "read_closed" if record["read"] else "write_closed", True)
         return 0
 
     def _close_file_record(self, record):
@@ -2332,7 +2294,7 @@ class Android(SyscallHandler):
             self.next_fd = write_fd + 1
             while self.next_fd in self.fds:
                 self.next_fd += 1
-            pipe = {"buffer": bytearray(), "read_closed": False, "write_closed": False}
+            pipe = kernel.Pipe(False)
             nonblock = flags & 0x800
             for fd, is_read in ((read_fd, True), (write_fd, False)):
                 self.fds[fd] = {
@@ -2500,33 +2462,8 @@ class Android(SyscallHandler):
             return 0
         if number == 61:  # AArch64 getdents64.
             return self._getdents64(args[0], args[1], args[2])
-        if number == 62:  # AArch64 lseek.
-            fd, offset, whence = args[:3]
-            record = self.fds.get(fd)
-            if record is None or record["flags"] & O_PATH:
-                return -9
-            if "pipe" in record or "eventfd" in record or "epoll" in record:
-                return -29  # ESPIPE
-            area = record.get("file", {}).get("ashmem")
-            if area is None and record.get("file", {}).get("device"):
-                return 0
-            if offset >= 1 << 63:
-                offset -= 1 << 64
-            if record.get("directory"):
-                # rewinddir(3) uses lseek(fd, 0, SEEK_SET); cookies stay harness-internal.
-                if whence == 0 and offset == 0:
-                    record["dir_index"] = 0
-                    return 0
-                return -22
-            if whence not in (0, 1, 2):
-                return -22
-            length = area["size"] if area else len(record["file"]["content"])
-            base = (0, record["position"], length)[whence]
-            position = base + offset
-            if not 0 <= position <= max(16 * 1024 * 1024, length):
-                return -22
-            record["position"], record["eof"] = position, False
-            return position
+        if number == 62:
+            return self.fds.seek(*args[:3])
         if number == 67:  # pread64 leaves the open description offset unchanged
             fd, pointer, size, offset = args[:4]
             entry = self.fds.get(fd)
@@ -2629,11 +2566,11 @@ class Android(SyscallHandler):
                 return -9
             record = self.fds[fd]
             if command == 1:  # F_GETFD
-                return self.fd_flags.get(fd, int(bool(record.get("flags", 0) & 0x80000)))
+                return self.fds.flags(fd)
             if command == 2:  # F_SETFD
                 if args[2] & ~1:
                     return -22
-                self.fd_flags[fd] = args[2]
+                self.fds.set_flags(fd, args[2])
                 return 0
             if command == 3:  # F_GETFL
                 if record["flags"] & O_PATH:
@@ -2701,10 +2638,7 @@ class Android(SyscallHandler):
             if second >= 1 << 20:
                 return -24
             self.next_fd = second + 1
-            forward = {"buffer": bytearray(), "packets": deque(), "queued": 0,
-                       "read_closed": False, "write_closed": False}
-            reverse = {"buffer": bytearray(), "packets": deque(), "queued": 0,
-                       "read_closed": False, "write_closed": False}
+            forward, reverse = kernel.Pipe(True), kernel.Pipe(True)
             file = {"content": b"", "mtime": self.now // 10**9, "mode": 0o140600}
             nonblocking = 0x800 if stype & 0x800 else 0
             common = {"socket": True, "domain": domain, "type": base_type, "protocol": protocol,
@@ -2714,7 +2648,7 @@ class Android(SyscallHandler):
             self.fds[second] = {**common, "flags": nonblocking | 1, "read": True,
                                 "pipe": reverse, "write_pipe": forward}
             for fd in (first, second):
-                self.fd_flags[fd] = int(bool(stype & 0x80000))
+                self.fds.set_flags(fd, int(bool(stype & 0x80000)))
             m.write(output, struct.pack("<ii", first, second))
             m.substitute("socketpair-modeled", domain=domain, first=first, second=second,
                          transport="shared guest socket")
@@ -2729,10 +2663,10 @@ class Android(SyscallHandler):
             self.next_fd += 1
             while self.next_fd in self.fds:
                 self.next_fd += 1
-            self.fd_flags[fd] = int(bool(stype & 0x80000))
             self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
                             "flags": 2, "position": 0, "eof": False, "error": 0, "local_log": local_log,
                             "file": {"content": b"", "mode": 0o140777, "mtime": self.now // 10**9}}
+            self.fds.set_flags(fd, int(bool(stype & 0x80000)))
             m.substitute("socket-modeled", domain=domain, type=hex(stype), protocol=protocol, fd=fd,
                          transport="offline guest socket")
             return fd

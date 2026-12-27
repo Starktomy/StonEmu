@@ -593,12 +593,12 @@ def _prepare_framework(machine, loader, jni, call, result, *, track_main_poll=Fa
     if track_main_poll:
         # Capture the original libutils wake eventfd. Its open file survives epoll rebuilds.
         main_polls = {id(record): record for record in android.fds.values() if record.get("creator_tid") == android.pid
-                      and len(record["epoll"]) == 1 and "eventfd" in record["epoll"][0].file}
+                      and len(record["epoll"]) == 1 and "eventfd" in record["epoll"].first()}
         opened = [record for identity, record in main_polls.items() if identity not in previous_polls]
         candidates = opened or list(main_polls.values())
         if len(candidates) != 1:
             raise ExecutionError("could not identify the Android main Looper wake eventfd")
-        wake_file = candidates[0]["epoll"][0].file
+        wake_file = candidates[0]["epoll"].first()
     get = jni("GetStaticMethodID", looper, machine.alloc(b"getMainLooper\0"),
               machine.alloc(b"()Landroid/os/Looper;\0"))
     _check_jni(jni, get, "resolve Looper.getMainLooper", result)

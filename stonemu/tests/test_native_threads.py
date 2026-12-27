@@ -223,6 +223,26 @@ class NativeThreadTests(unittest.TestCase):
         self.assertEqual(self.raw(57, duplicate), 0)
         self.assertEqual(self.raw(22, epoll, output, 1, 0, 0, 0), 0)
 
+    def test_poll_checkpoint_replays_fd_reuse_round_robin_and_bad_output(self):
+        m = self.m
+        first, second = self.raw(19, 1, 0x800), self.raw(19, 2, 0x800)
+        alias = self.raw(23, first)
+        poll = self.raw(20, 0)
+        for fd, cookie in ((first, 57), (second, 58)):
+            self.assertEqual(self.raw(21, poll, 1, fd, m.alloc(struct.pack("<I4xQ", 1, cookie))), 0)
+        out = m.alloc(16)
+        checkpoint = RuntimeCheckpoint(self.loader)
+        for _ in range(2):
+            self.assertEqual(self.raw(24, second, first, 0x80000), first)
+            self.assertEqual(self.raw(25, first, 1), 1)
+            self.assertEqual(self.raw(22, poll, 0, 1, 0, 0, 0), -14 & MASK64)
+            for expected in (57, 58, 57):
+                self.assertEqual(self.raw(22, poll, out, 1, 0, 0, 0), 1)
+                self.assertEqual(m.rq(out + 8), expected)
+            self.assertEqual(self.raw(63, alias, out, 8), 8)
+            self.assertEqual(m.rq(out), 1)
+            checkpoint.restore()
+
     def test_native_sigwait_receives_a_thread_directed_signal(self):
         m, android = self.m, self.android
         mask = m.alloc(struct.pack("<Q", 1 << 9))  # SIGUSR1
