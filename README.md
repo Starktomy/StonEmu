@@ -1,7 +1,5 @@
 # StonEMU
 
-Rust 常驻内核核心的构建、C ABI 和迁移边界见 [Rust 内核核心](stonemu/docs/native-kernel-core.md)。当前核心通过显式 `NativeKernelCore` 使用，不会改变默认 Python 内核路径。
-
 StonEMU 是一个基于 Unicorn 的离线 Android ARM64 模拟器。可以直接加载 `.so`，也可以从 APK 和 Split APK 中选择原生库，执行构造函数、调用导出函数或已注册的 JNI 方法。提供 Android 13 API 33 的真实 ART 运行环境后，还可以无界面启动 APK 的应用进程。
 
 默认环境为 **Android 13 · API 33 · arm64-v8a**。StonEMU 提供系统库、虚拟文件系统和可重放的进程状态。应用提供自己的库、资源及所需的 Java 行为。运行过程无需连接设备。
@@ -252,6 +250,8 @@ py -3.10 -m stonemu jni-call workspace/app --java-model java.json --plan jni-pla
 `vm` 使用目标 ELF 的 ARM64 handler，需要匹配该构建的适配文件、已验证的分发表、运行时模块和 DATA 偏移。各命令的完整参数可用 `py -3.10 -m stonemu <命令> --help` 查询。
 
 ## 开发与验证
+
+虚拟内核依赖 [Rust 宿主扩展](stonemu/docs/native-kernel-core.md)。源码运行和从源码构建 wheel 需要 Rust stable、Cargo 和本机链接器。安装预编译的对应平台 wheel 后无需 Rust 工具链。
 
 **JNI 和 NDK 行为测试禁止直接调用 Python handler。** JNI 测试通过当前线程的 `JNIEnv` 函数表调用，NDK 测试通过客体函数入口执行。新增或修改测试时，请参考[测试规范与示例](stonemu/docs/jni-boundary.md#6-jni-与-ndk-测试规范)。
 

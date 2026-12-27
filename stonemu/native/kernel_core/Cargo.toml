@@ -8,7 +8,9 @@ description = "Thread-safe native kernel primitives for StonEMU"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[dependencies]
+pyo3 = { version = "0.27.2", features = ["abi3-py310"] }
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
-panic = "abort"

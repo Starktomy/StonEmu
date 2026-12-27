@@ -5,9 +5,22 @@
 //! runtime can therefore migrate one subsystem at a time while keeping the
 //! same observable errno and queue semantics.
 
+use pyo3::prelude::*;
+
+mod scheduler;
+
+#[pymodule]
+fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<scheduler::RunQueue>()?;
+    Ok(())
+}
+
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Condvar, LazyLock, Mutex, MutexGuard,
+};
 use std::time::{Duration, Instant};
 
 const EAGAIN: i32 = 11;
@@ -58,8 +71,7 @@ struct State {
     files: HashMap<i32, Arc<Mutex<OpenFileDescription>>>,
     pages: HashMap<u64, Page>,
     futex_values: HashMap<u64, u32>,
-    futex_sequence: HashMap<u64, u64>,
-    futex_waiters: HashMap<u64, u32>,
+    futex_waiters: HashMap<u64, VecDeque<Arc<()>>>,
     watches: HashMap<i32, Watch>,
     ready: VecDeque<StonemuKernelEvent>,
 }
@@ -73,7 +85,6 @@ impl State {
             files: HashMap::new(),
             pages: HashMap::new(),
             futex_values: HashMap::new(),
-            futex_sequence: HashMap::new(),
             futex_waiters: HashMap::new(),
             watches: HashMap::new(),
             ready: VecDeque::new(),
@@ -270,9 +281,7 @@ impl StonemuKernelCore {
     fn futex_store(&self, key: u64, value: u32) -> i32 {
         let mut state = self.lock();
         state.futex_values.insert(key, value);
-        let sequence = state.futex_sequence.entry(key).or_insert(0);
-        *sequence = sequence.wrapping_add(1);
-        self.wake.notify_all();
+        // A store alone never wakes a Linux futex waiter.
         0
     }
 
@@ -284,64 +293,53 @@ impl StonemuKernelCore {
         if state.futex_values.get(&key).copied().unwrap_or(0) != expected {
             return -EAGAIN;
         }
-        let sequence = state.futex_sequence.get(&key).copied().unwrap_or(0);
-        *state.futex_waiters.entry(key).or_insert(0) += 1;
-        let deadline = if timeout_ms == u64::MAX {
-            None
-        } else {
-            Some(Instant::now() + Duration::from_millis(timeout_ms))
-        };
-        let result = loop {
-            if state.closed {
-                break -EINTR;
+        let ticket = Arc::new(());
+        state
+            .futex_waiters
+            .entry(key)
+            .or_default()
+            .push_back(ticket.clone());
+        let start = Instant::now();
+        loop {
+            let queued = state
+                .futex_waiters
+                .get(&key)
+                .is_some_and(|q| q.iter().any(|t| Arc::ptr_eq(&ticket, t)));
+            if !queued {
+                return 0;
             }
-            let current_value = state.futex_values.get(&key).copied().unwrap_or(0);
-            let current_sequence = state.futex_sequence.get(&key).copied().unwrap_or(0);
-            if current_value != expected || current_sequence != sequence {
-                break 0;
-            }
-            match deadline {
-                None => {
-                    state = self
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(|error| error.into_inner());
-                }
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break -ETIMEDOUT;
-                    }
-                    let (next, status) = self
-                        .wake
-                        .wait_timeout(state, remaining)
-                        .unwrap_or_else(|error| error.into_inner());
-                    state = next;
-                    if status.timed_out() {
-                        break -ETIMEDOUT;
+            let remaining = Duration::from_millis(timeout_ms).saturating_sub(start.elapsed());
+            if state.closed || remaining.is_zero() {
+                if let Some(q) = state.futex_waiters.get_mut(&key) {
+                    q.retain(|t| !Arc::ptr_eq(t, &ticket));
+                    if q.is_empty() {
+                        state.futex_waiters.remove(&key);
                     }
                 }
+                return if state.closed { -EINTR } else { -ETIMEDOUT };
             }
-        };
-        if let Some(waiters) = state.futex_waiters.get_mut(&key) {
-            *waiters -= 1;
-            if *waiters == 0 {
-                state.futex_waiters.remove(&key);
-            }
+            state = self
+                .wake
+                .wait_timeout(state, remaining.min(Duration::from_secs(86400)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        result
     }
 
     fn futex_wake(&self, key: u64, count: u32) -> u32 {
-        if count == 0 {
-            return 0;
-        }
         let mut state = self.lock();
-        let waiters = state.futex_waiters.get(&key).copied().unwrap_or(0);
-        let sequence = state.futex_sequence.entry(key).or_insert(0);
-        *sequence = sequence.wrapping_add(1);
-        self.wake.notify_all();
-        waiters.min(count)
+        let Some(q) = state.futex_waiters.get_mut(&key) else {
+            return 0;
+        };
+        let n = (count as usize).min(q.len());
+        q.drain(..n);
+        if q.is_empty() {
+            state.futex_waiters.remove(&key);
+        }
+        if n > 0 {
+            self.wake.notify_all();
+        }
+        n as u32
     }
 
     fn epoll_ctl(&self, operation: u32, fd: i32, events: u32, data: u64) -> i32 {
@@ -411,7 +409,7 @@ impl StonemuKernelCore {
         let deadline = if timeout_ms == u64::MAX {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(timeout_ms))
+            Instant::now().checked_add(Duration::from_millis(timeout_ms))
         };
         while state.ready.is_empty() {
             if state.closed {
@@ -459,12 +457,19 @@ impl StonemuKernelCore {
     }
 }
 
-unsafe fn core<'a>(core: *mut StonemuKernelCore) -> Result<&'a StonemuKernelCore, i32> {
-    if core.is_null() {
-        Err(-EINVAL)
-    } else {
-        Ok(&*core)
-    }
+// Never dereference an ABI token. An in-flight call retains its own Arc even
+// if a concurrent destroy removes the token and interrupts blocked waiters.
+static HANDLES: LazyLock<Mutex<HashMap<usize, Arc<StonemuKernelCore>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+fn core(token: *mut StonemuKernelCore) -> Result<Arc<StonemuKernelCore>, i32> {
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(token as usize))
+        .cloned()
+        .ok_or(-EINVAL)
 }
 
 #[no_mangle]
@@ -474,14 +479,25 @@ pub extern "C" fn stonemu_kernel_core_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn stonemu_kernel_core_create() -> *mut StonemuKernelCore {
-    Box::into_raw(Box::new(StonemuKernelCore::new()))
+    let Ok(id) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    else {
+        return ptr::null_mut();
+    };
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, Arc::new(StonemuKernelCore::new()));
+    id as *mut StonemuKernelCore
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn stonemu_kernel_core_destroy(core: *mut StonemuKernelCore) {
-    if !core.is_null() {
-        (*core).close();
-        drop(Box::from_raw(core));
+    let instance = HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(core as usize));
+    if let Some(instance) = instance {
+        instance.close();
     }
 }
 
@@ -794,8 +810,14 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         assert_eq!(core.futex_store(0x44, 1), 0);
         let join = thread::spawn(move || sender.send(waiter.futex_wait(0x44, 1, 5_000)).unwrap());
-        thread::sleep(Duration::from_millis(10));
+        while !core.lock().futex_waiters.contains_key(&0x44) {
+            assert!(!join.is_finished());
+            thread::yield_now();
+        }
         assert_eq!(core.futex_store(0x44, 2), 0);
+        assert_eq!(core.futex_wake(0x44, 0), 0);
+        assert_eq!(core.futex_wake(0x44, 1), 1);
+        assert_eq!(core.futex_wake(0x44, 1), 0);
         assert_eq!(receiver.recv().unwrap(), 0);
         join.join().unwrap();
 

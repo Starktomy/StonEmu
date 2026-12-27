@@ -1,17 +1,11 @@
-"""ctypes boundary for the optional Rust kernel core.
-
-The adapter exposes only fixed-width integers and byte buffers.  Python stays
-the source of truth until a subsystem is explicitly migrated to this core.
-Build the library with ``cargo build --release`` in
-``stonemu/native/kernel_core`` or set ``STONEMU_KERNEL_CORE`` to its path.
-"""
+"""Stable C ABI for external clients of the host kernel."""
 
 from __future__ import annotations
 
 import ctypes
-import os
-import platform
 from pathlib import Path
+
+from .host import kernel
 
 
 class KernelCoreUnavailable(RuntimeError):
@@ -26,35 +20,12 @@ class KernelEvent(ctypes.Structure):
     ]
 
 
-def _library_names():
-    system = platform.system().lower()
-    if system == "windows":
-        return ("stonemu_kernel_core.dll", "libstonemu_kernel_core.dll")
-    if system == "darwin":
-        return ("libstonemu_kernel_core.dylib", "stonemu_kernel_core.dylib")
-    return ("libstonemu_kernel_core.so", "stonemu_kernel_core.so")
-
-
-def _library_candidates(explicit=None):
-    if explicit:
-        yield Path(explicit)
-    configured = os.environ.get("STONEMU_KERNEL_CORE")
-    if configured:
-        yield Path(configured)
-    root = Path(__file__).resolve().parents[1]
-    crate = root / "native" / "kernel_core"
-    for profile in ("release", "debug"):
-        for name in _library_names():
-            yield crate / "target" / profile / name
-
-
 def _load_library(explicit=None):
-    for candidate in _library_candidates(explicit):
-        if candidate.is_file():
-            loader = ctypes.WinDLL if platform.system().lower() == "windows" else ctypes.CDLL
-            return loader(str(candidate))
-    locations = ", ".join(str(path) for path in _library_candidates(explicit))
-    raise KernelCoreUnavailable("Rust kernel core library was not found. Tried " + locations)
+    path = Path(explicit or kernel.__file__).resolve()
+    try:
+        return ctypes.CDLL(str(path))
+    except OSError as error:
+        raise KernelCoreUnavailable(str(error)) from error
 
 
 class NativeKernelCore:

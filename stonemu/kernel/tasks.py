@@ -1,8 +1,6 @@
 """Deterministic guest threads sharing a Unicorn address space."""
-from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from heapq import heappop, heappush
 import struct
 import time
 
@@ -11,6 +9,7 @@ from unicorn import arm64_const as arm64
 from ..core.machine import PAGE
 from ..errors import ExecutionError, Unsupported
 from . import eventpoll
+from .host import kernel
 
 
 CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND = 0x100, 0x200, 0x400, 0x800
@@ -60,8 +59,7 @@ class TaskScheduler:
         self.machine = m = android.m
         self.main = Task(android.pid, m.tls, m.thread, android.errno, m.active_stack)
         self.tasks = {self.main.tid: self.main}
-        self.ready = deque()
-        self.waiters = {}
+        self.ready = kernel.RunQueue()
         self.next_tid = android.pid + 1
         self.current = self.main
         self.action = None
@@ -69,7 +67,7 @@ class TaskScheduler:
         self.failed = False
         self.suspended = False
         self._epoll_boundary = None
-        self._timers = []
+        self._timers = {}
         self._timer_order = 0
         self.quantum = 1_000_000
 
@@ -321,7 +319,9 @@ class TaskScheduler:
         task = self.current
         task.wait = {"kind": "futex", "address": address, "mask": bitset, "deadline": deadline,
                      "clock": clock, "explicit": explicit}
-        self.waiters.setdefault(address, deque()).append(task.tid)
+        self.ready.park(task.tid, address, bitset)
+        if deadline is not None:
+            self.ready.deadline(task.tid, clock, deadline)
         self.action = "block"
         m.event("futex-wait", tid=task.tid, address=hex(address), deadline_ns=deadline)
         m.backend.emu_stop()
@@ -432,6 +432,8 @@ class TaskScheduler:
         if not self.running:
             raise ExecutionError("guest wait requires an active task scheduler")
         self.current.wait = wait
+        if wait["deadline"] is not None:
+            self.ready.deadline(self.current.tid, wait["clock"], wait["deadline"])
         self.action = "block"
         self.machine.event("task-wait", tid=self.current.tid, wait=wait["kind"], deadline_ns=wait["deadline"])
         self.machine.backend.emu_stop()
@@ -477,40 +479,30 @@ class TaskScheduler:
                     return self.send_signal(task.tid, signal, code=0)
         return self.send_signal(self.main.tid, signal, code=0)
 
+    @property
+    def waiters(self):
+        return self.ready.waiters()
+
     def wake(self, address, count, mask):
-        woken = 0
-        for tid in tuple(self.waiters.get(address, ())):
-            task = self.tasks[tid]
-            if woken == count:
-                break
-            if task.wait["mask"] & mask:
-                self._resume(task, 0)
-                woken += 1
-        self.machine.event("futex-wake", address=hex(address), count=woken)
-        return woken
+        return self._wake(address, count, mask, 0, 0)
 
     def requeue(self, address, target, wake_count, requeue_count):
-        woken = self.wake(address, wake_count, FUTEX_BITSET_MATCH_ANY)
-        source = self.waiters.get(address)
-        moved = min(requeue_count, len(source)) if source else 0
-        if moved:
-            destination = self.waiters.setdefault(target, deque())
-            for _ in range(moved):
-                tid = source.popleft()
-                self.tasks[tid].wait["address"] = target
-                destination.append(tid)
-            if not source:
-                del self.waiters[address]
-        self.machine.event("futex-requeue", address=hex(address), target=hex(target), woken=woken, moved=moved)
-        return woken + moved
+        return self._wake(address, wake_count, FUTEX_BITSET_MATCH_ANY, target, requeue_count)
+
+    def _wake(self, address, count, mask, target, move_count):
+        woken, moved = self.ready.wake(address, mask, count, target, move_count)
+        for tid in woken:
+            self._resume(self.tasks[tid], 0)
+        for tid in moved:
+            self.tasks[tid].wait["address"] = target
+        self.machine.event("futex-wake", address=hex(address), count=len(woken))
+        if target:
+            self.machine.event("futex-requeue", address=hex(address), target=hex(target),
+                               woken=len(woken), moved=len(moved))
+        return len(woken) + len(moved)
 
     def _resume(self, task, result):
         wait = task.wait
-        if wait["kind"] == "futex":
-            queue = self.waiters[wait["address"]]
-            queue.remove(task.tid)
-            if not queue:
-                del self.waiters[wait["address"]]
         task.wait = None
         task.poll_file = None
         task.binder_wait = None
@@ -523,26 +515,25 @@ class TaskScheduler:
     def call_at(self, deadline_ns, callback, *args):
         """Schedule a device callback on the guest monotonic clock."""
         self._timer_order += 1
-        heappush(self._timers, (deadline_ns, self._timer_order, callback, args))
+        self._timers[self._timer_order] = (callback, args)
+        self.ready.schedule(deadline_ns, self._timer_order)
+
+    def _clocks(self):
+        return self._now(0), self._now(1), self._now(7)
 
     def _wake_due(self):
         now = self._now(1)
-        while self._timers and self._timers[0][0] <= now:
-            _, _, callback, args = heappop(self._timers)
+        while (token := self.ready.due(now)) is not None:
+            callback, args = self._timers.pop(token)
             callback(*args)
         self._poll_waiters()
-        for task in self.tasks.values():
-            wait = task.wait
-            if wait and wait["deadline"] is not None and wait["deadline"] <= self._now(wait["clock"]):
-                result = {"futex": -110, "signal": -11, "sleep": 0, "epoll": 0}[wait["kind"]]
-                self._resume(task, result)
+        for tid in self.ready.expired(self._clocks()):
+            task = self.tasks[tid]
+            result = {"futex": -110, "signal": -11, "sleep": 0, "epoll": 0}[task.wait["kind"]]
+            self._resume(task, result)
 
     def _advance_time(self):
-        delays = [task.wait["deadline"] - self._now(task.wait["clock"])
-                  for task in self.tasks.values() if task.wait and task.wait["deadline"] is not None]
-        if self._timers:
-            delays.append(self._timers[0][0] - self._now(1))
-        duration = max(0, min(delays)) if delays else None
+        duration = self.ready.delay(self._clocks())
         reason = None
         if duration is not None:
             if self._at_main_poll():
@@ -573,8 +564,9 @@ class TaskScheduler:
         if self.running:
             raise ExecutionError("cannot shut down a running guest scheduler")
         children = [task for task in self.tasks.values() if task is not self.main]
+        for task in children:
+            self._reap(task)
         self.ready.clear()
-        self.waiters.clear()
         self._timers.clear()
         self.main.wait = None
         self.main.poll_file = None

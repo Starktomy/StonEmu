@@ -2,16 +2,13 @@ import threading
 import time
 import unittest
 
-from stonemu.kernel.native_core import KernelCoreUnavailable, NativeKernelCore
+from stonemu.kernel.native_core import NativeKernelCore
 
 
 class NativeKernelCoreTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            cls.core = NativeKernelCore()
-        except KernelCoreUnavailable as error:
-            raise unittest.SkipTest(str(error))
+        cls.core = NativeKernelCore()
 
     @classmethod
     def tearDownClass(cls):
@@ -54,8 +51,10 @@ class NativeKernelCoreTests(unittest.TestCase):
 
         thread = threading.Thread(target=wait)
         thread.start()
-        time.sleep(0.02)
-        core.futex_store(0x55, 2)
+        limit = time.monotonic() + 1
+        while not core.futex_wake(0x55):
+            self.assertLess(time.monotonic(), limit)
+            time.sleep(0.001)
         thread.join(1)
         self.assertFalse(thread.is_alive())
         self.assertEqual(result, [0])

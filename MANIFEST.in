@@ -1,0 +1,3 @@
+include stonemu/native/kernel_core/Cargo.toml stonemu/native/kernel_core/Cargo.lock
+recursive-include stonemu/native/kernel_core/src *.rs
+recursive-include stonemu/native/kernel_core/include *.h
