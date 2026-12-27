@@ -188,13 +188,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             m.call_method1("write", (y, &data))?;
             Ok(data.len()? as i64)
         }
-        80 => {
-            if !fds.contains(x)? {
-                return Ok(-9);
-            }
-            a.call_method1("_stat_record", (fds.get_item(x)?.get_item("file")?, y))?;
-            Ok(0)
-        }
+        80 => file_io::fstat(a, m, x, y),
         82 | 83 => {
             if !fds.contains(x)? {
                 return Ok(-9);

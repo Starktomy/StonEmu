@@ -470,6 +470,54 @@ pub fn getdents(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64>
     Ok(output.len() as i64)
 }
 
+fn encode_stat(file: &Obj, fallback_inode: u64, fallback_uid: u64) -> PyResult<[u8; 128]> {
+    let mut data = [0u8; 128];
+    let inode = file
+        .call_method1("get", ("inode", fallback_inode))?
+        .extract::<u64>()?;
+    let mode = file.call_method1("get", ("mode", 0))?.extract::<u32>()?;
+    let uid = file
+        .call_method1("get", ("uid", fallback_uid))?
+        .extract::<u64>()? as u32;
+    let gid = file
+        .call_method1("get", ("gid", fallback_uid))?
+        .extract::<u64>()? as u32;
+    let rdev = file.call_method1("get", ("rdev", 0))?.extract::<u64>()?;
+    let size = file.get_item("content")?.len()? as u64;
+    let mtime = file.call_method1("get", ("mtime", 0))?.extract::<i64>()?;
+    data[8..16].copy_from_slice(&inode.to_le_bytes());
+    data[16..20].copy_from_slice(&mode.to_le_bytes());
+    data[20..24].copy_from_slice(&1u32.to_le_bytes());
+    data[24..28].copy_from_slice(&uid.to_le_bytes());
+    data[28..32].copy_from_slice(&gid.to_le_bytes());
+    data[32..40].copy_from_slice(&rdev.to_le_bytes());
+    data[48..56].copy_from_slice(&size.to_le_bytes());
+    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    data[64..72].copy_from_slice(&size.saturating_add(511).div_euclid(512).to_le_bytes());
+    for offset in [72usize, 88, 104] {
+        data[offset..offset + 8].copy_from_slice(&mtime.to_le_bytes());
+    }
+    Ok(data)
+}
+
+pub fn fstat(a: &Obj, m: &Obj, fd: u64, ptr: u64) -> PyResult<i64> {
+    let table = a.getattr("fds")?;
+    let row = table.call_method1("get", (fd,))?;
+    if row.is_none() {
+        return fail(a, 9);
+    }
+    if !check(m, ptr, 128, 2)? {
+        return fail(a, 14);
+    }
+    let data = encode_stat(
+        &row.get_item("file")?,
+        0,
+        a.getattr("uid")?.extract::<u64>()?,
+    )?;
+    m.call_method1("write", (ptr, PyBytes::new(m.py(), &data)))?;
+    Ok(0)
+}
+
 pub fn duplicate(
     a: &Obj,
     _m: &Obj,
