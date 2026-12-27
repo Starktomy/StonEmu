@@ -3,7 +3,7 @@
 use pyo3::{
     exceptions::PyKeyError,
     prelude::*,
-    types::{PyBytes, PyDict, PySlice},
+    types::{PyBytes, PyDict, PySet, PySlice},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +42,18 @@ impl Directories {
     }
     fn __contains__(&self, path: &str) -> bool {
         self.entries.contains(path)
+    }
+    fn __richcmp__<'p>(
+        &self,
+        other: &Bound<'p, PyAny>,
+        op: pyo3::basic::CompareOp,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let py = other.py();
+        let ours = PySet::new(py, &self.entries)?;
+        if let Ok(dirs) = other.extract::<PyRef<'_, Directories>>() {
+            return ours.rich_compare(PySet::new(py, &dirs.entries)?, op);
+        }
+        ours.rich_compare(other, op)
     }
     fn __len__(&self) -> usize {
         self.entries.len()
@@ -101,11 +113,19 @@ impl Files {
             .map(|(k, v)| (k.clone(), v.clone_ref(py)))
             .collect()
     }
-    fn get(&self, py: Python<'_>, path: &str) -> Option<Py<PyDict>> {
-        self.entries.get(path).map(|v| v.clone_ref(py))
+    fn values(&self, py: Python<'_>) -> Vec<Py<PyDict>> {
+        self.entries.values().map(|v| v.clone_ref(py)).collect()
     }
-    fn __getitem__(&self, py: Python<'_>, path: String) -> PyResult<Py<PyDict>> {
-        self.get(py, &path).ok_or_else(|| PyKeyError::new_err(path))
+    #[pyo3(signature=(path,default=None))]
+    fn get(&self, py: Python<'_>, path: &str, default: Option<Py<PyAny>>) -> Option<Py<PyAny>> {
+        self.entries
+            .get(path)
+            .map(|v| v.clone_ref(py).into_any())
+            .or(default)
+    }
+    fn __getitem__(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
+        self.get(py, &path, None)
+            .ok_or_else(|| PyKeyError::new_err(path))
     }
     fn __setitem__(&mut self, path: String, file: Py<PyDict>) {
         self.entries.insert(path, file);
