@@ -20,7 +20,7 @@ from .formatting import Arguments, render
 from .linker import IMAGE_HANDLES, IMAGE_INDEX
 from .properties import LONG_FLAG, LONG_OFFSET, PROP_INFO_SIZE, PROP_NAME_MAX, encode_prop_info, legacy_value
 from .vfs import MemoryVFS, O_PATH
-from .logcat import LOG_DEVICES, LOGD, Logcat
+from .logcat import LOG_DEVICES, Logcat
 from . import memory, mounts
 
 ENTROPY_SCALAR_OPS = ("random", "rand", "lrand48")
@@ -2038,29 +2038,6 @@ class Android(SyscallHandler):
             return 0
         return address
 
-    def _getsockopt(self, fd, level, option, output, length):
-        record = self.fds.get(fd)
-        if record is None or record["flags"] & O_PATH:
-            return -9  # EBADF
-        if not record.get("socket"):
-            return -88  # ENOTSOCK
-        m = self.m
-        if not m.contains(length, 4, 3):
-            return -14  # EFAULT
-        count, = struct.unpack("<i", m.read(length, 4))
-        if count < 0:
-            return -22  # EINVAL
-        options = {3: record["type"] & 15, 4: 0, 38: record["protocol"], 39: record["domain"]}
-        if level != 1 or option not in options:
-            return -92  # ENOPROTOOPT
-        count = min(4, count)
-        if count:
-            if not m.contains(output, count, 2):
-                return -14
-            m.write(output, struct.pack("<I", options[option])[:count])
-        m.write(length, struct.pack("<I", count))
-        return 0
-
     def handle(self, m, explicit=False):
         return self.syscall(m, explicit)
 
@@ -2093,33 +2070,6 @@ class Android(SyscallHandler):
         data = self._entropy_buffer("getrandom", m, size)
         m.write(pointer, self.rng.randbytes(size) if data is None else data)
         return size
-
-    def _pipe2(self, m, args):
-        pointer, flags = args[0], args[1] & 0xFFFFFFFF
-        if flags & ~(0x800 | 0x80000):  # O_NONBLOCK | O_CLOEXEC
-            return -22
-        if pointer == 0:
-            return -14
-        read_fd = self.next_fd
-        write_fd = read_fd + 1
-        while write_fd in self.fds:
-            write_fd += 1
-        self.next_fd = write_fd + 1
-        while self.next_fd in self.fds:
-            self.next_fd += 1
-        pipe = kernel.Pipe(False)
-        nonblock = flags & 0x800
-        for fd, is_read in ((read_fd, True), (write_fd, False)):
-            self.fds[fd] = {
-                "pipe": pipe, "read": is_read,
-                "flags": (0 if is_read else 1) | nonblock | (flags & 0x80000),
-                "file": {"content": bytearray(), "mtime": self.now // 10**9,
-                         "mode": 0o010600, "inode": 0},
-            }
-        m.write(pointer, struct.pack("<ii", read_fd, write_fd))
-        m.substitute("pipe2-modeled", read_fd=read_fd, write_fd=write_fd, flags=hex(flags),
-                     buffering="in-process byte queue, no kernel wait queue")
-        return 0
 
     def _uname(self, m, args):
         if not m.contains(args[0], 6 * 65, 2):
@@ -2178,99 +2128,6 @@ class Android(SyscallHandler):
             return self.logcat.append(channel, b"".join(chunks))
         m.event("target-output", fd=fd, bytes=total)
         return total
-
-    def _socketpair(self, m, args):
-        domain, stype, protocol, output = args[:4]
-        base_type = stype & 15
-        if domain != 1 or base_type != 5 or protocol != 0:
-            return -97
-        if not m.contains(output, 8, 2):
-            return -14
-        first = self.next_fd
-        while first in self.fds:
-            first += 1
-        second = first + 1
-        while second in self.fds:
-            second += 1
-        if second >= 1 << 20:
-            return -24
-        self.next_fd = second + 1
-        forward, reverse = kernel.Pipe(True), kernel.Pipe(True)
-        file = {"content": b"", "mtime": self.now // 10**9, "mode": 0o140600}
-        nonblocking = 0x800 if stype & 0x800 else 0
-        common = {"socket": True, "domain": domain, "type": base_type, "protocol": protocol,
-                  "file": file, "position": 0, "eof": False, "error": 0, "duplex": True}
-        self.fds[first] = {**common, "flags": nonblocking, "read": True,
-                           "pipe": forward, "write_pipe": reverse}
-        self.fds[second] = {**common, "flags": nonblocking | 1, "read": True,
-                            "pipe": reverse, "write_pipe": forward}
-        for fd in (first, second):
-            self.fds.set_flags(fd, int(bool(stype & 0x80000)))
-        m.write(output, struct.pack("<ii", first, second))
-        m.substitute("socketpair-modeled", domain=domain, first=first, second=second,
-                     transport="shared guest socket")
-        return 0
-
-    def _socket(self, m, args):
-        domain, stype, protocol = args[0] & 0xFFFFFFFF, args[1], args[2] & 0xFFFFFFFF
-        local_log = bool(self.vfs.resolver and domain == 1 and stype & 15 == 2 and protocol == 0)
-        if not local_log and domain not in self.allowed_socket_domains:
-            m.substitute("socket-denied", domain=domain, type=hex(stype), result="-EACCES")
-            return -13
-        fd = self.next_fd
-        self.next_fd += 1
-        while self.next_fd in self.fds:
-            self.next_fd += 1
-        self.fds[fd] = {"socket": True, "domain": domain, "type": stype, "protocol": protocol,
-                        "flags": 2, "position": 0, "eof": False, "error": 0, "local_log": local_log,
-                        "file": {"content": b"", "mode": 0o140777, "mtime": self.now // 10**9}}
-        self.fds.set_flags(fd, int(bool(stype & 0x80000)))
-        m.substitute("socket-modeled", domain=domain, type=hex(stype), protocol=protocol, fd=fd,
-                     transport="offline guest socket")
-        return fd
-
-    def _connect(self, m, args):
-        fd, address, size = args[:3]
-        record = self.fds.get(fd)
-        if not record or not record.get("socket"):
-            return -9
-        if not record.get("local_log") or not 3 <= size <= 110:
-            return -13
-        dest = m.read(address, size)
-        if dest[:2] != b"\x01\0" or dest[2:].partition(b"\0")[0] != LOGD.encode():
-            return -13
-        record["logd"] = True
-        return 0
-
-    def _sendto(self, m, args):
-        fd, buffer, length, flags, address, address_length = args
-        record = self.fds.get(fd)
-        if not record or not record.get("socket"):
-            return -9  # EBADF / ENOTSOCK
-        if length > 16 * 1024 * 1024:
-            raise ExecutionError("sendto payload budget")
-        m.read(buffer, length)
-        if address != 0:
-            if self.offline_network:
-                m.substitute("sendto-offline", fd=fd, domain=record["domain"], length=length,
-                             address=hex(address), address_length=address_length,
-                             result="-ENETUNREACH")
-                return -101
-            raise Unsupported("sendto with destination address is not modeled")
-        if record.get("local_log") or "pipe" in record:
-            return self._write(fd, buffer, length)
-        m.substitute("sendto-modeled", fd=fd, domain=record["domain"], length=length,
-                     flags=flags, result=length)
-        return length
-
-    def _recvfrom(self, m, args):
-        fd, buffer, length, flags, address, address_length = args
-        record = self.fds.get(fd)
-        if record is not None and "pipe" in record:
-            return self._read(fd, buffer, length)
-        if record is None or not record.get("socket"):
-            return -9
-        return self.error(11)
 
 
 def compare(left, right):

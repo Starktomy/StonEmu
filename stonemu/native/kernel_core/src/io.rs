@@ -30,7 +30,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[derive(Default)]
 #[pyclass(mapping, module = "stonemu.kernel._kernel")]
-struct FileTable {
+pub(crate) struct FileTable {
     slots: BTreeMap<u64, (Py<PyDict>, u8)>,
 }
 
@@ -102,7 +102,7 @@ impl FileTable {
     fn flags(&self, fd: u64) -> i32 {
         self.slots.get(&fd).map_or(-9, |r| i32::from(r.1))
     }
-    fn vacant(&self, low: u64, limit: u64) -> u64 {
+    pub(crate) fn vacant(&self, low: u64, limit: u64) -> u64 {
         let mut n = low;
         for &fd in self.slots.range(low..).map(|(k, _)| k) {
             if n != fd || n >= limit {
@@ -208,7 +208,7 @@ impl FileTable {
 
 #[derive(Clone, Default)]
 #[pyclass(module = "stonemu.kernel._kernel")]
-struct Pipe {
+pub(crate) struct Pipe {
     bytes: VecDeque<u8>,
     packets: Option<VecDeque<usize>>,
     #[pyo3(get, set)]
@@ -219,7 +219,7 @@ struct Pipe {
 #[pymethods]
 impl Pipe {
     #[new]
-    fn new(packet: bool) -> Self {
+    pub(crate) fn new(packet: bool) -> Self {
         Self {
             packets: packet.then(VecDeque::new),
             ..Self::default()

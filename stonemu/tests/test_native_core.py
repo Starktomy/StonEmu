@@ -10,6 +10,17 @@ from stonemu.kernel.native_core import NativeKernelCore
 
 
 class NativeKernelCoreTests(unittest.TestCase):
+    def test_svc_pair_fault_does_not_publish_half_created_descriptors(self):
+        machine = Machine()
+        android = Android(machine)
+        code = 0x100000
+        machine.map(code, 4096, 5, "pair-svc")
+        machine.write(code, bytes.fromhex("010000d4c0035fd6"), force=True)
+        before = android.next_fd, android.fds.keys()
+        for number, args in ((59, [code, 0]), (199, [1, 5, 0, code])):
+            self.assertEqual(machine.call(code, args, registers={UC_ARM64_REG_X8: number}), -14 & MASK64)
+            self.assertEqual((android.next_fd, android.fds.keys()), before)
+
     def test_guest_and_libc_use_the_same_kernel_with_distinct_errno_abis(self):
         machine = Machine()
         android = Android(machine)

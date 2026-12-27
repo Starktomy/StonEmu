@@ -74,7 +74,7 @@ pub(crate) fn contains(m: &Object, address: u64, size: u64, prot: u32) -> PyResu
 }
 
 // Some Android libc/device adapters report -1 and write thread-local errno.
-fn libc(a: &Object, value: Object) -> ResultCode {
+pub(crate) fn libc(a: &Object, value: Object) -> ResultCode {
     let result = value.extract::<i64>()?;
     if result != -1 {
         return Ok(result);
@@ -88,7 +88,7 @@ fn libc(a: &Object, value: Object) -> ResultCode {
 
 fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> ResultCode {
     let py = m.py();
-    let [x, y, z, w, v, _] = args;
+    let [x, y, z, w, _, _] = args;
     let scheduler = a.getattr("scheduler")?;
     let scheduled = !scheduler.is_none();
     let fds = a.getattr("fds")?;
@@ -159,7 +159,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             .extract(),
         46 => vfs::truncate(&a.getattr("vfs")?, &fds.call_method1("get", (x,))?, y),
         57 => libc(a, a.call_method1("_close", (x,))?),
-        59 => a.call_method1("_pipe2", (m, args))?.extract(),
+        59 | 198 | 199 | 203 | 206..=209 => crate::transport::dispatch(a, m, n, args),
         61 => libc(a, a.call_method1("_getdents64", (x, y, z))?),
         62 => fds.call_method1("seek", (x, y, z))?.extract(),
         63 | 64 => libc(
@@ -311,23 +311,6 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         172 => a.getattr("pid")?.extract(),
         174..=177 => a.getattr("uid")?.extract(),
         178 => a.getattr("_active_tid")?.extract(),
-        198 => a.call_method1("_socket", (m, args))?.extract(),
-        199 => a.call_method1("_socketpair", (m, args))?.extract(),
-        203 => a.call_method1("_connect", (m, args))?.extract(),
-        206 | 207 => libc(
-            a,
-            a.call_method1(if n == 206 { "_sendto" } else { "_recvfrom" }, (m, args))?,
-        ),
-        208 => Ok(
-            if fds.contains(x)? && fds.get_item(x)?.contains("socket")? {
-                0
-            } else {
-                -88
-            },
-        ),
-        209 => a
-            .call_method1("_getsockopt", (x as u32, y as u32, z as u32, w, v))?
-            .extract(),
         215 | 216 | 222 | 226 | 227 | 233 => crate::mapping::dispatch(a, m, n, args),
         220 if scheduled => crate::context::clone_thread(&scheduler, a, m, args),
         220 => {
