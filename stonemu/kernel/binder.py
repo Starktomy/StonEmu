@@ -265,6 +265,7 @@ class BinderProcess:
         self.buffers = {}
         self.buffer_fds = {}
         self.free_spans = []
+        self.pending_handlers = deque()
         self.max_threads = 0
         self.spam_detection = False
         self.closed = False
@@ -366,11 +367,18 @@ class BinderProcess:
                     break
                 wpos += size
             m.write(arg, WRITE_READ.pack(wn, wpos, write, rn, rpos, read))
-            if result or not rn:
+            if result:
                 return result
-            result = self.receive(tid, arg)
-            if result is not None:
-                return result
+        # Python service handlers can perform nested Binder calls.  Keep the
+        # queue mutation under the domain lock, then execute handlers without
+        # holding the lock so another guest process can make progress.
+        self._dispatch_pending_handlers()
+        if not rn:
+            return 0
+        result = self.receive(tid, arg)
+        if result is not None:
+            return result
+        with self.domain.lock():
             if nonblocking:
                 return -11
             if wn and tid not in self.loopers and not self.waiting_calls.get(tid):
@@ -602,19 +610,7 @@ class BinderProcess:
         if not flags & TF_ONE_WAY:
             self.waiting_calls.setdefault(tid, []).append(transaction)
         if node.handler is not None:
-            try:
-                if code == PING_TRANSACTION:
-                    reply = Parcel()
-                elif code == INTERFACE_TRANSACTION:
-                    reply = ParcelWriter(exception=False).string(node.descriptor).finish()
-                else:
-                    reader = ParcelReader(parcel)
-                    reader.interface(node.descriptor)
-                    reply = node.handler(self, code, reader, flags)
-            except (ValueError, struct.error):
-                reply = Parcel(status=-22)
-            if not flags & TF_ONE_WAY:
-                self.enqueue(Transaction(None, tid, node, code, 0, reply, reply=True, reply_to=transaction), tid)
+            self.pending_handlers.append(transaction)
             return
         destination = None
         for active in reversed(self.inflight.get(tid, [])):
@@ -627,6 +623,30 @@ class BinderProcess:
             self.domain.release_files(parcel)
             if not flags & TF_ONE_WAY:
                 self.enqueue(FailedReply(transaction, BR_FAILED_REPLY), tid)
+
+    def _dispatch_pending_handlers(self):
+        """Run local Python Binder endpoints outside the shared domain lock."""
+        while True:
+            with self.domain.lock():
+                if not self.pending_handlers:
+                    return
+                transaction = self.pending_handlers.popleft()
+            node = transaction.target
+            try:
+                if transaction.code == PING_TRANSACTION:
+                    reply = Parcel()
+                elif transaction.code == INTERFACE_TRANSACTION:
+                    reply = ParcelWriter(exception=False).string(node.descriptor).finish()
+                else:
+                    reader = ParcelReader(transaction.parcel)
+                    reader.interface(node.descriptor)
+                    reply = node.handler(self, transaction.code, reader, transaction.flags)
+            except (ValueError, struct.error):
+                reply = Parcel(status=-22)
+            if not transaction.flags & TF_ONE_WAY:
+                with self.domain.lock():
+                    self.enqueue(Transaction(None, transaction.tid, node, transaction.code, 0, reply,
+                                             reply=True, reply_to=transaction), transaction.tid)
 
     def _reply(self, tid, txn, extra=None):
         calls = self.inflight.get(tid)
@@ -813,7 +833,7 @@ class BinderProcess:
             if self.closed:
                 return
             self.closed = True
-            for queue in (self.incoming, *self.replies.values()):
+            for queue in (self.incoming, *self.replies.values(), self.pending_handlers):
                 for item in queue:
                     if isinstance(item, Transaction):
                         self.domain.release_files(item.parcel)

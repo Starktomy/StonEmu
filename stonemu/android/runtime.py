@@ -1333,6 +1333,12 @@ class Android(SyscallHandler):
                     record["pipe"]["read_closed" if record["read"] else "write_closed"] = True
         return 0
 
+    def _close_file_record(self, record):
+        """Close every guest descriptor that still refers to an open file record."""
+        for fd, current in tuple(self.fds.items()):
+            if current is record:
+                self._close(fd)
+
     def _sync_file_mmaps(self, *, path=None, fd=None, start=0, end=1 << 64):
         for mapping in tuple(self.file_mmaps):
             if not mapping["shared"] or not mapping["writable"]:
@@ -2109,7 +2115,13 @@ class Android(SyscallHandler):
 
     def syscall(self, m, explicit=False):
         domain = self.binder_domain
-        if domain is not None and domain.shared:
+        number = m.reg(0) if explicit else m.reg(8)
+        # BinderProcess owns its own transaction lock.  Avoid taking the
+        # shared syscall lock around binder ioctl so local service handlers can
+        # issue nested calls without retaining the outer domain lock.
+        if domain is not None and domain.shared and number == 29:
+            result = self._syscall(m, explicit)
+        elif domain is not None and domain.shared:
             with domain.lock():
                 result = self._syscall(m, explicit)
                 if domain.shared_files:
