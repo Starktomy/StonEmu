@@ -92,8 +92,6 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
     let scheduler = a.getattr("scheduler")?;
     let scheduled = !scheduler.is_none();
     let fds = a.getattr("fds")?;
-    let kw = PyDict::new(py);
-    kw.set_item("explicit", explicit)?;
     match n {
         17 => {
             if y < 2 {
@@ -125,14 +123,15 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
                 return Ok(-9);
             }
             if record.contains("binder")? {
-                kw.set_item(
-                    "nonblocking",
-                    record.get_item("flags")?.extract::<u64>()? & 0x800 != 0,
-                )?;
-                return record
-                    .get_item("binder")?
-                    .call_method("ioctl", (y as u32, z), Some(&kw))?
-                    .extract();
+                let nonblocking = record.get_item("flags")?.extract::<u64>()? & 0x800 != 0;
+                return crate::binder::ioctl(
+                    &record.get_item("binder")?,
+                    m,
+                    y as u32,
+                    z,
+                    explicit,
+                    nonblocking,
+                );
             }
             let file = record.get_item("file")?;
             if !file.contains("ashmem")? {

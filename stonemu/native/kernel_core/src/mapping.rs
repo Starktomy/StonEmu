@@ -312,10 +312,7 @@ fn map(a: &Obj, m: &Obj, [addr, len, prot, flags, fd, offset]: [u64; 6]) -> PyRe
     }
     let file = row.get_item("file")?;
     if row.contains("binder")? {
-        return row
-            .get_item("binder")?
-            .call_method1("mmap", (addr, size, prot, flags, offset))?
-            .extract();
+        return crate::binder::map(&row.get_item("binder")?, m, addr, size, prot, flags, offset);
     }
     if file.contains("ashmem")? {
         return crate::ashmem::map(a, m, &file.get_item("ashmem")?, len, prot, flags, offset);

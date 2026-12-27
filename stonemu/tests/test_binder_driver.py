@@ -95,6 +95,23 @@ class BinderDriverTests(unittest.TestCase):
         self.assertEqual(server.exchange(struct.pack("<I", binder.BC_ENTER_LOOPER), read=False), (0, []))
         return self.client.lookup("stonemu.files")
 
+    def test_ioctl_checks_version_ranges_and_consumed_offsets_before_writing(self):
+        guest = self.client
+        state = guest.state
+        self.assertEqual(guest.syscall(29, guest.fd, binder.BINDER_VERSION, state), 0)
+        self.assertEqual(guest.m.read(state, 4), struct.pack("<I", 8))
+        self.assertEqual(guest.syscall(29, guest.fd, binder.BINDER_VERSION, guest.svc), -14 & MASK64)
+        self.assertEqual(guest.syscall(29, guest.fd, binder.BINDER_ENABLE_ONEWAY_SPAM_DETECTION, state),
+                         -22 & MASK64)
+        self.assertEqual(guest.syscall(222, 0, 4096, 1, 0x4002, guest.fd, 0), -16 & MASK64)
+        for fields, error in (((4, 5, guest.write_buffer, 0, 0, 0), 22),
+                              ((4, 0, MASK64 - 1, 0, 0, 0), 14),
+                              ((0, 0, 0, 4, 0, guest.svc), 14)):
+            initial = struct.pack("<6Q", *fields)
+            guest.m.write(state, initial)
+            self.assertEqual(guest.syscall(29, guest.fd, binder.BINDER_WRITE_READ, state), -error & MASK64)
+            self.assertEqual(guest.m.read(state, 48), initial)
+
     def test_local_endpoint_allows_another_machine_to_enter_binder(self):
         with ThreadPoolExecutor(max_workers=1) as pool:
             def nested(process, code, reader, flags):

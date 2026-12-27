@@ -1,5 +1,6 @@
 //! One driver instance per /dev/binder open description. Python owns Parcel
 //! payloads and service callbacks, Rust owns ordering, handles and buffer spans.
+use crate::syscall::contains;
 use pyo3::{
     exceptions::PyValueError,
     gc::{PyTraverseError, PyVisit},
@@ -14,7 +15,8 @@ const LIMIT: usize = 4096;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BinderDriver>()?;
-    m.add_function(wrap_pyfunction!(binder_commands, m)?)?;
+    m.add_function(wrap_pyfunction!(binder_write, m)?)?;
+    m.add_function(wrap_pyfunction!(binder_receive, m)?)?;
     Ok(())
 }
 
@@ -286,9 +288,283 @@ impl BinderDriver {
     }
 }
 
+type Obj<'p> = Bound<'p, PyAny>;
+const COMMAND_LIMIT: u64 = 1 << 20;
+const BC_TRANSACTION: u32 = 0x40406300;
+const BC_REPLY: u32 = 0x40406301;
+const BC_TRANSACTION_SG: u32 = 0x40486311;
+const BC_REPLY_SG: u32 = 0x40486312;
+const BC_FREE_BUFFER: u32 = 0x40086303;
+const BC_INCREFS: u32 = 0x40046304;
+const BC_ACQUIRE: u32 = 0x40046305;
+const BC_RELEASE: u32 = 0x40046306;
+const BC_DECREFS: u32 = 0x40046307;
+const BC_REQUEST_DEATH: u32 = 0x400c630e;
+const BC_CLEAR_DEATH: u32 = 0x400c630f;
+
+pub fn map(
+    process: &Obj,
+    m: &Obj,
+    address: u64,
+    size: u64,
+    prot: u64,
+    flags: u64,
+    offset: u64,
+) -> PyResult<i64> {
+    if prot & !1 != 0 {
+        return Ok(-1);
+    }
+    if !process.getattr("mapping")?.is_none() {
+        return Ok(-16);
+    }
+    if !(1..=4 << 20).contains(&size) || flags & !0x4002 != 0 || flags & 2 == 0 || offset != 0 {
+        return Ok(-22);
+    }
+    let opts = PyDict::new(m.py());
+    opts.set_item("backing", "binder")?;
+    opts.set_item("max_prot", 1)?;
+    opts.set_item("hint", address)?;
+    let base = match m.call_method("mmap_new", (size, prot, "/dev/binder"), Some(&opts)) {
+        Err(e) if e.is_instance_of::<crate::syscall::ExecutionError>(m.py()) => return Ok(-12),
+        v => v?.extract::<u64>()?,
+    };
+    process
+        .getattr("driver")?
+        .call_method1("map", (base, size))?;
+    process.setattr("mapping", (base, size))?;
+    Ok(base as i64)
+}
+
+pub fn ioctl(
+    process: &Obj,
+    m: &Obj,
+    cmd: u32,
+    arg: u64,
+    explicit: bool,
+    nonblocking: bool,
+) -> PyResult<i64> {
+    if process.getattr("closed")?.is_truthy()? {
+        return Ok(-9);
+    }
+    match cmd {
+        0xc0306201 => {
+            return process
+                .call_method1("_write_read", (arg, explicit, nonblocking))?
+                .extract()
+        }
+        0x40046208 => {
+            // The caller serializes non-transaction ioctls with the domain lock.
+            let tid = process.getattr("android")?.getattr("_active_tid")?;
+            process.call_method1("thread_exit", (tid,))?;
+        }
+        0xc0046209 => {
+            if !contains(m, arg, 4, 2)? {
+                return Ok(-14);
+            }
+            m.call_method1("write", (arg, PyBytes::new(m.py(), &8u32.to_le_bytes())))?;
+        }
+        0x40046205 | 0x40046210 => {
+            if !contains(m, arg, 4, 1)? {
+                return Ok(-14);
+            }
+            let value = u32::from_le_bytes(m.call_method1("read", (arg, 4))?.extract()?);
+            if cmd == 0x40046205 {
+                process.setattr("max_threads", value)?;
+            } else if value <= 1 {
+                process.setattr("spam_detection", value == 1)?;
+            } else {
+                return Ok(-22);
+            }
+        }
+        _ => return Ok(-25),
+    }
+    Ok(0)
+}
+
+fn command(process: &Obj, m: &Obj, tid: u32, cmd: u32, addr: u64, pending: &Obj) -> PyResult<i32> {
+    let driver = process.getattr("driver")?;
+    let handle = || -> PyResult<u32> {
+        Ok(u32::from_le_bytes(
+            m.call_method1("read", (addr, 4))?.extract()?,
+        ))
+    };
+    match cmd {
+        BC_INCREFS..=BC_DECREFS => {
+            return driver
+                .call_method1(
+                    "reference",
+                    (
+                        handle()?,
+                        matches!(cmd, BC_ACQUIRE | BC_RELEASE),
+                        matches!(cmd, BC_INCREFS | BC_ACQUIRE),
+                    ),
+                )?
+                .extract()
+        }
+        0x40106308 | 0x40106309 | 0x40086310 => {}
+        BC_FREE_BUFFER => {
+            process.call_method1("_release_buffer", (m.call_method1("rq", (addr,))?,))?;
+        }
+        0x630b..=0x630d => {
+            driver.call_method1("looper", (tid, cmd != 0x630d))?;
+        }
+        BC_REQUEST_DEATH | BC_CLEAR_DEATH => {
+            let handle = handle()?;
+            let cookie = m.call_method1("rq", (addr + 4,))?.extract::<u64>()?;
+            let node = driver.call_method1("node", (handle,))?;
+            if node.is_none() {
+                return Ok(-22);
+            }
+            let request = cmd == BC_REQUEST_DEATH;
+            if !driver
+                .call_method1("death", (handle, cookie, request))?
+                .is_truthy()?
+            {
+                return Ok(-22);
+            }
+            if !request || !node.getattr("alive")?.is_truthy()? {
+                let reply: u32 = if request { 0x8008720f } else { 0x80087210 };
+                let mut bytes = reply.to_le_bytes().to_vec();
+                bytes.extend(cookie.to_le_bytes());
+                process.call_method1("enqueue", (PyBytes::new(m.py(), &bytes), tid))?;
+            }
+        }
+        BC_TRANSACTION | BC_TRANSACTION_SG | BC_REPLY | BC_REPLY_SG => {
+            let extra = if matches!(cmd, BC_TRANSACTION_SG | BC_REPLY_SG) {
+                Some(m.call_method1("rq", (addr + 64,))?.extract::<u64>()?)
+            } else {
+                None
+            };
+            let header = m.call_method1("read", (addr, 64))?.extract::<[u8; 64]>()?;
+            let word = |i: usize| u64::from_le_bytes(header[i..i + 8].try_into().unwrap());
+            let int = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+            let txn = (
+                word(0),
+                word(8),
+                int(16),
+                int(20),
+                int(24) as i32,
+                int(28),
+                word(32),
+                word(40),
+                word(48),
+                word(56),
+            );
+            if matches!(cmd, BC_TRANSACTION | BC_TRANSACTION_SG) {
+                process.call_method1("_transact", (tid, txn, extra, pending))?;
+            } else {
+                process.call_method1("_reply", (tid, txn, extra))?;
+            }
+        }
+        _ => return Ok(-22),
+    }
+    Ok(0)
+}
+
+fn state(m: &Obj, ptr: u64) -> PyResult<Result<[u64; 6], i32>> {
+    if !contains(m, ptr, 48, 3)? {
+        return Ok(Err(-14));
+    }
+    let raw = m.call_method1("read", (ptr, 48))?.extract::<[u8; 48]>()?;
+    let fields = raw.as_chunks::<8>().0;
+    let values = std::array::from_fn(|i| u64::from_le_bytes(fields[i]));
+    let [wn, wpos, write, rn, rpos, read] = values;
+    if wpos > wn || wn > COMMAND_LIMIT || rpos > rn || rn > COMMAND_LIMIT {
+        return Ok(Err(-22));
+    }
+    if write.checked_add(wn).is_none() || read.checked_add(rn).is_none() {
+        return Ok(Err(-14));
+    }
+    Ok(Ok(values))
+}
+
+#[pyfunction]
+fn binder_write(process: &Obj, tid: u32, ptr: u64, pending: &Obj) -> PyResult<(i32, bool, bool)> {
+    let m = process.getattr("android")?.getattr("m")?;
+    let [wn, wpos, write, rn, rpos, read] = match state(&m, ptr)? {
+        Ok(v) => v,
+        Err(status) => return Ok((status, false, false)),
+    };
+    if wn > wpos && !contains(&m, write + wpos, wn - wpos, 1)?
+        || rn > rpos && !contains(&m, read + rpos, rn - rpos, 2)?
+    {
+        return Ok((-14, false, false));
+    }
+    let (status, consumed) = binder_commands(process, tid, write, wpos, wn, pending)?;
+    m.call_method1("wq", (ptr + 8, consumed))?;
+    Ok((status, wn != 0, rn != 0))
+}
+
+#[pyfunction]
+fn binder_receive(process: &Obj, tid: u32, ptr: u64) -> PyResult<Option<i32>> {
+    let m = process.getattr("android")?.getattr("m")?;
+    let [_, _, _, size, mut pos, base] = match state(&m, ptr)? {
+        Ok(v) => v,
+        Err(status) => return Ok(Some(status)),
+    };
+    let driver = process.getattr("driver")?;
+    while pos < size {
+        let entry = driver.call_method1("peek", (tid,))?;
+        if entry.is_none() {
+            break;
+        }
+        let own = entry.get_item(0)?;
+        let item = entry.get_item(1)?;
+        let payload = item.is_instance_of::<PyBytes>();
+        let transaction = !payload && item.hasattr("parcel")?;
+        let needed = if payload {
+            item.len()? as u64
+        } else if transaction {
+            68
+        } else {
+            4
+        };
+        if needed > size - pos {
+            break;
+        }
+        if !contains(&m, base + pos, needed, 2)? {
+            return Ok(Some(-14));
+        }
+        let data = if payload {
+            item.clone()
+        } else if transaction {
+            let result = match process.call_method1("_materialize", (&item, tid)) {
+                Err(e) if e.is_instance_of::<PyValueError>(m.py()) => {
+                    process.call_method1("_allocation_failure", (&item, tid))
+                }
+                result => result,
+            };
+            process
+                .getattr("domain")?
+                .call_method1("release_files", (item.getattr("parcel")?,))?;
+            result?
+        } else {
+            driver.call_method1("finish", (tid, item.getattr("transaction")?))?;
+            let cmd = item.getattr("command")?.extract::<u32>()?;
+            PyBytes::new(m.py(), &cmd.to_le_bytes()).into_any()
+        };
+        let length = data.len()? as u64;
+        if length > needed {
+            return Err(PyValueError::new_err("oversized Binder command"));
+        }
+        driver.call_method1("consume", (tid, own))?;
+        if length != 0 {
+            m.call_method1("write", (base + pos, data))?;
+            pos += length;
+            if transaction && !item.getattr("reply")?.is_truthy()? {
+                break;
+            }
+        }
+    }
+    if pos == 0 {
+        return Ok(None);
+    }
+    m.call_method1("wq", (ptr + 32, pos))?;
+    Ok(Some(0))
+}
+
 // Validate the write stream incrementally. A bad suffix does not roll back
 // consumed commands or leave local transactions for an unrelated ioctl.
-#[pyfunction]
 fn binder_commands(
     process: &Bound<'_, PyAny>,
     tid: u32,
@@ -310,9 +586,9 @@ fn binder_commands(
         if size - pos < length {
             return Ok((-22, pos));
         }
-        let status = match process.call_method1("_handle_command", (tid, cmd, addr + 4, pending)) {
+        let status = match command(process, &m, tid, cmd, addr + 4, pending) {
             Err(e) if e.is_instance_of::<PyValueError>(m.py()) => -22,
-            result => result?.extract::<i32>()?,
+            result => result?,
         };
         if status != 0 {
             return Ok((status, pos));

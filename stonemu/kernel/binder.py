@@ -275,73 +275,18 @@ class BinderProcess:
         self.driver.enqueue(tid, item)
         self.domain.notify()
 
-    def mmap(self, address, size, prot, flags, offset):
-        if prot & ~1:
-            return self.android.error(1)
-        if self.mapping is not None:
-            return -16
-        if not 0 < size <= BUFFER_LIMIT or flags & ~0x4002 or not flags & 2 or offset:
-            return -22
-        m = self.android.m
-        try:
-            base = m.mmap_new(size, prot, BINDER_PATH, backing="binder", max_prot=1, hint=address)
-        except ExecutionError:
-            return -12
-        self.mapping = (base, size)
-        self.driver.map(base, size)
-        return base
-
-    def ioctl(self, command, arg, *, explicit=False, nonblocking=False):
-        m = self.android.m
-        if self.closed:
-            return -9
-        if command == BINDER_WRITE_READ:
-            return self._write_read(arg, explicit=explicit, nonblocking=nonblocking)
-        if command == BINDER_THREAD_EXIT:
-            with self.domain.lock():
-                self.thread_exit(self.android._active_tid)
-            return 0
-        if command == BINDER_VERSION:
-            if not m.contains(arg, 4, 2):
-                return -14
-            m.write(arg, struct.pack("<i", 8))
-            return 0
-        if command in (BINDER_SET_MAX_THREADS, BINDER_ENABLE_ONEWAY_SPAM_DETECTION):
-            if not m.contains(arg, 4, 1):
-                return -14
-            value, = struct.unpack("<I", m.read(arg, 4))
-            if command == BINDER_SET_MAX_THREADS:
-                self.max_threads = value
-            elif value in (0, 1):
-                self.spam_detection = bool(value)
-            else:
-                return -22
-            return 0
-        return -25
-
-    def _write_read(self, arg, *, explicit, nonblocking):
-        m = self.android.m
-        if not m.contains(arg, WRITE_READ.size, 3):
-            return -14
-        wn, wpos, write, rn, rpos, read = WRITE_READ.unpack(m.read(arg, WRITE_READ.size))
-        if not 0 <= wpos <= wn <= COMMAND_LIMIT or not 0 <= rpos <= rn <= COMMAND_LIMIT:
-            return -22
-        if wn > wpos and not m.contains(write + wpos, wn - wpos, 1):
-            return -14
-        if rn > rpos and not m.contains(read + rpos, rn - rpos, 2):
-            return -14
+    def _write_read(self, arg, explicit, nonblocking):
         tid = self.android._active_tid
         pending = []
         with self.domain.lock():
             if self.closed or self.domain.stopped:
                 return -111
-            result, wpos = kernel.binder_commands(self, tid, write, wpos, wn, pending)
-            m.write(arg, WRITE_READ.pack(wn, wpos, write, rn, rpos, read))
+            result, has_write, has_read = kernel.binder_write(self, tid, arg, pending)
         # Callbacks may enter Binder on another guest. Never hold the domain
         # lock over external endpoints, even for write-only transactions.
         for transaction in pending:
             self._dispatch(transaction)
-        if result or not rn:
+        if result or not has_read:
             return result
         result = self.receive(tid, arg)
         if result is not None:
@@ -349,92 +294,18 @@ class BinderProcess:
         with self.domain.lock():
             if nonblocking:
                 return -11
-            if wn and not self.driver.blocking(tid):
+            if has_write and not self.driver.blocking(tid):
                 return 0
         if self.android.scheduler:
             return self.android.scheduler.wait_binder(self, arg, explicit=explicit)
         raise Unsupported("blocking Binder read requires the guest task scheduler")
 
     def receive(self, tid, arg):
-        """Consume queued commands on the receiving machine's execution thread."""
-        m = self.android.m
+        """Write only from the receiving machine's execution thread."""
         with self.domain.lock():
             if self.closed or self.domain.stopped:
                 return -111
-            if not m.contains(arg, WRITE_READ.size, 3):
-                return -14
-            wn, wpos, write, rn, rpos, read = WRITE_READ.unpack(m.read(arg, WRITE_READ.size))
-            initial = rpos
-            while rpos < rn:
-                entry = self.driver.peek(tid)
-                if entry is None:
-                    break
-                own, item = entry
-                size = len(item) if isinstance(item, bytes) else 4 if isinstance(item, FailedReply) else 4 + TRANSACTION.size
-                if size > rn - rpos:
-                    break
-                if not m.contains(read + rpos, size, 2):
-                    return -14
-                if isinstance(item, Transaction):
-                    try:
-                        data = self._materialize(item, tid)
-                    except ValueError:
-                        data = self._allocation_failure(item, tid)
-                    finally:
-                        self.domain.release_files(item.parcel)
-                elif isinstance(item, FailedReply):
-                    self.driver.finish(tid, item.transaction)
-                    data = _command(item.command)
-                else:
-                    data = item
-                self.driver.consume(tid, own)
-                if data:
-                    m.write(read + rpos, data)
-                    rpos += len(data)
-                    if isinstance(item, Transaction) and not item.reply:
-                        break
-            if rpos != initial or rpos:
-                m.write(arg, WRITE_READ.pack(wn, wpos, write, rn, rpos, read))
-                return 0
-            return None
-
-    def _handle_command(self, tid, command, arg, pending):
-        m = self.android.m
-        if command in (BC_INCREFS, BC_ACQUIRE, BC_RELEASE, BC_DECREFS):
-            handle, = struct.unpack("<I", m.read(arg, 4))
-            return self.driver.reference(handle, command in (BC_ACQUIRE, BC_RELEASE),
-                                         command in (BC_INCREFS, BC_ACQUIRE))
-        if command in (BC_INCREFS_DONE, BC_ACQUIRE_DONE, BC_DEAD_BINDER_DONE):
-            return 0
-        if command == BC_FREE_BUFFER:
-            self._release_buffer(m.rq(arg))
-            return 0
-        if command in (BC_REGISTER_LOOPER, BC_ENTER_LOOPER, BC_EXIT_LOOPER):
-            self.driver.looper(tid, command != BC_EXIT_LOOPER)
-            return 0
-        if command in (BC_REQUEST_DEATH_NOTIFICATION, BC_CLEAR_DEATH_NOTIFICATION):
-            handle, cookie = struct.unpack("<IQ", m.read(arg, 12))
-            node = self.driver.node(handle)
-            if node is None:
-                return -22
-            if command == BC_REQUEST_DEATH_NOTIFICATION:
-                self.driver.death(handle, cookie, True)
-                if not node.alive:
-                    self.enqueue(_command(BR_DEAD_BINDER, struct.pack("<Q", cookie)), tid)
-            elif self.driver.death(handle, cookie, False):
-                self.enqueue(_command(BR_CLEAR_DEATH_NOTIFICATION_DONE, struct.pack("<Q", cookie)), tid)
-            else:
-                return -22
-            return 0
-        if command in (BC_TRANSACTION, BC_TRANSACTION_SG):
-            extra = m.rq(arg + TRANSACTION.size) if command == BC_TRANSACTION_SG else None
-            self._transact(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)), extra, pending)
-            return 0
-        if command in (BC_REPLY, BC_REPLY_SG):
-            extra = m.rq(arg + TRANSACTION.size) if command == BC_REPLY_SG else None
-            self._reply(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)), extra)
-            return 0
-        return -22
+            return kernel.binder_receive(self, tid, arg)
 
     def _file_reference(self, fd):
         record = self.android.fds.get(fd)
