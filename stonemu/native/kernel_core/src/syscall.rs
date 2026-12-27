@@ -1,6 +1,6 @@
 //! Linux arm64 register ABI. Both SVC and bionic's variadic syscall import
 //! use this table. Platform adapters only see already-decoded parameters.
-use crate::{vfs, wait};
+use crate::{file_io, vfs, wait};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
@@ -161,10 +161,8 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         59 | 198 | 199 | 203 | 206..=209 => crate::transport::dispatch(a, m, n, args),
         61 => libc(a, a.call_method1("_getdents64", (x, y, z))?),
         62 => fds.call_method1("seek", (x, y, z))?.extract(),
-        63 | 64 => libc(
-            a,
-            a.call_method1(if n == 63 { "_read" } else { "_write" }, (x, y, z))?,
-        ),
+        63 => file_io::read(a, m, x, y, z),
+        64 => file_io::write(a, m, x, y, z),
         66 => crate::process::writev(a, m, x, y, z),
         67 => {
             if !fds.contains(x)? {

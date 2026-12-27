@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 mod ashmem;
 mod binder;
 mod context;
+mod file_io;
 mod io;
 mod mapping;
 mod memory;

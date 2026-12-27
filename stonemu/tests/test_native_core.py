@@ -10,6 +10,26 @@ from stonemu.kernel.native_core import NativeKernelCore
 
 
 class NativeKernelCoreTests(unittest.TestCase):
+    def test_rust_file_io_svc_preserves_offsets_and_raw_errno(self):
+        machine = Machine()
+        android = Android(machine)
+        android.add_file("/data/rust-io", b"abc")
+        code = 0x100000
+        machine.map(code, 4096, 5, "file-io-svc")
+        machine.write(code, bytes.fromhex("010000d4c0035fd6"), force=True)
+        path = machine.alloc(b"/data/rust-io\0")
+        fd = machine.call(code, [-100, path, 2, 0], registers={UC_ARM64_REG_X8: 56})
+        self.assertGreaterEqual(fd, 10)
+        output = machine.alloc(8)
+        self.assertEqual(machine.call(code, [fd, output, 2], registers={UC_ARM64_REG_X8: 63}), 2)
+        self.assertEqual(machine.read(output, 2), b"ab")
+        self.assertEqual(machine.call(code, [fd, 0, 4], registers={UC_ARM64_REG_X8: 64}), -14 & MASK64)
+        self.assertEqual(machine.call(code, [fd, output, 1], registers={UC_ARM64_REG_X8: 63}), 1)
+        self.assertEqual(machine.read(output, 1), b"c")
+        self.assertEqual(machine.call(code, [fd, 0, 0], registers={UC_ARM64_REG_X8: 62}), 0)
+        self.assertEqual(machine.call(code, [fd, 0, 0], registers={UC_ARM64_REG_X8: 57}), 0)
+        self.assertEqual(machine.call(code, [fd, output, 1], registers={UC_ARM64_REG_X8: 63}), -9 & MASK64)
+
     def test_svc_pair_fault_does_not_publish_half_created_descriptors(self):
         machine = Machine()
         android = Android(machine)

@@ -326,7 +326,7 @@ pub fn truncate(vfs: &Bound<'_, PyAny>, record: &Bound<'_, PyAny>, length: u64) 
 }
 
 #[pyfunction]
-fn write_file(
+pub(crate) fn write_file(
     vfs: &Bound<'_, PyAny>,
     record: &Bound<'_, PyAny>,
     data: &Bound<'_, PyBytes>,

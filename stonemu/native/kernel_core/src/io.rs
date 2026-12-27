@@ -438,7 +438,7 @@ const NONBLOCK: u64 = 0x800;
 const CLOEXEC: u64 = 0x80000;
 
 #[pyfunction]
-fn counter_io(a: &Obj, file: &Obj, ptr: u64, size: u64, write: bool) -> PyResult<i32> {
+pub(crate) fn counter_io(a: &Obj, file: &Obj, ptr: u64, size: u64, write: bool) -> PyResult<i32> {
     if size < 8 {
         return Ok(-22);
     }
