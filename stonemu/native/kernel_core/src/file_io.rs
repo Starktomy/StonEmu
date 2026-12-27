@@ -390,6 +390,86 @@ pub fn close(a: &Obj, fd: u64) -> PyResult<i64> {
     Ok(0)
 }
 
+pub fn getdents(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
+    if size > MAX {
+        return Err(ExecutionError::new_err("getdents64 size budget"));
+    }
+    let table = a.getattr("fds")?;
+    let row = table.call_method1("get", (fd,))?;
+    if row.is_none() {
+        return fail(a, 9);
+    }
+    let flags = row.call_method1("get", ("flags", 0))?.extract::<u64>()?;
+    if flags & O_PATH != 0 {
+        return fail(a, 9);
+    }
+    if !row.call_method1("get", ("directory", false))?.is_truthy()? {
+        return fail(a, 20);
+    }
+    let path = row.get_item("path")?.extract::<String>()?;
+    let vfs = a.getattr("vfs")?;
+    let files = a.getattr("files")?;
+    let children = vfs.call_method1("list_children", (&path,))?;
+    let resolver = vfs.getattr("resolver")?;
+    let devices = if resolver.is_none() {
+        None
+    } else {
+        Some(resolver.getattr("devices")?)
+    };
+    let start = row
+        .call_method1("get", ("dir_index", 0))?
+        .extract::<usize>()?;
+    let mut entries = Vec::new();
+    entries.push((".".to_owned(), 4u8));
+    entries.push(("..".to_owned(), 4u8));
+    for child in children.try_iter()? {
+        let child = child?;
+        let name = child.get_item(0)?.extract::<String>()?;
+        let is_dir = child.get_item(1)?.is_truthy()?;
+        let full = if path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        let kind = if !vfs.call_method1("readlink", (&full,))?.is_none() {
+            10
+        } else if devices.as_ref().is_some_and(|value| {
+            value.contains(&full).unwrap_or(false) && !files.contains(&full).unwrap_or(false)
+        }) {
+            2
+        } else if is_dir {
+            4
+        } else {
+            8
+        };
+        entries.push((name, kind));
+    }
+    if start >= entries.len() {
+        return Ok(0);
+    }
+    let mut output = Vec::new();
+    for (index, (name, kind)) in entries.iter().enumerate().skip(start) {
+        let mut encoded = name.as_bytes().to_vec();
+        encoded.push(0);
+        let reclen = (19 + encoded.len() + 7) & !7;
+        if output.len() + reclen > size as usize {
+            if output.is_empty() {
+                return fail(a, 22);
+            }
+            break;
+        }
+        output.extend_from_slice(&(0x1000u64 + index as u64).to_le_bytes());
+        output.extend_from_slice(&((index as i64 + 1).to_le_bytes()));
+        output.extend_from_slice(&(reclen as u16).to_le_bytes());
+        output.push(*kind);
+        output.extend_from_slice(&encoded);
+        output.resize(output.len() + reclen - 19 - encoded.len(), 0);
+        row.set_item("dir_index", index + 1)?;
+    }
+    m.call_method1("write", (ptr, PyBytes::new(m.py(), &output)))?;
+    Ok(output.len() as i64)
+}
+
 pub fn duplicate(
     a: &Obj,
     _m: &Obj,

@@ -160,7 +160,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         46 => vfs::truncate(&a.getattr("vfs")?, &fds.call_method1("get", (x,))?, y),
         57 => file_io::close(a, x),
         59 | 198 | 199 | 203 | 206..=209 => crate::transport::dispatch(a, m, n, args),
-        61 => libc(a, a.call_method1("_getdents64", (x, y, z))?),
+        61 => file_io::getdents(a, m, x, y, z),
         62 => fds.call_method1("seek", (x, y, z))?.extract(),
         63 => file_io::read(a, m, x, y, z),
         64 => file_io::write(a, m, x, y, z),
