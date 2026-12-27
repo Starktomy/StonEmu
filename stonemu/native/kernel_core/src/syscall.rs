@@ -104,15 +104,16 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             Ok(2)
         }
         19..=22 => crate::io::poll_syscall(a, m, n, args, explicit),
-        23 => a.call_method1("_duplicate", (x,))?.extract(),
+        23 => file_io::duplicate(a,m,x,10,false,false),
         24 => {
             if !fds.contains(x)? {
                 return Ok(-9);
             }
             if z & !0x80000 != 0 {
-                return Ok(-22);
+                Ok(-22)
+            } else {
+                file_io::duplicate(a, m, x, y, true, z != 0)
             }
-            duplicate(a, x, y, true, z != 0)
         }
         25 => fcntl(a, m, &fds, x, y, z),
         29 => {
