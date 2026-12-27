@@ -399,9 +399,15 @@ fn path_call(a: &Object, m: &Object, n: u64, [dir, p, arg, flags, _, _]: [u64; 6
         result => result?,
     };
     match n {
-        48 => return libc(a, a.call_method1("_access", (path, arg))?),
+        48 => {
+            let path = path.extract::<String>()?;
+            return crate::file_io::access(a, &path, arg);
+        }
         56 => return crate::file_io::open(a, m, &path, arg),
-        78 => return libc(a, a.call_method1("_readlink", (path, arg, flags))?),
+        78 => {
+            let path = path.extract::<String>()?;
+            return crate::file_io::readlink(a, m, &path, arg, flags);
+        }
         79 => {
             let path = path.extract::<String>()?;
             return crate::file_io::stat_path(a, m, &path, arg, flags != 0);

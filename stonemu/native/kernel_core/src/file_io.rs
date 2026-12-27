@@ -121,6 +121,48 @@ pub fn read(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
 }
 
 #[pyfunction]
+pub fn access(a: &Obj, path: &str, mode: u64) -> PyResult<i64> {
+    if mode & !7 != 0 {
+        return fail(a, 22);
+    }
+    let vfs = a.getattr("vfs")?;
+    let file = vfs.call_method1("lookup", (path,))?;
+    if file.is_none() {
+        return Ok(if a.getattr("directories")?.contains(path)? {
+            0
+        } else {
+            -2
+        });
+    }
+    if file.call_method1("get", ("readonly", false))?.is_truthy()? && mode & 2 != 0 {
+        return fail(a, 13);
+    }
+    Ok(0)
+}
+
+#[pyfunction]
+pub fn readlink(a: &Obj, m: &Obj, path: &str, ptr: u64, size: u64) -> PyResult<i64> {
+    if size == 0 {
+        return fail(a, 22);
+    }
+    let vfs = a.getattr("vfs")?;
+    let target = vfs.call_method1("readlink", (path,))?;
+    if target.is_none() {
+        let exists = vfs.call_method1("exists", (path,))?.is_truthy()?;
+        return fail(a, if exists { 22 } else { 2 });
+    }
+    let target = target.extract::<String>()?;
+    let data = &target.as_bytes()[..target.len().min(size as usize)];
+    if !data.is_empty() && !check(m, ptr, data.len() as u64, 2)? {
+        return fail(a, 14);
+    }
+    if !data.is_empty() {
+        m.call_method1("write", (ptr, PyBytes::new(m.py(), data)))?;
+    }
+    Ok(data.len() as i64)
+}
+
+#[pyfunction]
 pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     if size > MAX {
         return Err(ExecutionError::new_err("VFS write budget"));

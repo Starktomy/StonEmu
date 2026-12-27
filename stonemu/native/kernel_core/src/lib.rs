@@ -37,6 +37,8 @@ fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(file_io::close, m)?)?;
     m.add_function(wrap_pyfunction!(file_io::getdents, m)?)?;
     m.add_function(wrap_pyfunction!(file_io::fstat, m)?)?;
+    m.add_function(wrap_pyfunction!(file_io::access, m)?)?;
+    m.add_function(wrap_pyfunction!(file_io::readlink, m)?)?;
     m.add_class::<syscall::Kernel>()?;
     Ok(())
 }

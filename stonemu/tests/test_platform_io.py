@@ -95,6 +95,7 @@ class PlatformIOTests(unittest.TestCase):
         link = self.m.alloc(f"/proc/self/fd/{fd}\0".encode())
         self.assertEqual(self.raw(78, -100, link, self.buf, 64), 9)
         self.assertEqual(self.m.read(self.buf, 9), b"/dev/zero")
+        self.assertEqual(self.raw(78, -100, link, 0, 64), -14)
         self.assertIn((str(fd), 10), self.a._directory_entries("/proc/self/fd"))
         self.assertEqual(self.raw(57, fd), 0)
         self.assertEqual(self.raw(78, -100, link, self.buf, 64), -2)

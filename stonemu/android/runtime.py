@@ -1005,24 +1005,11 @@ class Android(SyscallHandler):
         return normalized
 
     def _access(self, path, mode):
-        if mode & ~7:
-            return self.error(22)
-        file = self.vfs.lookup(path)
-        if file is None:
-            return 0 if path in self.directories else self.error(2)
-        if file.get("readonly") and mode & 2:
-            return self.error(13)
-        return 0
+        return self._kernel_result(kernel.access(self, path, mode))
 
     def _readlink(self, path, pointer, size):
-        if not size:
-            return self.error(22)
-        target = self.vfs.readlink(path)
-        if target is None:
-            return self.error(22 if self.vfs.exists(path) else 2)
-        data = target.encode()[:size]
-        self.m.write(pointer, data)
-        return len(data)
+        result = kernel.readlink(self, self.m, path, pointer, size)
+        return self._kernel_result(result, "VFS readlink fault")
 
     def _directory_entries(self, path):
         result = [(".", 4), ("..", 4)]
