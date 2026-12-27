@@ -1,6 +1,7 @@
 import struct
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from unicorn.arm64_const import UC_ARM64_REG_X8
@@ -93,6 +94,38 @@ class BinderDriverTests(unittest.TestCase):
         self.assertEqual(server.exchange(server.transaction(3, body, offsets=(len(prefix),)))[0], 0)
         self.assertEqual(server.exchange(struct.pack("<I", binder.BC_ENTER_LOOPER), read=False), (0, []))
         return self.client.lookup("stonemu.files")
+
+    def test_local_endpoint_allows_another_machine_to_enter_binder(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def nested(process, code, reader, flags):
+                found = pool.submit(self.server.lookup, "test.nested").result(timeout=5)
+                return binder.ParcelWriter().int(found).finish()
+
+            self.domain.service("test.nested", "test.INested", nested)
+            handle = self.client.lookup("test.nested")
+            body = struct.pack("<IiI", 0, -1, 0x53595354) + string16("test.INested")
+            status, commands = self.client.exchange(self.client.transaction(1, body, handle=handle))
+            self.assertEqual(status, 0)
+            reply = next(data for code, data in commands if code == binder.BR_REPLY)
+            *_, ptr, _ = binder.TRANSACTION.unpack(reply)
+            self.assertGreater(struct.unpack("<ii", self.client.m.read(ptr, 8))[1], 0)
+
+    def test_bad_suffix_does_not_delay_or_replay_consumed_oneway(self):
+        seen = []
+
+        def observe(process, code, reader, flags):
+            seen.append(code)
+            return binder.Parcel()
+
+        self.domain.service("test.observe", "test.IObserve", observe)
+        handle = self.client.lookup("test.observe")
+        body = struct.pack("<IiI", 0, -1, 0x53595354) + string16("test.IObserve")
+        command = self.client.transaction(7, body, handle=handle, flags=binder.TF_ONE_WAY)
+        self.assertEqual(self.client.exchange(command + b"x", read=False)[0], -22 & MASK64)
+        self.assertEqual(seen, [7])
+        self.assertEqual(self.client.m.rq(self.client.state + 8), len(command))
+        self.assertEqual(self.client.exchange(), (0, [(binder.BR_TRANSACTION_COMPLETE, b"")]))
+        self.assertEqual(seen, [7])
 
     def test_system_oneway_preserves_binder_objects_and_sender_identity(self):
         self.publish()

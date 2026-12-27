@@ -243,8 +243,10 @@ class SystemServices:
             if method is None:
                 self.domain.event("binder-system-unsupported", service=name, code=code, pid=process.android.pid)
                 return Parcel(status=UNKNOWN_TRANSACTION)
-            self.domain.event("binder-system-call", service=name, method=method, pid=process.android.pid)
-            return callback(process, method, reader)
+            # Serialize shared system-server state, including condition notifications.
+            with self.domain.lock():
+                self.domain.event("binder-system-call", service=name, method=method, pid=process.android.pid)
+                return callback(process, method, reader)
         return dispatch
 
     def begin_activity(self, android, definition):

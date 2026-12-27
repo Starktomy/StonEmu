@@ -7,6 +7,7 @@
 
 use pyo3::prelude::*;
 
+mod binder;
 mod io;
 mod memory;
 mod scheduler;
@@ -17,6 +18,7 @@ mod vfs;
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
     io::register(m)?;
+    binder::register(m)?;
     memory::register(m)?;
     vfs::register(m)?;
     m.add_class::<syscall::Kernel>()?;

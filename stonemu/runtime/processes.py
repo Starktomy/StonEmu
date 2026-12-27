@@ -355,7 +355,7 @@ class ApplicationGroup:
                 return True
             return (any(item.pending is not None for client in self.clients.values() for item in client.stack)
                     or any(row.phase not in ("bound", "destroyed") for row in self.services.values())
-                    or any(process.incoming for process in self.domain.processes if process.android.pid == pid))
+                    or any(process.driver.queued(None) for process in self.domain.processes if process.android.pid == pid))
 
     def finish_report(self, report):
         client = self.clients.get(self.main_pid)

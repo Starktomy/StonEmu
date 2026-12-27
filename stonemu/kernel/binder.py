@@ -1,11 +1,11 @@
 """Android 13 ARM64 Binder driver and per-session service manager."""
-from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 import struct
 from threading import Condition
 
 from ..errors import ExecutionError, Unsupported
+from .host import kernel
 from .binder_parcel import (BinderNode, BinderObject, BinderFile, BinderBuffer, BinderFdArray, Parcel, ParcelReader,
                             ParcelWriter, COMMAND_LIMIT, FLAT_OBJECT, BUFFER_OBJECT, FD_ARRAY_OBJECT,
                             SYSTEM_PARCEL_HEADER, TYPE_BINDER, TYPE_HANDLE, TYPE_WEAK_BINDER, TYPE_WEAK_HANDLE,
@@ -168,14 +168,17 @@ class BinderDomain:
             return
         payload = struct.pack("<QQ", node.pointer, node.cookie)
         tid = caller.android._active_tid if node.owner is caller else None
-        queue = node.owner.incoming if tid is None else node.owner.replies.setdefault(tid, deque())
-        if len(queue) > 4094:
+        if node.owner.driver.queued(tid) > 4094:
             raise ValueError("Binder reference queue exhausted")
         node.owner.enqueue(_command(BR_INCREFS, payload), tid)
         node.owner.enqueue(_command(BR_ACQUIRE, payload), tid)
         node.pinned = True
 
     def _service_manager(self, process, code, reader, flags):
+        with self.lock():
+            return self._manager_transaction(process, code, reader)
+
+    def _manager_transaction(self, process, code, reader):
         response = ParcelWriter()
         if code == 4:
             priority = reader.int()
@@ -253,19 +256,9 @@ class BinderProcess:
         self.android = android
         self.domain = domain or BinderDomain()
         self.mapping = None
-        self.replies = {}
-        self.incoming = deque()
-        self.inflight = {}
-        self.waiting_calls = {}
-        self.loopers = set()
-        self.handles = {0: self.domain.context}
+        self.driver = kernel.BinderDriver(self.domain.context)
         self.nodes = {}
-        self.references = {}
-        self.deaths = {}
-        self.buffers = {}
         self.buffer_fds = {}
-        self.free_spans = []
-        self.pending_handlers = deque()
         self.max_threads = 0
         self.spam_detection = False
         self.closed = False
@@ -273,21 +266,13 @@ class BinderProcess:
             self.domain.processes.append(self)
 
     def handle(self, node):
-        for handle, current in self.handles.items():
-            if current is node:
-                return handle
-        if len(self.handles) >= 4096:
-            raise ValueError("Binder handle table exhausted")
-        handle = max(self.handles) + 1
-        self.handles[handle] = node
-        self.domain.pin(node)
+        handle, created = self.driver.handle(node)
+        if created:
+            self.domain.pin(node)
         return handle
 
     def enqueue(self, item, tid=None):
-        queue = self.incoming if tid is None else self.replies.setdefault(tid, deque())
-        if len(queue) >= 4096:
-            raise ValueError("Binder queue exhausted")
-        queue.append(item)
+        self.driver.enqueue(tid, item)
         self.domain.notify()
 
     def mmap(self, address, size, prot, flags, offset):
@@ -303,7 +288,7 @@ class BinderProcess:
         except ExecutionError:
             return -12
         self.mapping = (base, size)
-        self.free_spans = [(base, size)]
+        self.driver.map(base, size)
         return base
 
     def ioctl(self, command, arg, *, explicit=False, nonblocking=False):
@@ -346,42 +331,25 @@ class BinderProcess:
         if rn > rpos and not m.contains(read + rpos, rn - rpos, 2):
             return -14
         tid = self.android._active_tid
-        result = 0
+        pending = []
         with self.domain.lock():
-            if self.domain.stopped:
+            if self.closed or self.domain.stopped:
                 return -111
-            while wpos < wn:
-                if wn - wpos < 4:
-                    result = -22
-                    break
-                command, = struct.unpack("<I", m.read(write + wpos, 4))
-                size = 4 + (command >> 16 & 0x3FFF)
-                if size > wn - wpos:
-                    result = -22
-                    break
-                try:
-                    result = self._handle_command(tid, command, write + wpos + 4)
-                except ValueError:
-                    result = -22
-                if result:
-                    break
-                wpos += size
+            result, wpos = kernel.binder_commands(self, tid, write, wpos, wn, pending)
             m.write(arg, WRITE_READ.pack(wn, wpos, write, rn, rpos, read))
-            if result:
-                return result
-        # Python service handlers can perform nested Binder calls.  Keep the
-        # queue mutation under the domain lock, then execute handlers without
-        # holding the lock so another guest process can make progress.
-        self._dispatch_pending_handlers()
-        if not rn:
-            return 0
+        # Callbacks may enter Binder on another guest. Never hold the domain
+        # lock over external endpoints, even for write-only transactions.
+        for transaction in pending:
+            self._dispatch(transaction)
+        if result or not rn:
+            return result
         result = self.receive(tid, arg)
         if result is not None:
             return result
         with self.domain.lock():
             if nonblocking:
                 return -11
-            if wn and tid not in self.loopers and not self.waiting_calls.get(tid):
+            if wn and not self.driver.blocking(tid):
                 return 0
         if self.android.scheduler:
             return self.android.scheduler.wait_binder(self, arg, explicit=explicit)
@@ -397,14 +365,11 @@ class BinderProcess:
                 return -14
             wn, wpos, write, rn, rpos, read = WRITE_READ.unpack(m.read(arg, WRITE_READ.size))
             initial = rpos
-            own = self.replies.setdefault(tid, deque())
             while rpos < rn:
-                queue = own if own else self.incoming if tid in self.loopers else None
-                if queue is None and self.incoming and isinstance(self.incoming[0], bytes):
-                    queue = self.incoming
-                if not queue:
+                entry = self.driver.peek(tid)
+                if entry is None:
                     break
-                item = queue[0]
+                own, item = entry
                 size = len(item) if isinstance(item, bytes) else 4 if isinstance(item, FailedReply) else 4 + TRANSACTION.size
                 if size > rn - rpos:
                     break
@@ -418,62 +383,52 @@ class BinderProcess:
                     finally:
                         self.domain.release_files(item.parcel)
                 elif isinstance(item, FailedReply):
-                    self._finish_wait(tid, item.transaction)
+                    self.driver.finish(tid, item.transaction)
                     data = _command(item.command)
                 else:
                     data = item
-                queue.popleft()
+                self.driver.consume(tid, own)
                 if data:
                     m.write(read + rpos, data)
                     rpos += len(data)
                     if isinstance(item, Transaction) and not item.reply:
                         break
-            if not own:
-                self.replies.pop(tid, None)
             if rpos != initial or rpos:
                 m.write(arg, WRITE_READ.pack(wn, wpos, write, rn, rpos, read))
                 return 0
             return None
 
-    def _handle_command(self, tid, command, arg):
+    def _handle_command(self, tid, command, arg, pending):
         m = self.android.m
         if command in (BC_INCREFS, BC_ACQUIRE, BC_RELEASE, BC_DECREFS):
             handle, = struct.unpack("<I", m.read(arg, 4))
-            if handle not in self.handles:
-                return -22
-            counts = self.references.setdefault(handle, [0, 0])
-            index = int(command in (BC_ACQUIRE, BC_RELEASE))
-            counts[index] = max(0, counts[index] + (1 if command in (BC_INCREFS, BC_ACQUIRE) else -1))
-            return 0
+            return self.driver.reference(handle, command in (BC_ACQUIRE, BC_RELEASE),
+                                         command in (BC_INCREFS, BC_ACQUIRE))
         if command in (BC_INCREFS_DONE, BC_ACQUIRE_DONE, BC_DEAD_BINDER_DONE):
             return 0
         if command == BC_FREE_BUFFER:
             self._release_buffer(m.rq(arg))
             return 0
         if command in (BC_REGISTER_LOOPER, BC_ENTER_LOOPER, BC_EXIT_LOOPER):
-            if command == BC_EXIT_LOOPER:
-                self.loopers.discard(tid)
-            else:
-                self.loopers.add(tid)
+            self.driver.looper(tid, command != BC_EXIT_LOOPER)
             return 0
         if command in (BC_REQUEST_DEATH_NOTIFICATION, BC_CLEAR_DEATH_NOTIFICATION):
             handle, cookie = struct.unpack("<IQ", m.read(arg, 12))
-            node = self.handles.get(handle)
+            node = self.driver.node(handle)
             if node is None:
                 return -22
             if command == BC_REQUEST_DEATH_NOTIFICATION:
-                self.deaths[handle] = cookie
+                self.driver.death(handle, cookie, True)
                 if not node.alive:
                     self.enqueue(_command(BR_DEAD_BINDER, struct.pack("<Q", cookie)), tid)
-            elif self.deaths.get(handle) == cookie:
-                self.deaths.pop(handle)
+            elif self.driver.death(handle, cookie, False):
                 self.enqueue(_command(BR_CLEAR_DEATH_NOTIFICATION_DONE, struct.pack("<Q", cookie)), tid)
             else:
                 return -22
             return 0
         if command in (BC_TRANSACTION, BC_TRANSACTION_SG):
             extra = m.rq(arg + TRANSACTION.size) if command == BC_TRANSACTION_SG else None
-            self._transact(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)), extra)
+            self._transact(tid, TRANSACTION.unpack(m.read(arg, TRANSACTION.size)), extra, pending)
             return 0
         if command in (BC_REPLY, BC_REPLY_SG):
             extra = m.rq(arg + TRANSACTION.size) if command == BC_REPLY_SG else None
@@ -561,7 +516,7 @@ class BinderProcess:
                 entries.append(offset)
                 continue
             if kind in (TYPE_HANDLE, TYPE_WEAK_HANDLE):
-                node = self.handles.get(pointer & 0xFFFFFFFF)
+                node = self.driver.node(pointer & 0xFFFFFFFF)
                 if node is None:
                     raise ValueError("unknown Binder reference")
             elif kind in (TYPE_BINDER, TYPE_WEAK_BINDER):
@@ -581,9 +536,9 @@ class BinderProcess:
             entries.append(offset)
         return Parcel(raw, objects)
 
-    def _transact(self, tid, txn, extra=None):
+    def _transact(self, tid, txn, extra, pending):
         target, _, code, flags, *_ = txn
-        node = self.handles.get(target & 0xFFFFFFFF)
+        node = self.driver.node(target & 0xFFFFFFFF)
         if node is None or not node.alive:
             self.enqueue(_command(BR_TRANSACTION_COMPLETE), tid)
             if not flags & TF_ONE_WAY:
@@ -608,15 +563,11 @@ class BinderProcess:
                           descriptor=node.descriptor, code=code, oneway=bool(flags & TF_ONE_WAY))
         transaction = Transaction(self, tid, node, code, flags, parcel)
         if not flags & TF_ONE_WAY:
-            self.waiting_calls.setdefault(tid, []).append(transaction)
+            self.driver.wait(tid, transaction)
         if node.handler is not None:
-            self.pending_handlers.append(transaction)
+            pending.append(transaction)
             return
-        destination = None
-        for active in reversed(self.inflight.get(tid, [])):
-            if active.sender is node.owner:
-                destination = active.tid
-                break
+        destination = self.driver.destination(tid, node.owner)
         try:
             node.owner.enqueue(transaction, destination)
         except ValueError:
@@ -624,37 +575,27 @@ class BinderProcess:
             if not flags & TF_ONE_WAY:
                 self.enqueue(FailedReply(transaction, BR_FAILED_REPLY), tid)
 
-    def _dispatch_pending_handlers(self):
-        """Run local Python Binder endpoints outside the shared domain lock."""
-        while True:
+    def _dispatch(self, transaction):
+        node = transaction.target
+        try:
+            if transaction.code == PING_TRANSACTION:
+                reply = Parcel()
+            elif transaction.code == INTERFACE_TRANSACTION:
+                reply = ParcelWriter(exception=False).string(node.descriptor).finish()
+            else:
+                reader = ParcelReader(transaction.parcel)
+                reader.interface(node.descriptor)
+                reply = node.handler(self, transaction.code, reader, transaction.flags)
+        except (ValueError, struct.error):
+            reply = Parcel(status=-22)
+        if not transaction.flags & TF_ONE_WAY:
             with self.domain.lock():
-                if not self.pending_handlers:
-                    return
-                transaction = self.pending_handlers.popleft()
-            node = transaction.target
-            try:
-                if transaction.code == PING_TRANSACTION:
-                    reply = Parcel()
-                elif transaction.code == INTERFACE_TRANSACTION:
-                    reply = ParcelWriter(exception=False).string(node.descriptor).finish()
-                else:
-                    reader = ParcelReader(transaction.parcel)
-                    reader.interface(node.descriptor)
-                    reply = node.handler(self, transaction.code, reader, transaction.flags)
-            except (ValueError, struct.error):
-                reply = Parcel(status=-22)
-            if not transaction.flags & TF_ONE_WAY:
-                with self.domain.lock():
+                if not self.closed and not self.domain.stopped:
                     self.enqueue(Transaction(None, transaction.tid, node, transaction.code, 0, reply,
                                              reply=True, reply_to=transaction), transaction.tid)
 
     def _reply(self, tid, txn, extra=None):
-        calls = self.inflight.get(tid)
-        if not calls:
-            raise ValueError("Binder reply without transaction")
-        call = calls.pop()
-        if not calls:
-            self.inflight.pop(tid, None)
+        call = self.driver.reply(tid)
         try:
             parcel = self._read_parcel(txn, extra)
             if any(parcel.files()) and not call.flags & TF_ACCEPT_FDS:
@@ -676,16 +617,9 @@ class BinderProcess:
         else:
             self.domain.release_files(parcel)
 
-    def _finish_wait(self, tid, transaction):
-        pending = self.waiting_calls.get(tid)
-        if pending and transaction in pending:
-            pending.remove(transaction)
-            if not pending:
-                self.waiting_calls.pop(tid, None)
-
     def _allocation_failure(self, item, tid):
         if item.reply:
-            self._finish_wait(tid, item.reply_to)
+            self.driver.finish(tid, item.reply_to)
             return _command(BR_FAILED_REPLY)
         if not item.flags & TF_ONE_WAY:
             item.sender.enqueue(FailedReply(item, BR_FAILED_REPLY), item.tid)
@@ -758,9 +692,9 @@ class BinderProcess:
                               target_pid=self.android.pid,
                               descriptor=item.target.descriptor, code=item.code, count=len(installed), reply=item.reply)
         if item.reply:
-            self._finish_wait(tid, item.reply_to)
+            self.driver.finish(tid, item.reply_to)
         elif not item.flags & TF_ONE_WAY:
-            self.inflight.setdefault(tid, []).append(item)
+            self.driver.enter(tid, item)
         sender_pid = item.sender.android.pid if item.sender is not None and not item.reply and not flags & TF_ONE_WAY else 0
         sender_uid = (item.sender.android.uid if item.sender is not None else 1000) if not item.reply else 0
         target, cookie = (0, 0) if item.reply else (item.target.pointer, item.target.cookie)
@@ -772,9 +706,7 @@ class BinderProcess:
     def _receive_fd(self, record):
         android = self.android
         limit = min(android.rlimits.get(7, (1 << 20,))[0], 1 << 20)
-        fd = 10
-        while fd < limit and fd in android.fds:
-            fd += 1
+        fd = android.fds.vacant(10, limit)
         if fd >= limit:
             raise ValueError("Binder recipient descriptor table exhausted")
         android.fds[fd] = record
@@ -784,47 +716,23 @@ class BinderProcess:
         return fd
 
     def _allocate_buffer(self, size):
-        size = max(8, _aligned(size))
-        m = self.android.m
-        for index, (address, available) in enumerate(self.free_spans):
-            if available < size:
-                continue
-            mapping = m._reservation(address, size)
-            if mapping is None or mapping["backing"] != "binder" or not m.contains(address, size, 1):
-                continue
-            if available == size:
-                self.free_spans.pop(index)
-            else:
-                self.free_spans[index] = (address + size, available - size)
-            self.buffers[address] = size
-            return address
-        return 0
+        return self.driver.allocate(self.android.m, size)
 
     def _release_buffer(self, address):
-        size = self.buffers.pop(address, 0)
-        if not size:
+        if not self.driver.release(address):
             return
         for fd, record in self.buffer_fds.pop(address, ()):
             if self.android.fds.get(fd) is record:
                 self.android._close(fd)
-        spans = sorted([*self.free_spans, (address, size)])
-        self.free_spans = []
-        for start, length in spans:
-            if self.free_spans and sum(self.free_spans[-1]) == start:
-                base, old = self.free_spans[-1]
-                self.free_spans[-1] = (base, old + length)
-            else:
-                self.free_spans.append((start, length))
 
     def thread_exit(self, tid):
-        self.loopers.discard(tid)
-        for item in self.replies.pop(tid, ()):
+        replies, active = self.driver.exit(tid)
+        for item in replies:
             if isinstance(item, Transaction):
                 self.domain.release_files(item.parcel)
                 if not item.reply and not item.flags & TF_ONE_WAY and not item.sender.closed:
                     item.sender.enqueue(FailedReply(item), item.tid)
-        self.waiting_calls.pop(tid, None)
-        for call in self.inflight.pop(tid, []):
+        for call in active:
             if not call.sender.closed:
                 call.sender.enqueue(FailedReply(call), call.tid)
 
@@ -833,23 +741,20 @@ class BinderProcess:
             if self.closed:
                 return
             self.closed = True
-            for queue in (self.incoming, *self.replies.values(), self.pending_handlers):
-                for item in queue:
-                    if isinstance(item, Transaction):
-                        self.domain.release_files(item.parcel)
-                queue.clear()
-            for address in list(self.buffers):
+            for item in self.driver.drain():
+                if isinstance(item, Transaction):
+                    self.domain.release_files(item.parcel)
+            for address in self.driver.buffers():
                 self._release_buffer(address)
             for node in self.nodes.values():
                 node.alive = False
             for process in self.domain.processes:
                 if process is self or process.closed:
                     continue
-                for handle, cookie in process.deaths.items():
-                    if process.handles[handle].owner is self:
+                for handle, cookie in process.driver.deaths().items():
+                    if process.driver.node(handle).owner is self:
                         process.enqueue(_command(BR_DEAD_BINDER, struct.pack("<Q", cookie)))
-                for tid, calls in process.waiting_calls.items():
-                    for call in reversed(calls):
-                        if call.target.owner is self:
-                            process.enqueue(FailedReply(call), tid)
+                for tid, call in process.driver.pending():
+                    if call.target.owner is self:
+                        process.enqueue(FailedReply(call), tid)
             self.domain.notify()
