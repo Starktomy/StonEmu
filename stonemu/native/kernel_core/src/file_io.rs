@@ -219,21 +219,40 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     Ok(result)
 }
 
-pub fn duplicate(a:&Obj,_m:&Obj,fd:u64,low:u64,fixed:bool,cloexec:bool)->PyResult<i64>{
-    let table=a.getattr("fds")?;
-    if !table.contains(fd)? {return Ok(-9)}
-    if fixed && fd!=low && low < (1<<20) && table.contains(low)? {
-        let result=a.call_method1("_close",(low,))?.extract::<i64>()?;
-        if result!=0{return Ok(result)}
+pub fn duplicate(
+    a: &Obj,
+    _m: &Obj,
+    fd: u64,
+    low: u64,
+    fixed: bool,
+    cloexec: bool,
+) -> PyResult<i64> {
+    let table = a.getattr("fds")?;
+    if !table.contains(fd)? {
+        return Ok(-9);
     }
-    let result=table.call_method1("duplicate",(fd,low,fixed,cloexec))?.extract::<i64>()?;
-    if result<0{return Ok(result)}
-    let next=table.call_method1("vacant",(a.getattr("next_fd")?,1<<20))?;
-    a.setattr("next_fd",next)?;
-    let fields=PyDict::new(a.py());
-    fields.set_item("oldfd",fd)?;
-    fields.set_item("newfd",result)?;
-    fields.set_item("cloexec",cloexec)?;
-    a.getattr("m")?.call_method("substitute",(if fixed {"fd-dup3"}else{"fd-dup"},),Some(&fields))?;
+    if fixed && fd != low && low < (1 << 20) && table.contains(low)? {
+        let result = a.call_method1("_close", (low,))?.extract::<i64>()?;
+        if result != 0 {
+            return Ok(result);
+        }
+    }
+    let result = table
+        .call_method1("duplicate", (fd, low, fixed, cloexec))?
+        .extract::<i64>()?;
+    if result < 0 {
+        return Ok(result);
+    }
+    let next = table.call_method1("vacant", (a.getattr("next_fd")?, 1 << 20))?;
+    a.setattr("next_fd", next)?;
+    let fields = PyDict::new(a.py());
+    fields.set_item("oldfd", fd)?;
+    fields.set_item("newfd", result)?;
+    fields.set_item("cloexec", cloexec)?;
+    a.getattr("m")?.call_method(
+        "substitute",
+        (if fixed { "fd-dup3" } else { "fd-dup" },),
+        Some(&fields),
+    )?;
     Ok(result)
 }
