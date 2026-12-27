@@ -21,6 +21,28 @@ LINKER_CONFIG = "/linkerconfig/ld.config.txt"
 ROOTS = ("ANDROID_ART_ROOT", "ANDROID_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT")
 CLASSPATHS = ("BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH")
 DEFAULT_VM_OPTIONS = ("-Xint", "-Xms16m", "-Xmx64m")
+
+
+def _default_vm_options(work):
+    """Honor Android's per-process heap properties and APK largeHeap."""
+    options = list(DEFAULT_VM_OPTIONS)
+    properties = work.doc.get("environment", {}).get("properties", {})
+    application = (work.apk_metadata or {}).get("application", {})
+    key = "dalvik.vm.heapsize" if application.get("largeHeap") else "dalvik.vm.heapgrowthlimit"
+    value = properties.get(key)
+    if not isinstance(value, str):
+        return tuple(options)
+    match = re.fullmatch(r"([1-9][0-9]{0,5})([kKmMgG])", value)
+    if not match:
+        return tuple(options)
+    kib = int(match[1]) * {"k": 1, "m": 1 << 10, "g": 1 << 20}[match[2].lower()]
+    if not 16 << 10 <= kib <= 1 << 30:
+        return tuple(options)
+    heap = f"-Xmx{match[1]}{match[2].lower()}"
+    options = [heap if item.lower().startswith("-xmx") else item for item in options]
+    return tuple(options)
+
+
 ART_TIMEOUT = 150
 ART_INSTRUCTIONS = 1_800_000_000
 DEFAULT_MAIN_LOOP_MS = 30_000
@@ -319,10 +341,6 @@ class ArtLibraries:
         self.libraries = self.info.get("libraries")
         if not isinstance(self.libraries, dict) or not 1 <= len(self.libraries) <= MAX_PLATFORM_FILES:
             raise ArtifactError("invalid ART library catalog")
-        if work.packages:
-            conflicts = self.libraries.keys() & work.packages.libraries.keys()
-            if conflicts:
-                raise ArtifactError("APK and ART libraries share SONAMEs: " + ", ".join(sorted(conflicts)))
         file_rows = {row["path"]: row for row in work.vfs_files if row.get("readonly")}
         self.files = {}
         for name, path in self.libraries.items():
@@ -404,7 +422,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
             raise ArtifactError("ART entry must be a Java class and static ()I method, for example demo.Main#run")
     if expected is not None and (entry is None or type(expected) is not int or not -(1 << 31) <= expected < 1 << 31):
         raise ArtifactError("expected result needs an ART entry and a signed 32-bit integer")
-    vm_options = DEFAULT_VM_OPTIONS if vm_options is None else vm_options
+    vm_options = _default_vm_options(work) if vm_options is None else vm_options
     if len(vm_options) > 64 or any(not isinstance(option, str) or not option or "\0" in option or len(option) > 4096
                                    for option in vm_options):
         raise ArtifactError("invalid ART VM options")
@@ -416,7 +434,7 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
         if work.packages.libraries:
             native_path = work.apk_metadata["native_library_dir"]
             vm_options = (*vm_options, "-Djava.library.path=" + native_path)
-    instructions = integer(instructions, "ART instruction budget", maximum=4_000_000_000)
+    instructions = integer(instructions, "ART instruction budget", maximum=16_000_000_000)
     if not 0 < timeout <= 3600 or instructions < 1:
         raise ArtifactError("invalid ART probe execution budget")
     if environment is not None and not isinstance(environment, dict):

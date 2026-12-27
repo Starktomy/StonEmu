@@ -65,7 +65,12 @@ def _validate_apk_metadata(raw):
 def _apk_directories(metadata):
     data = metadata["data_dir"]
     native = metadata["native_library_dir"]
+    package = metadata["package"]
+    user_de = "/data/user_de/0/" + package
+    user_ce = "/data/user/0/" + package
     return [data, data + "/files", data + "/cache", data + "/shared_prefs",
+            user_de, user_de + "/files", user_de + "/cache", user_de + "/shared_prefs",
+            user_ce, user_ce + "/files", user_ce + "/cache", user_ce + "/shared_prefs",
             posixpath.dirname(metadata["source_dir"]), posixpath.dirname(native), native, "/data/local/tmp"]
 
 
@@ -81,6 +86,14 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
     if apk is not None:
         from .android.apk import ApkSet
         packages = ApkSet.open(apk, splits, package_name)
+        if art_bundle is not None:
+            art_libraries = art_bundle.get("libraries")
+            if not isinstance(art_libraries, dict):
+                raise ArtifactError("ART bundle needs a library catalog")
+            # System ART libraries own their SONAMEs. APK copies can be linker
+            # scripts or private builds and must not shadow the pinned runtime.
+            for name in sorted(packages.libraries.keys() & art_libraries.keys()):
+                del packages.libraries[name]
         if package_name is None:
             package_name = posixpath.basename(posixpath.dirname(next(iter(packages.archives))))
     main_path, main = packages.library(library) if library is not None else (Path(so), Elf.open(so))
@@ -192,13 +205,16 @@ def create(directory, so=None, *, dependencies=(), modules=(), handler_source=No
     directory.mkdir(parents=True)
     (directory / "artifacts").mkdir()
     manifest["runtime"] = save_runtime(directory, platform)
+    # ART's 64-bit heap reserves its compressed-pointer space below 4 GiB.
+    # Keep initial ELF images out of that region for real ART workspaces.
+    image_base = 0x100000000 if art_bundle is not None else 0x40000000
     for index, (key, path, elf) in enumerate(loaded):
         name = f"artifacts/{elf.sha256}.so"
         if not (directory / name).exists():
             with (directory / name).open("xb") as stream:
                 stream.write(elf.data)
         manifest["images"].append({"key": key, "file": name, "sha256": elf.sha256,
-                                  "size": len(elf.data), "base": hex(0x40000000 + index * 0x40000000),
+                                  "size": len(elf.data), "base": hex(image_base + index * 0x40000000),
                                   "source_name": path.name})
         if packages and path.as_posix() == packages.libraries.get(elf.soname, "") + "!/lib/arm64-v8a/" + elf.soname:
             manifest["images"][-1]["guest_path"] = path.as_posix()
@@ -310,6 +326,11 @@ class Workspace:
         if "art_bundle" in self.doc:
             from .runtime.art import ArtLibraries
             self.art = ArtLibraries(self)
+            if self.packages is not None:
+                # Older or manually assembled workspaces may still list APK
+                # libraries shadowed by the pinned ART catalog.
+                for name in sorted(self.packages.libraries.keys() & self.art.libraries.keys()):
+                    del self.packages.libraries[name]
         if self.doc.get("java_model"):
             from .android.javamodel import load_model
             row = self.doc["java_model"]
@@ -368,7 +389,7 @@ class Workspace:
                                                           if value not in directories]
         machine = Machine(trace=trace, backend=backend, compact_reports=compact_reports,
                           stack_size=settings.get("main_stack_size", 4 * 1024 * 1024),
-                          max_memory=(1024 if self.art else 512) * 1024 * 1024)
+                          max_memory=(4096 if self.art else 512) * 1024 * 1024)
         android = Android(machine, environment_for(self.platform, settings, native_art=native_art),
                           native_art=native_art)
         if native_art or binder_domain is not None:

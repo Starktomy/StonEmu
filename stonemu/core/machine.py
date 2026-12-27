@@ -954,7 +954,7 @@ class Machine:
         """Call a guest callback from inside a hook/stub while preserving caller registers."""
         if not self.contains(address, 4, 4) or address % 4:
             raise ArtifactError("call entry is not aligned executable memory")
-        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
+        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 16_000_000_000:
             raise ArtifactError("invalid call execution budget")
         if len(args) + len(stack_values) > 64:
             raise ArtifactError("nested callback argument count limit")
@@ -1265,7 +1265,7 @@ class Machine:
             raise ExecutionError("native task scheduler is suspended inside a guest epoll wait")
         if not self.contains(address, 4, 4) or address % 4:
             raise ArtifactError("call entry is not aligned executable memory")
-        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 4_000_000_000:
+        if not 0 < timeout <= 3600 or not 1 <= max_instructions <= 16_000_000_000:
             raise ArtifactError("invalid call execution budget")
         if event_budget is not None and (type(event_budget) is not int or not 1 <= event_budget <= 10_000_000):
             raise ArtifactError("invalid call event budget")

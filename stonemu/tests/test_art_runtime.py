@@ -13,7 +13,8 @@ from stonemu.core.machine import MASK64
 from stonemu.errors import ArtifactError, ExecutionError
 from stonemu.io import digest
 from stonemu.runtime import load_manifest
-from stonemu.runtime.art import ART_ELF, ART_ROOT, FRAMEWORK_RUNTIME, LINKER_CONFIG, install_bundle, prepare, probe
+from stonemu.runtime.art import (ART_ELF, ART_ROOT, FRAMEWORK_RUNTIME, LINKER_CONFIG,
+                                 _default_vm_options, install_bundle, prepare, probe)
 from stonemu.runtime.collect_art import _preload_names
 from stonemu.workspace import Workspace
 from .fixtures import elf_image
@@ -313,6 +314,45 @@ namespace.vendor_only.visible = true
         other_info = other.alloc(struct.pack("<Q32xQ", 0x200, handle))
         self.assertEqual(other.call(other_dlopen, [other.alloc(b"libapp.so\0"), 2, other_info]), 0)
 
+    def test_art_system_libraries_shadow_same_named_apk_libraries(self):
+        base = self.root / "shadow.apk"
+        with zipfile.ZipFile(base, "w") as archive:
+            archive.writestr("AndroidManifest.xml", build_axml(("manifest", [("package", "demo.art")], [])))
+            archive.writestr("classes.dex", b"fixture DEX entry")
+            # Real APKs can ship linker scripts or private builds with system
+            # SONAMEs. The ART runtime library must win without parsing them.
+            archive.writestr("lib/arm64-v8a/libvisible.so", b"INPUT(-lother)\n")
+            archive.writestr("lib/arm64-v8a/libclient.so",
+                              elf_image(soname="libclient.so", needed=["libvisible.so"])[0])
+        prepare(self.work, self.bundle, apk=base)
+        work = Workspace(self.work)
+        self.assertIn("libvisible.so", work.art.libraries)
+        self.assertNotIn("libvisible.so", work.packages.libraries)
+        self.assertIn("libclient.so", work.packages.libraries)
+        paths = {row["path"] for row in work.vfs_files}
+        self.assertNotIn("/data/app/demo.art/lib/arm64/libvisible.so", paths)
+        self.assertIn("/data/app/demo.art/lib/arm64/libclient.so", paths)
+        self.assertNotIn("libvisible.so", android_libraries := work.packages.libraries)
+        self.assertEqual(android_libraries["libclient.so"], "/data/app/demo.art/base.apk")
+        m, android, loader = work.build()
+        self.assertIs(android.linker.packages, work.packages)
+        self.assertTrue(work.art.accepts("/system/lib64/libvisible.so", "libvisible.so"))
+        self.assertFalse(work.art.accepts("/data/app/demo.art/lib/arm64/libvisible.so", "libvisible.so"))
+
+    def test_default_vm_heap_uses_art_properties_and_large_heap(self):
+        class Work:
+            doc = {"environment": {"properties": {
+                "dalvik.vm.heapgrowthlimit": "256m", "dalvik.vm.heapsize": "512m"}}}
+            apk_metadata = {"application": {"largeHeap": False}}
+        self.assertIn("-Xmx256m", _default_vm_options(Work()))
+        self.assertNotIn("-Xmx64m", _default_vm_options(Work()))
+        large = type("Large", (), {
+            "doc": Work.doc, "apk_metadata": {"application": {"largeHeap": True}}})()
+        self.assertIn("-Xmx512m", _default_vm_options(large))
+        fallback = type("Fallback", (), {"doc": {"environment": {"properties": {}}},
+                                         "apk_metadata": None})()
+        self.assertEqual(_default_vm_options(fallback), ("-Xint", "-Xms16m", "-Xmx64m"))
+
     def test_public_library_preload_filter_for_arm64(self):
         public = "libandroid.so\nlibz.so 64 # public\nlibextra.so 32\nliboptional.so nopreload\n"
         self.assertEqual(_preload_names(public), {"libandroid.so", "libz.so"})
@@ -404,6 +444,8 @@ namespace.vendor_only.visible = true
         split.unlink()
         work = Workspace(self.work)
         self.assertEqual(work.main_elf.soname, "libart.so")
+        self.assertEqual(work.images[0][2], 0x100000000)
+        self.assertTrue(all(base >= 0x100000000 for _, _, base in work.images))
         self.assertEqual(work.packages.dex_paths(), ["/data/app/demo.art/base.apk", "/data/app/demo.art/feature.apk"])
         self.assertEqual(work.apk_metadata["package"], "demo.art")
         self.assertEqual(work.doc["environment"]["process_name"], "demo.art")
