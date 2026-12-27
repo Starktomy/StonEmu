@@ -87,7 +87,7 @@ pub fn unmap(a: &Obj, m: &Obj, addr: u64, len: u64) -> PyResult<i64> {
     let Some(end) = addr.checked_add(size) else {
         return Ok(-22);
     };
-    if addr % PAGE != 0
+    if !addr.is_multiple_of(PAGE)
         || size == 0
         || addr < m.getattr("mmap_min")?.extract::<u64>()?
         || end > m.getattr("mmap_limit")?.extract::<u64>()?
@@ -123,7 +123,7 @@ pub fn unmap(a: &Obj, m: &Obj, addr: u64, len: u64) -> PyResult<i64> {
 }
 
 fn protect(a: &Obj, m: &Obj, addr: u64, len: u64, prot: u64) -> PyResult<i64> {
-    if addr % PAGE != 0 || prot & !7 != 0 {
+    if !addr.is_multiple_of(PAGE) || prot & !7 != 0 {
         return Ok(-22);
     }
     if len == 0 {
@@ -157,7 +157,7 @@ fn protect(a: &Obj, m: &Obj, addr: u64, len: u64, prot: u64) -> PyResult<i64> {
     Ok(0)
 }
 fn sync(a: &Obj, m: &Obj, mut addr: u64, len: u64, flags: u64) -> PyResult<i64> {
-    if addr % PAGE != 0 || flags & !7 != 0 || flags & 5 == 5 {
+    if !addr.is_multiple_of(PAGE) || flags & !7 != 0 || flags & 5 == 5 {
         return Ok(-22);
     }
     let Some(end) = up(len).and_then(|n| addr.checked_add(n)) else {
@@ -177,7 +177,7 @@ fn sync(a: &Obj, m: &Obj, mut addr: u64, len: u64, flags: u64) -> PyResult<i64> 
 }
 
 fn advise(m: &Obj, addr: u64, len: u64, advice: u32) -> PyResult<i64> {
-    if !matches!(advice,0..=4|8..=23|100|101) || addr % PAGE != 0 || len > MAX_LENGTH {
+    if !matches!(advice,0..=4|8..=23|100|101) || !addr.is_multiple_of(PAGE) || len > MAX_LENGTH {
         return Ok(-22);
     }
     if len == 0 {
@@ -250,7 +250,7 @@ fn map(a: &Obj, m: &Obj, [addr, len, prot, flags, fd, offset]: [u64; 6]) -> PyRe
         || len > MAX_LENGTH
         || prot & !7 != 0
         || offset % PAGE != 0
-        || fixed && (addr == 0 || addr % PAGE != 0)
+        || fixed && (addr == 0 || !addr.is_multiple_of(PAGE))
     {
         return Ok(-22);
     }

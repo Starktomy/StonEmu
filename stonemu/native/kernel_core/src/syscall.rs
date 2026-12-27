@@ -166,7 +166,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             a,
             a.call_method1(if n == 63 { "_read" } else { "_write" }, (x, y, z))?,
         ),
-        66 => a.call_method1("_writev", (m, args))?.extract(),
+        66 => crate::process::writev(a, m, x, y, z),
         67 => {
             if !fds.contains(x)? {
                 return Ok(-9);
@@ -277,7 +277,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             Ok(0)
         }
         137 if scheduled => wait::wait_signal(&scheduler, m, args, explicit),
-        160 => a.call_method1("_uname", (m, args))?.extract(),
+        160 => crate::process::uname(a, m, x),
         163 | 164 => {
             let limits = a.getattr("rlimits")?;
             if !limits.contains(x)? {
@@ -306,7 +306,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             }
             Ok(0)
         }
-        167 => a.call_method1("_prctl", (m, args))?.extract(),
+        167 => crate::process::prctl(a, m, args),
         169 => libc(a, a.call_method1("_gettimeofday", (x, y))?),
         172 => a.getattr("pid")?.extract(),
         174..=177 => a.getattr("uid")?.extract(),
@@ -323,9 +323,13 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
                     "clone requires an explicit thread scheduler model",
                 ));
             }
-            a.call_method1("_unavailable_clone", (m, x))?.extract()
+            let event = PyDict::new(py);
+            event.set_item("flags", format!("{x:#x}"))?;
+            event.set_item("result", "-EAGAIN")?;
+            m.call_method("substitute", ("clone-thread-unavailable",), Some(&event))?;
+            Ok(-11)
         }
-        278 => a.call_method1("_getrandom", (m, args))?.extract(),
+        278 => crate::process::random(a, m, x, y, z),
         _ if a.getattr("mode")?.eq("compat")? => {
             let opts = PyDict::new(py);
             opts.set_item("number", n)?;

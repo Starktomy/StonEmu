@@ -9,6 +9,7 @@ mod context;
 mod io;
 mod mapping;
 mod memory;
+mod process;
 mod scheduler;
 mod syscall;
 mod transport;
@@ -506,7 +507,7 @@ pub extern "C" fn stonemu_kernel_core_create() -> *mut StonemuKernelCore {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_core_destroy(core: *mut StonemuKernelCore) {
+pub extern "C" fn stonemu_kernel_core_destroy(core: *mut StonemuKernelCore) {
     let instance = HANDLES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -517,7 +518,7 @@ pub unsafe extern "C" fn stonemu_kernel_core_destroy(core: *mut StonemuKernelCor
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_open(
+pub extern "C" fn stonemu_kernel_fd_open(
     core: *mut StonemuKernelCore,
     kind: u32,
     flags: u32,
@@ -529,7 +530,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_open(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_dup(core: *mut StonemuKernelCore, fd: i32) -> i32 {
+pub extern "C" fn stonemu_kernel_fd_dup(core: *mut StonemuKernelCore, fd: i32) -> i32 {
     match self::core(core) {
         Ok(core) => core.duplicate_file(fd),
         Err(error) => error,
@@ -537,7 +538,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_dup(core: *mut StonemuKernelCore, fd:
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_close(core: *mut StonemuKernelCore, fd: i32) -> i32 {
+pub extern "C" fn stonemu_kernel_fd_close(core: *mut StonemuKernelCore, fd: i32) -> i32 {
     match self::core(core) {
         Ok(core) => core.close_file(fd),
         Err(error) => error,
@@ -545,10 +546,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_close(core: *mut StonemuKernelCore, f
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_get_offset(
-    core: *mut StonemuKernelCore,
-    fd: i32,
-) -> i64 {
+pub extern "C" fn stonemu_kernel_fd_get_offset(core: *mut StonemuKernelCore, fd: i32) -> i64 {
     let core = match self::core(core) {
         Ok(core) => core,
         Err(error) => return error as i64,
@@ -565,7 +563,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_get_offset(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_set_offset(
+pub extern "C" fn stonemu_kernel_fd_set_offset(
     core: *mut StonemuKernelCore,
     fd: i32,
     offset: u64,
@@ -585,7 +583,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_set_offset(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_get_kind(core: *mut StonemuKernelCore, fd: i32) -> i32 {
+pub extern "C" fn stonemu_kernel_fd_get_kind(core: *mut StonemuKernelCore, fd: i32) -> i32 {
     let core = match self::core(core) {
         Ok(core) => core,
         Err(error) => return error,
@@ -599,7 +597,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_get_kind(core: *mut StonemuKernelCore
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_fd_get_flags(core: *mut StonemuKernelCore, fd: i32) -> i32 {
+pub extern "C" fn stonemu_kernel_fd_get_flags(core: *mut StonemuKernelCore, fd: i32) -> i32 {
     let core = match self::core(core) {
         Ok(core) => core,
         Err(error) => return error,
@@ -613,10 +611,7 @@ pub unsafe extern "C" fn stonemu_kernel_fd_get_flags(core: *mut StonemuKernelCor
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_page_alloc(
-    core: *mut StonemuKernelCore,
-    size: usize,
-) -> u64 {
+pub extern "C" fn stonemu_kernel_page_alloc(core: *mut StonemuKernelCore, size: usize) -> u64 {
     match self::core(core) {
         Ok(core) => core.page_alloc(size),
         Err(_) => 0,
@@ -624,10 +619,7 @@ pub unsafe extern "C" fn stonemu_kernel_page_alloc(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_page_retain(
-    core: *mut StonemuKernelCore,
-    page: u64,
-) -> i32 {
+pub extern "C" fn stonemu_kernel_page_retain(core: *mut StonemuKernelCore, page: u64) -> i32 {
     match self::core(core) {
         Ok(core) => core.page_retain(page),
         Err(error) => error,
@@ -635,10 +627,7 @@ pub unsafe extern "C" fn stonemu_kernel_page_retain(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_page_release(
-    core: *mut StonemuKernelCore,
-    page: u64,
-) -> i32 {
+pub extern "C" fn stonemu_kernel_page_release(core: *mut StonemuKernelCore, page: u64) -> i32 {
     match self::core(core) {
         Ok(core) => core.page_release(page),
         Err(error) => error,
@@ -646,7 +635,7 @@ pub unsafe extern "C" fn stonemu_kernel_page_release(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_page_refs(core: *mut StonemuKernelCore, page: u64) -> i32 {
+pub extern "C" fn stonemu_kernel_page_refs(core: *mut StonemuKernelCore, page: u64) -> i32 {
     match self::core(core) {
         Ok(core) => core.page_refs(page),
         Err(error) => error,
@@ -654,13 +643,15 @@ pub unsafe extern "C" fn stonemu_kernel_page_refs(core: *mut StonemuKernelCore, 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_page_len(core: *mut StonemuKernelCore, page: u64) -> i32 {
+pub extern "C" fn stonemu_kernel_page_len(core: *mut StonemuKernelCore, page: u64) -> i32 {
     match self::core(core) {
         Ok(core) => core.page_len(page),
         Err(error) => error,
     }
 }
 
+/// # Safety
+/// For nonzero length, a non-null data pointer must be readable for len bytes.
 #[no_mangle]
 pub unsafe extern "C" fn stonemu_kernel_page_write(
     core: *mut StonemuKernelCore,
@@ -675,6 +666,8 @@ pub unsafe extern "C" fn stonemu_kernel_page_write(
     }
 }
 
+/// # Safety
+/// For nonzero length, a non-null data pointer must be writable for len bytes.
 #[no_mangle]
 pub unsafe extern "C" fn stonemu_kernel_page_read(
     core: *mut StonemuKernelCore,
@@ -690,7 +683,7 @@ pub unsafe extern "C" fn stonemu_kernel_page_read(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_futex_store(
+pub extern "C" fn stonemu_kernel_futex_store(
     core: *mut StonemuKernelCore,
     key: u64,
     value: u32,
@@ -702,7 +695,7 @@ pub unsafe extern "C" fn stonemu_kernel_futex_store(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_futex_wait(
+pub extern "C" fn stonemu_kernel_futex_wait(
     core: *mut StonemuKernelCore,
     key: u64,
     expected: u32,
@@ -715,7 +708,7 @@ pub unsafe extern "C" fn stonemu_kernel_futex_wait(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_futex_wake(
+pub extern "C" fn stonemu_kernel_futex_wake(
     core: *mut StonemuKernelCore,
     key: u64,
     count: u32,
@@ -727,7 +720,7 @@ pub unsafe extern "C" fn stonemu_kernel_futex_wake(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_epoll_ctl(
+pub extern "C" fn stonemu_kernel_epoll_ctl(
     core: *mut StonemuKernelCore,
     operation: u32,
     fd: i32,
@@ -741,7 +734,7 @@ pub unsafe extern "C" fn stonemu_kernel_epoll_ctl(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_epoll_ready(
+pub extern "C" fn stonemu_kernel_epoll_ready(
     core: *mut StonemuKernelCore,
     fd: i32,
     events: u32,
@@ -752,6 +745,8 @@ pub unsafe extern "C" fn stonemu_kernel_epoll_ready(
     }
 }
 
+/// # Safety
+/// A non-null output must be aligned and writable for max_events event records.
 #[no_mangle]
 pub unsafe extern "C" fn stonemu_kernel_epoll_wait(
     core: *mut StonemuKernelCore,
@@ -766,7 +761,7 @@ pub unsafe extern "C" fn stonemu_kernel_epoll_wait(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn stonemu_kernel_epoll_pending(core: *mut StonemuKernelCore) -> i32 {
+pub extern "C" fn stonemu_kernel_epoll_pending(core: *mut StonemuKernelCore) -> i32 {
     match self::core(core) {
         Ok(core) => core.epoll_pending(),
         Err(error) => error,

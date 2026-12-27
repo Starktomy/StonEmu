@@ -193,13 +193,13 @@ pub(crate) fn remap(
     if flags & !7 != 0
         || ((fixed || keep) && !mov)
         || (keep && old_length != new_length)
-        || address % PAGE != 0
+        || !address.is_multiple_of(PAGE)
         || new == 0
     {
         return Ok(-22);
     }
     if fixed
-        && (target % PAGE != 0
+        && (!target.is_multiple_of(PAGE)
             || target.checked_add(new).is_none_or(|end| {
                 end > 1 << 56 || address < end && target < address.saturating_add(old.max(PAGE))
             }))
