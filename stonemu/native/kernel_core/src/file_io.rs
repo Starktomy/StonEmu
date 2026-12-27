@@ -219,6 +219,134 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     Ok(result)
 }
 
+const O_CREAT: u64 = 0x40;
+const O_EXCL: u64 = 0x80;
+const O_TRUNC: u64 = 0x200;
+const O_DIRECTORY: u64 = 0x4000;
+const O_NOFOLLOW: u64 = 0x20000;
+
+pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
+    let allowed = 3
+        | O_CREAT
+        | O_EXCL
+        | O_TRUNC
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_PATH
+        | 0x8000
+        | 0x800
+        | 0x80000
+        | 0x400
+        | 0x2000;
+    if flags & !allowed != 0 || flags & 3 == 3 {
+        return Err(Unsupported::new_err(format!("VFS open flags {flags:#x}")));
+    }
+    let path = path.extract::<String>()?;
+    let kw = PyDict::new(m.py());
+    kw.set_item("path", &path)?;
+    a.call_method("_sync_file_mmaps", (), Some(&kw))?;
+    if flags & O_PATH != 0 {
+        return a
+            .call_method1("_open_path_descriptor", (&path, flags))?
+            .extract();
+    }
+    let vfs = a.getattr("vfs")?;
+    if flags & O_NOFOLLOW != 0 && !vfs.call_method1("readlink", (&path,))?.is_none() {
+        return fail(a, 40);
+    }
+    let dirs = a.getattr("directories")?;
+    if flags & O_DIRECTORY != 0 {
+        if flags & (O_CREAT | O_EXCL | O_TRUNC | 0x400) != 0 {
+            return fail(a, 22);
+        }
+        if flags & 3 != 0 {
+            return fail(a, 21);
+        }
+        if !dirs.contains(&path)? {
+            return fail(
+                a,
+                if vfs.call_method1("is_file", (&path,))?.is_truthy()? {
+                    20
+                } else {
+                    2
+                },
+            );
+        }
+        let pseudo = PyDict::new(m.py());
+        pseudo.set_item("content", PyBytes::new(m.py(), b""))?;
+        pseudo.set_item(
+            "mtime",
+            a.getattr("now")?.extract::<u128>()? / 1_000_000_000,
+        )?;
+        pseudo.set_item("mode", 0o040755u32)?;
+        pseudo.set_item(
+            "inode",
+            a.getattr("inodes")?.call_method1("get", (&path, 0))?,
+        )?;
+        let kw = PyDict::new(m.py());
+        kw.set_item("directory", true)?;
+        return a
+            .call_method("_store_open_file", (&path, pseudo, flags), Some(&kw))?
+            .extract();
+    }
+    if dirs.contains(&path)? {
+        return fail(a, 21);
+    }
+    let files = a.getattr("files")?;
+    let mut file = vfs.call_method1("lookup", (&path,))?;
+    if file.is_none() {
+        if flags & O_CREAT == 0 {
+            return fail(a, 2);
+        }
+        if vfs.call_method1("protected", (&path,))?.is_truthy()? {
+            return fail(a, 30);
+        }
+        let parent = path
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("");
+        if !dirs.contains(parent)? {
+            return fail(a, 2);
+        }
+        let item = PyDict::new(m.py());
+        let bytearray = m.py().import("builtins")?.getattr("bytearray")?.call0()?;
+        item.set_item("content", bytearray)?;
+        item.set_item(
+            "mtime",
+            a.getattr("now")?.extract::<u128>()? / 1_000_000_000,
+        )?;
+        item.set_item("mode", 0o100600u32)?;
+        item.set_item(
+            "inode",
+            a.getattr("inodes")?.call_method1("get", (&path, 0))?,
+        )?;
+        files.set_item(&path, &item)?;
+        file = item.into_any();
+    } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+        return fail(a, 17);
+    }
+    if file.call_method1("get", ("socket",))?.is_truthy()? {
+        return fail(a, 6);
+    }
+    if file.call_method1("get", ("readonly", false))?.is_truthy()? && flags & (3 | O_TRUNC) != 0 {
+        return fail(a, 13);
+    }
+    if flags & O_TRUNC != 0
+        && flags & 3 != 0
+        && !file.call_method1("get", ("device", false))?.is_truthy()?
+    {
+        m.py()
+            .import("stonemu.android.memory")?
+            .call_method1("trim_cache", (file.clone(), 0))?;
+        file.set_item(
+            "content",
+            m.py().import("builtins")?.getattr("bytearray")?.call0()?,
+        )?;
+    }
+    a.call_method1("_store_open_file", (&path, file, flags))?
+        .extract()
+}
+
 pub fn duplicate(
     a: &Obj,
     _m: &Obj,

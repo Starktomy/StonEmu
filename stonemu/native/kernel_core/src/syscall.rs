@@ -408,7 +408,7 @@ fn path_call(a: &Object, m: &Object, n: u64, [dir, p, arg, flags, _, _]: [u64; 6
     };
     match n {
         48 => return libc(a, a.call_method1("_access", (path, arg))?),
-        56 => return libc(a, a.call_method1("_open", (path, arg))?),
+        56 => return crate::file_io::open(a, m, &path, arg),
         78 => return libc(a, a.call_method1("_readlink", (path, arg, flags))?),
         79 => {
             return a
