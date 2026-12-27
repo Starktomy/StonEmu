@@ -1,6 +1,6 @@
 //! Linux arm64 register ABI. Both SVC and bionic's variadic syscall import
 //! use this table. Platform adapters only see already-decoded parameters.
-use crate::vfs;
+use crate::{vfs, wait};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
@@ -68,7 +68,7 @@ impl Kernel {
     }
 }
 
-fn contains(m: &Object, address: u64, size: u64, prot: u32) -> PyResult<bool> {
+pub(crate) fn contains(m: &Object, address: u64, size: u64, prot: u32) -> PyResult<bool> {
     m.call_method1("contains", (address, size, prot))?
         .is_truthy()
 }
@@ -105,16 +105,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             m.call_method1("write", (x, PyBytes::new(py, b"/\0")))?;
             Ok(2)
         }
-        19..=22 => {
-            let poll = py.import("stonemu.kernel.eventpoll")?;
-            match n {
-                19 => poll.call_method1("eventfd", (a, x, y))?,
-                20 => poll.call_method1("create", (a, x))?,
-                21 => poll.call_method1("control", (a, x, y, z, w))?,
-                _ => poll.call_method("wait", (a, x, y, z, w as i32, v), Some(&kw))?,
-            }
-            .extract()
-        }
+        19..=22 => crate::io::poll_syscall(a, m, n, args, explicit),
         23 => a.call_method1("_duplicate", (x,))?.extract(),
         24 => {
             if !fds.contains(x)? {
@@ -257,7 +248,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         },
         101 | 115 if scheduled => {
             let req = if n == 101 { (1, 0, x) } else { (x, y, z) };
-            scheduler.call_method("sleep", req, Some(&kw))?.extract()
+            wait::sleep(&scheduler, m, req, explicit)
         }
         113 => libc(a, a.call_method1("_clock", (x, y))?),
         118..=121 | 123 | 140 | 141 => scheduling(a, m, n, x, y, z),
@@ -269,29 +260,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         {
             a.call_method1("_yield_thread", (m,))?.extract()
         }
-        129..=131 if scheduled => {
-            let pid = a.getattr("pid")?.extract::<u64>()?;
-            if n == 129 {
-                if x != 0 && x != pid {
-                    return Ok(-3);
-                }
-                return scheduler
-                    .call_method1("send_process_signal", (y,))?
-                    .extract();
-            }
-            if n == 131 && x != pid {
-                return Ok(-3);
-            }
-            let opts = PyDict::new(py);
-            opts.set_item("code", -6)?;
-            scheduler
-                .call_method(
-                    "send_signal",
-                    if n == 130 { (x, y) } else { (y, z) },
-                    Some(&opts),
-                )?
-                .extract()
-        }
+        129..=131 if scheduled => wait::signal(&scheduler, a, n, args),
         132 | 134 | 135 => signals(a, m, n, x, y, z, w),
         136 if scheduled => {
             if y != 8 {
@@ -311,9 +280,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             m.call_method1("wq", (x, mask))?;
             Ok(0)
         }
-        137 if scheduled => scheduler
-            .call_method("wait_signal", (x, y, z, w), Some(&kw))?
-            .extract(),
+        137 if scheduled => wait::wait_signal(&scheduler, m, args, explicit),
         160 => a.call_method1("_uname", (m, args))?.extract(),
         163 | 164 => {
             let limits = a.getattr("rlimits")?;
@@ -751,11 +718,11 @@ fn futex(
             let clock = u32::from(opcode & 256 == 0);
             let mut deadline = None;
             if timeout != 0 {
-                let duration = s.call_method1("_timespec", (timeout,))?.extract::<i128>()?;
+                let duration = wait::timespec(m, timeout)?;
                 if duration < 0 {
                     return Ok(duration as i64);
                 }
-                let now = s.call_method1("_now", (clock,))?.extract::<u128>()?;
+                let now = wait::now(s, clock)?;
                 let when = if op == 0 {
                     now.saturating_add(duration as u128)
                 } else {
@@ -770,25 +737,10 @@ fn futex(
             let tid = task.getattr("tid")?.extract::<u32>()?;
             let ready = s.getattr("ready")?;
             let wait = PyDict::new(s.py());
-            wait.set_item("kind", "futex")?;
             wait.set_item("address", address)?;
             wait.set_item("mask", bitset)?;
-            wait.set_item("deadline", deadline)?;
-            wait.set_item("clock", clock)?;
-            wait.set_item("explicit", explicit)?;
-            task.setattr("wait", wait)?;
             ready.call_method1("park", (tid, address, bitset))?;
-            if let Some(when) = deadline {
-                ready.call_method1("deadline", (tid, clock, when))?;
-            }
-            s.setattr("action", "block")?;
-            let fields = PyDict::new(s.py());
-            fields.set_item("tid", tid)?;
-            fields.set_item("address", format!("{address:#x}"))?;
-            fields.set_item("deadline_ns", deadline)?;
-            m.call_method("event", ("futex-wait",), Some(&fields))?;
-            m.getattr("backend")?.call_method0("emu_stop")?;
-            Ok(0)
+            wait::block(s, "futex", &wait, clock, deadline, explicit)
         }
         _ => Err(Unsupported::new_err(format!(
             "native futex operation {opcode:#x}"

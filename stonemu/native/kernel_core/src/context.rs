@@ -170,12 +170,9 @@ pub fn run_tasks(
                     .call_method1("append", (task.getattr("tid")?,))?;
             }
         }
-        s.call_method0("_wake_due")?;
+        crate::wait::wake_due(s, &runtime.ready)?;
         if !ready()? {
-            if let Some(reason) = s
-                .call_method0("_advance_time")?
-                .extract::<Option<String>>()?
-            {
+            if let Some(reason) = crate::wait::advance(s, &runtime.ready)? {
                 return runtime.suspend(reason);
             }
         }

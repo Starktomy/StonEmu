@@ -13,7 +13,6 @@ import zlib
 from ..errors import ArtifactError, ExecutionError, Unsupported
 from ..interfaces import SyscallHandler
 from ..io import integer
-from ..kernel import eventpoll
 from ..kernel.host import kernel
 from ..kernel.binder import BINDER_WRITE_READ, BinderProcess
 from ..mode import COMPAT, resolve_mode
@@ -1163,7 +1162,7 @@ class Android(SyscallHandler):
         if "binder" in record:
             return self.error(22)
         if "eventfd" in record:
-            result = eventpoll.read_counter(self, record, pointer, size)
+            result = kernel.counter_io(self, record, pointer, size, False)
             return self.error(-result) if result < 0 else result
         if "epoll" in record:
             return self.error(22)
@@ -1221,7 +1220,7 @@ class Android(SyscallHandler):
         if "binder" in record:
             return self.error(22)
         if "eventfd" in record:
-            result = eventpoll.write_counter(self, record, pointer, size)
+            result = kernel.counter_io(self, record, pointer, size, True)
             return self.error(-result) if result < 0 else result
         if "epoll" in record:
             return self.error(22)

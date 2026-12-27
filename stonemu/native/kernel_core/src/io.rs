@@ -1,7 +1,11 @@
 //! Guest file tables and poll sources. A record is shared across dup and Binder.
 //! Descriptor flags belong to the slot. The backing object survives slot reuse.
+use crate::{
+    syscall::{contains, Unsupported},
+    wait,
+};
 use pyo3::{
-    exceptions::{PyKeyError, PyValueError},
+    exceptions::PyKeyError,
     gc::{PyTraverseError, PyVisit},
     prelude::*,
     types::{PyBytes, PyDict},
@@ -20,7 +24,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FileTable>()?;
     m.add_class::<Pipe>()?;
     m.add_class::<Poll>()?;
-    m.add_function(wrap_pyfunction!(counter, m)?)?;
+    m.add_function(wrap_pyfunction!(counter_io, m)?)?;
     Ok(())
 }
 
@@ -269,7 +273,6 @@ impl Pipe {
     }
 }
 
-#[pyfunction]
 fn counter(file: &Bound<'_, PyAny>, value: Option<u64>) -> PyResult<(i32, u64)> {
     let prev = file.get_item("eventfd")?.extract::<u64>()?;
     let (new, result) = match value {
@@ -364,7 +367,7 @@ impl Poll {
             _ => return Ok(-22),
         }
         if events & !(READ | WRITE | ERR | HUP | ONESHOT) != 0 {
-            return Err(PyValueError::new_err(format!(
+            return Err(Unsupported::new_err(format!(
                 "epoll event flags {events:#x}"
             )));
         }
@@ -428,4 +431,157 @@ impl Poll {
         }
         Ok(out)
     }
+}
+
+type Obj<'p> = Bound<'p, PyAny>;
+const NONBLOCK: u64 = 0x800;
+const CLOEXEC: u64 = 0x80000;
+
+#[pyfunction]
+fn counter_io(a: &Obj, file: &Obj, ptr: u64, size: u64, write: bool) -> PyResult<i32> {
+    if size < 8 {
+        return Ok(-22);
+    }
+    let m = a.getattr("m")?;
+    if !contains(&m, ptr, 8, if write { 1 } else { 2 })? {
+        return Ok(-14);
+    }
+    let data = if write {
+        Some(m.call_method1("rq", (ptr,))?.extract()?)
+    } else {
+        None
+    };
+    let (status, value) = counter(file, data)?;
+    if status == -11 && file.get_item("flags")?.extract::<u64>()? & NONBLOCK == 0 {
+        return Err(Unsupported::new_err(if write {
+            "blocking eventfd write requires an in-process consumer"
+        } else {
+            "blocking eventfd read requires an in-process producer"
+        }));
+    }
+    if !write && status > 0 {
+        m.call_method1("wq", (ptr, value))?;
+    }
+    Ok(status)
+}
+
+pub fn poll_syscall(
+    a: &Obj,
+    m: &Obj,
+    n: u64,
+    [fd, x, y, z, mask, _]: [u64; 6],
+    explicit: bool,
+) -> PyResult<i64> {
+    let py = a.py();
+    let fds = a.getattr("fds")?;
+    let invalid = |file: &Obj| -> PyResult<bool> {
+        Ok(file.is_none() || file.get_item("flags")?.extract::<u64>()? & 0x200000 != 0)
+    };
+    if n == 19 || n == 20 {
+        let (name, flags, allowed) = if n == 19 {
+            ("eventfd", x, CLOEXEC | NONBLOCK | 1)
+        } else {
+            ("eventpoll", fd, CLOEXEC)
+        };
+        if flags & !allowed != 0 {
+            return Ok(-22);
+        }
+        let file = PyDict::new(py);
+        file.set_item("content", PyBytes::new(py, b""))?;
+        file.set_item("mode", 0o600)?;
+        file.set_item(
+            "mtime",
+            a.getattr("now")?.extract::<u128>()? / 1_000_000_000,
+        )?;
+        let slot = a
+            .call_method1(
+                "_store_open_file",
+                (format!("anon_inode:[{name}]"), file, 2 | (flags & NONBLOCK)),
+            )?
+            .extract::<i64>()?;
+        fds.call_method1("set_flags", (slot, u8::from(flags & CLOEXEC != 0)))?;
+        let entry = fds.get_item(slot)?;
+        if n == 19 {
+            entry.set_item("eventfd", fd as u32)?;
+            entry.set_item("semaphore", flags & 1 != 0)?;
+        } else {
+            entry.set_item("epoll", Py::new(py, Poll::new())?)?;
+            entry.set_item("creator_tid", a.getattr("_active_tid")?)?;
+        }
+        return Ok(slot);
+    }
+    let ep = fds.call_method1("get", (fd,))?;
+    if n == 21 {
+        let file = fds.call_method1("get", (y,))?;
+        if ep.is_none() || invalid(&file)? {
+            return Ok(-9);
+        }
+        if !ep.contains("epoll")? || file.is(&ep) || !(1..=3).contains(&x) {
+            return Ok(-22);
+        }
+        if !file.contains("eventfd")? && !file.contains("pipe")? {
+            return Ok(-1);
+        }
+        let (bits, cookie) = if x == 2 {
+            (0, 0)
+        } else {
+            if !contains(m, z, 16, 1)? {
+                return Ok(-14);
+            }
+            let data = m.call_method1("read", (z, 16))?.extract::<[u8; 16]>()?;
+            (
+                u32::from_le_bytes(data[..4].try_into().unwrap()),
+                u64::from_le_bytes(data[8..].try_into().unwrap()),
+            )
+        };
+        let poll = ep.get_item("epoll")?;
+        let result = poll.extract::<PyRefMut<'_, Poll>>()?.control(
+            py,
+            x,
+            y,
+            file.extract()?,
+            bits,
+            cookie,
+        )?;
+        return Ok(result as i64);
+    }
+    if !(1..=i32::MAX as u64 / 16).contains(&y) {
+        return Ok(-22);
+    }
+    if invalid(&ep)? {
+        return Ok(-9);
+    }
+    if !ep.contains("epoll")? {
+        return Ok(-22);
+    }
+    if mask != 0 {
+        return Err(Unsupported::new_err(
+            "epoll_pwait with a temporary signal mask",
+        ));
+    }
+    let result = ep
+        .get_item("epoll")?
+        .extract::<PyRefMut<'_, Poll>>()?
+        .collect(m, x, y as usize)?;
+    let timeout = z as i32;
+    if result != 0 || timeout == 0 {
+        return Ok(result as i64);
+    }
+    let s = a.getattr("scheduler")?;
+    if s.is_none() {
+        return Err(Unsupported::new_err(
+            "blocking epoll wait requires a native task scheduler",
+        ));
+    }
+    let deadline = if timeout > 0 {
+        Some(wait::now(&s, 1)?.saturating_add(timeout as u128 * 1_000_000))
+    } else {
+        None
+    };
+    let state = PyDict::new(py);
+    state.set_item("output", x)?;
+    state.set_item("count", y)?;
+    wait::block(&s, "epoll", &state, 1, deadline, explicit)?;
+    s.getattr("current")?.setattr("poll_file", ep)?;
+    Ok(0)
 }

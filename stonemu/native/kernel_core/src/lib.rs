@@ -14,11 +14,14 @@ mod memory;
 mod scheduler;
 mod syscall;
 mod vfs;
+mod wait;
 
 #[pymodule]
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
     m.add_function(wrap_pyfunction!(context::run_tasks, m)?)?;
+    m.add_function(wrap_pyfunction!(wait::resume, m)?)?;
+    m.add_function(wrap_pyfunction!(wait::wait_binder, m)?)?;
     io::register(m)?;
     binder::register(m)?;
     memory::register(m)?;

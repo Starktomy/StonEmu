@@ -243,6 +243,25 @@ class NativeThreadTests(unittest.TestCase):
             self.assertEqual(m.rq(out), 1)
             checkpoint.restore()
 
+    def test_svc_signal_order_timeouts_and_bad_timespec(self):
+        mask = self.m.alloc(struct.pack("<Q", (1 << 9) | (1 << 33)))
+        info = self.m.alloc(128)
+        timeout = self.m.alloc(struct.pack("<qq", 0, 80))
+        self.assertEqual(self.raw(135, 0, mask, 0, 8), 0)
+        for signal in (34, 10, 10):
+            self.assertEqual(self.raw(129, self.android.pid, signal), 0)
+        self.assertEqual(self.raw(131, self.android.pid, self.android.pid, 34), 0)
+        for signal, code in ((10, 0), (34, 0), (34, -6)):
+            self.assertEqual(self.raw(137, mask, info, timeout, 8), signal)
+            self.assertEqual(struct.unpack("<iii", self.m.read(info, 12)), (signal, 0, code))
+        start = self.android.clocks[1]
+        self.assertEqual(self.raw(137, mask, info, timeout, 8), -11 & MASK64)
+        self.assertEqual(self.android.clocks[1] - start, 80)
+        self.assertEqual(self.raw(101, 1, 0), -14 & MASK64)
+        self.assertEqual(self.raw(101, timeout, 0), 0)
+        self.assertEqual(self.raw(115, 1, 1, timeout, 0), 0)
+        self.assertEqual(self.android.clocks[1] - start, 160)
+
     def test_native_sigwait_receives_a_thread_directed_signal(self):
         m, android = self.m, self.android
         mask = m.alloc(struct.pack("<Q", 1 << 9))  # SIGUSR1
