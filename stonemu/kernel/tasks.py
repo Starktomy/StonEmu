@@ -1,21 +1,14 @@
 """Deterministic guest threads sharing a Unicorn address space."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-import struct
 import time
 
 from unicorn import arm64_const as arm64
 
-from ..core.machine import PAGE
-from ..errors import ExecutionError, Unsupported
+from ..errors import ExecutionError
 from .host import kernel
 
 
-CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND = 0x100, 0x200, 0x400, 0x800
-CLONE_THREAD, CLONE_SYSVSEM, CLONE_SETTLS = 0x10000, 0x40000, 0x80000
-CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID = 0x100000, 0x200000, 0x1000000
-REQUIRED = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS
-ALLOWED = REQUIRED | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
 FUTEX_BITSET_MATCH_ANY = 0xFFFFFFFF
 
 
@@ -71,7 +64,7 @@ class TaskScheduler:
     def main_poll_window(self, wake_file, duration_ns):
         if self.running or self.failed or self.suspended or self._epoll_boundary is not None:
             raise ExecutionError("native task scheduler cannot enter a main poll window")
-        self._epoll_boundary = (wake_file, self._now(1) + duration_ns)
+        self._epoll_boundary = (wake_file, self.android.clocks.get(1, 0) + duration_ns)
         try:
             yield
         finally:
@@ -95,66 +88,6 @@ class TaskScheduler:
             if not self.suspended and (m.failure is not None or self.current is not self.main or
                                        m.backend.reg_read(arm64.UC_ARM64_REG_PC) != m.sentinel):
                 self.failed = True
-
-    def clone(self, flags, stack, parent_tid, tls, child_tid):
-        a, m = self.android, self.machine
-        if not self.running:
-            raise ExecutionError("clone requires an active native task scheduler")
-        if flags & ~ALLOWED or (flags & REQUIRED) != REQUIRED:
-            raise Unsupported(f"non-thread clone flags {flags:#x}")
-        if len(self.tasks) >= 128 or self.next_tid >= 1 << 31:
-            return -11
-        if stack % 16 or not m.contains(stack, 16, 3) or not m.contains(tls - 8, 64, 3):
-            return -14
-        if any(task.tls == tls for task in self.tasks.values()):
-            return -22
-        for bit, pointer in ((CLONE_PARENT_SETTID, parent_tid),
-                             (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID, child_tid)):
-            if flags & bit and (not pointer or not m.contains(pointer, 4, 2)):
-                return -14
-        pthread = m.rq(tls + 8)
-        if not m.contains(pthread, 0x304, 3):
-            raise Unsupported("clone requires a valid Android ARM64 pthread TLS block")
-        region = next(r for r in m.regions if r.address <= stack < r.address + r.size)
-        if a.loader:
-            a.loader.attach_tls(tls, native=True)
-        tid = self.next_tid
-        self.next_tid += 1
-        child = Task(tid, tls, pthread, pthread + 0x300, (region.address, stack + 16),
-                     clear_tid=child_tid if flags & CLONE_CHILD_CLEARTID else 0,
-                     sigmask=a.sigmask, name=a.thread_name)
-        if flags & CLONE_PARENT_SETTID:
-            m.write(parent_tid, struct.pack("<I", tid))
-        if flags & CLONE_CHILD_SETTID:
-            m.write(child_tid, struct.pack("<I", tid))
-        saved = m.backend.context_save()
-        try:
-            m.set_reg(0, 0)
-            m.backend.reg_write(arm64.UC_ARM64_REG_SP, stack)
-            m.set_thread_pointer(tls)
-            child.context = m.backend.context_save()
-        finally:
-            m.backend.context_restore(saved)
-        self.tasks[tid] = child
-        a._priorities[tid] = a._priorities[self.current.tid]
-        a._schedulers[tid] = a._schedulers[self.current.tid]
-        if a.vfs.resolver:
-            a.vfs.resolver.proc.add_thread(tid)
-        self.ready.append(tid)
-        m.event("task-clone", tid=tid, parent=self.current.tid, flags=hex(flags), tls=hex(tls))
-        return tid
-
-    def yield_current(self):
-        self.action = "yield"
-        self.machine.backend.emu_stop()
-        return 0
-
-    def exit_current(self, status):
-        if self.current is self.main:
-            raise ExecutionError(f"guest main thread exited with status {status}")
-        self.action = "exit"
-        self.machine.backend.emu_stop()
-        return 0
 
     def _reap(self, task):
         a, m = self.android, self.machine
@@ -230,22 +163,7 @@ class TaskScheduler:
         return self.ready.waiters()
 
     def wake(self, address, count, mask):
-        return self._wake(address, count, mask, 0, 0)
-
-    def _wake(self, address, count, mask, target, move_count):
-        woken, moved = self.ready.wake(address, mask, count, target, move_count)
-        for tid in woken:
-            kernel.resume(self, self.tasks[tid], 0)
-        for tid in moved:
-            self.tasks[tid].wait["address"] = target
-        self.machine.event("futex-wake", address=hex(address), count=len(woken))
-        if target:
-            self.machine.event("futex-requeue", address=hex(address), target=hex(target),
-                               woken=len(woken), moved=len(moved))
-        return len(woken) + len(moved)
-
-    def _now(self, clock):
-        return self.android.now if clock == 0 else self.android.clocks.get(clock, 0)
+        return kernel.wake(self, address, count, mask, 0, 0)
 
     def call_at(self, deadline_ns, callback, *args):
         """Schedule a device callback on the guest monotonic clock."""

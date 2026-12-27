@@ -20,6 +20,7 @@ mod wait;
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
     m.add_function(wrap_pyfunction!(context::run_tasks, m)?)?;
+    m.add_function(wrap_pyfunction!(wait::wake, m)?)?;
     m.add_function(wrap_pyfunction!(wait::resume, m)?)?;
     m.add_function(wrap_pyfunction!(wait::wait_binder, m)?)?;
     io::register(m)?;

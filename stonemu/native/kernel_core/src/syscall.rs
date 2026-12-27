@@ -219,9 +219,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             a.call_method("_sync_file_mmaps", (), Some(&opts))?;
             Ok(0)
         }
-        93 if scheduled => scheduler
-            .call_method1("exit_current", (x & 255,))?
-            .extract(),
+        93 if scheduled => crate::context::finish_turn(&scheduler, m, Some(x & 255)),
         94 if scheduled => Err(ExecutionError::new_err(format!(
             "guest process exited with status {}",
             x & 255
@@ -252,7 +250,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         }
         113 => libc(a, a.call_method1("_clock", (x, y))?),
         118..=121 | 123 | 140 | 141 => scheduling(a, m, n, x, y, z),
-        124 if scheduled => scheduler.call_method0("yield_current")?.extract(),
+        124 if scheduled => crate::context::finish_turn(&scheduler, m, None),
         124 if a
             .getattr("env")?
             .call_method1("get", ("single_thread",))?
@@ -338,7 +336,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             .get_item(n)?
             .call1((a, x, y, z, w, v, t))?
             .extract(),
-        220 if scheduled => scheduler.call_method1("clone", (x, y, z, w, v))?.extract(),
+        220 if scheduled => crate::context::clone_thread(&scheduler, a, m, args),
         220 => {
             if !a
                 .getattr("env")?
@@ -691,7 +689,7 @@ fn futex(
             if value > i32::MAX as u32 {
                 return Ok(-22);
             }
-            s.call_method1("wake", (address, value, bitset))?.extract()
+            wait::wake(s, address, value, bitset, 0, 0)
         }
         3 | 4 => {
             let count = timeout as u32;
@@ -708,8 +706,7 @@ fn futex(
             if op == 4 && word()? != mask as u32 {
                 return Ok(-11);
             }
-            s.call_method1("_wake", (address, value, bitset, target, count))?
-                .extract()
+            wait::wake(s, address, value, bitset, target, count)
         }
         0 | 9 => {
             if word()? != value {

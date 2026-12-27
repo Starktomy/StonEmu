@@ -344,3 +344,41 @@ pub fn advance(s: &Obj, ready: &Obj) -> PyResult<Option<String>> {
     wake_due(s, ready)?;
     Ok(reason)
 }
+
+#[pyfunction]
+pub fn wake(
+    s: &Obj,
+    address: u64,
+    count: u32,
+    mask: u32,
+    target: u64,
+    move_count: u32,
+) -> PyResult<i64> {
+    let (woken, moved) = s
+        .getattr("ready")?
+        .call_method1("wake", (address, mask, count, target, move_count))?
+        .extract::<(Vec<u32>, Vec<u32>)>()?;
+    let tasks = s.getattr("tasks")?;
+    for tid in &woken {
+        resume(s, &tasks.get_item(*tid)?, 0)?;
+    }
+    for tid in &moved {
+        tasks
+            .get_item(*tid)?
+            .getattr("wait")?
+            .set_item("address", target)?;
+    }
+    let m = s.getattr("machine")?;
+    let fields = PyDict::new(s.py());
+    fields.set_item("address", format!("{address:#x}"))?;
+    fields.set_item("count", woken.len())?;
+    m.call_method("event", ("futex-wake",), Some(&fields))?;
+    if target != 0 {
+        fields.del_item("count")?;
+        fields.set_item("target", format!("{target:#x}"))?;
+        fields.set_item("woken", woken.len())?;
+        fields.set_item("moved", moved.len())?;
+        m.call_method("event", ("futex-requeue",), Some(&fields))?;
+    }
+    Ok((woken.len() + moved.len()) as i64)
+}
