@@ -310,16 +310,18 @@ fn resize(vfs: &Bound<'_, PyAny>, file: &Bound<'_, PyAny>, size: usize) -> PyRes
     Ok(())
 }
 
+const MAX_FILE_SIZE: u64 = 512 << 20;
+
 #[pyfunction]
 pub fn truncate(vfs: &Bound<'_, PyAny>, record: &Bound<'_, PyAny>, length: u64) -> PyResult<i64> {
     if record.is_none() || record.get_item("flags")?.extract::<u64>()? & 0x200000 != 0 {
         return Ok(-9);
     }
-    if length > 16 << 20
-        || record.contains("directory")?
-        || record.get_item("flags")?.extract::<u64>()? & 3 == 0
-    {
+    if record.contains("directory")? || record.get_item("flags")?.extract::<u64>()? & 3 == 0 {
         return Ok(-22);
+    }
+    if length > MAX_FILE_SIZE {
+        return Ok(-27);
     }
     resize(vfs, &record.get_item("file")?, length as usize)?;
     Ok(0)
@@ -340,7 +342,7 @@ pub(crate) fn write_file(
     };
     let n = data.as_bytes().len();
     let end = start.saturating_add(n);
-    if end > 16 << 20 {
+    if end as u64 > MAX_FILE_SIZE {
         return Ok(-27);
     }
     if n == 0 {

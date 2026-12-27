@@ -270,8 +270,8 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     }
     let bytes = m.call_method1("read", (ptr, size))?.extract::<Vec<u8>>()?;
     let result = vfs::write_file(&a.getattr("vfs")?, &row, &PyBytes::new(m.py(), &bytes))?;
-    if result == -27 {
-        return Err(ExecutionError::new_err("VFS file budget"));
+    if result < 0 {
+        return fail(a, -result);
     }
     Ok(result)
 }

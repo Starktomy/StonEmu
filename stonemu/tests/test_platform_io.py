@@ -85,6 +85,18 @@ class PlatformIOTests(unittest.TestCase):
         self.a.add_file("/proc/self/maps", b"explicit")
         self.assertEqual(self.read("/proc/self/maps"), b"explicit")
 
+    def test_large_vfs_file_write_and_truncate(self):
+        path = self.m.alloc(b"/large-vfs-file\0")
+        fd = self.raw(56, -100, path, 0x242)
+        self.assertGreaterEqual(fd, 10)
+        size = 16 * 1024 * 1024 + 4096
+        self.assertEqual(self.raw(46, fd, size), 0)
+        self.assertEqual(self.raw(46, fd, 512 * 1024 * 1024 + 1), -27)
+        self.assertEqual(self.raw(62, fd, size, 0), size)
+        self.assertEqual(self.raw(64, fd, self.m.alloc(b"tail"), 4), 4)
+        self.assertEqual(self.raw(62, fd, 0, 2), size + 4)
+        self.assertEqual(self.raw(57, fd), 0)
+
     def test_devices_and_links(self):
         fd = self.a._open("/dev/zero", 2)
         self.assertEqual(self.raw(64, fd, self.buf, 11), 11)
