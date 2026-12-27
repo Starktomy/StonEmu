@@ -70,12 +70,7 @@ def trim_cache(file, length):
             cache[start:start + count] = bytes(count)
 
 
-def read_file(file, offset, length):
-    limit = min(len(file["content"]), offset + length)
-    cache = file.get("mapped")
-    if cache is None or offset >= len(cache):
-        return file["content"][offset:limit]
-    return cache[offset:limit] + file["content"][len(cache):limit]
+read_file = kernel.read_file
 
 
 def _change_file_views(android, start, end, prot=None):

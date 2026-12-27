@@ -1246,21 +1246,10 @@ class Android(SyscallHandler):
             if record["file"]["device"] in LOG_DEVICES:
                 return self.logcat.append(LOG_DEVICES[record["path"]], self.m.read(pointer, size))
             return size
-        content = record["file"]["content"]
-        at = len(content) if record["flags"] & 0x400 else record["position"]
-        if at + size > 16 * 1024 * 1024:
+        result = kernel.write_file(self.vfs, record, self.m.read(pointer, size))
+        if result == -27:
             raise ExecutionError("VFS file budget")
-        if not size:
-            return 0
-        data = self.m.read(pointer, size)
-        content = self.vfs.writable_content(record["file"])
-        if len(content) < at + size:
-            memory.trim_cache(record["file"], len(content))
-            content.extend(bytes(at + size - len(content)))
-        content[at:at + size] = data
-        memory.write_cache(record["file"], at, data)
-        record["position"] = at + size
-        return size
+        return result
 
     def _duplicate(self, fd, low=10, *, fixed=False, cloexec=False):
         if fd not in self.fds:
@@ -2213,11 +2202,9 @@ class Android(SyscallHandler):
                 path = self._vfs_path(m, args[1])
             except ExecutionError:
                 return -14
-            if path in self.files or path in self.directories:
-                return -17
-            if posixpath.dirname(path) not in self.directories:
-                return -2
-            self.directories.add(path)
+            status = self.files.mkdir(self.directories, path)
+            if status:
+                return status
             m.substitute("vfs-mkdir", path=path, mode=args[2] & 0o7777)
             return 0
         if number == 35:  # AArch64 unlinkat.
@@ -2232,17 +2219,7 @@ class Android(SyscallHandler):
                 return -30
             if flags & ~0x200:
                 return -22
-            if flags & 0x200:
-                if path in self.directories and path != "/":
-                    if any(file.startswith(path + "/") for file in self.files) or any(d != path and d.startswith(path + "/") for d in self.directories):
-                        return -39
-                    self.directories.remove(path)
-                    return 0
-                return -20 if path in self.files else -2
-            if path not in self.files:
-                return -21 if path in self.directories else -2
-            del self.files[path]
-            return 0
+            return self.files.unlink(self.directories, path, bool(flags & 0x200))
         if number == 79:  # AArch64 newfstatat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):
                 return -22
@@ -2391,59 +2368,9 @@ class Android(SyscallHandler):
                 return -14
             if self.vfs.protected(old) or self.vfs.protected(new):
                 return -30
-            if old not in self.files and old not in self.directories:
-                return -2
-            if old == "/" or new == "/" or old == new:
-                return 0 if old == new else -22
-            if posixpath.dirname(new) not in self.directories:
-                return -2
-            if old in self.files:
-                if new in self.directories:
-                    return -21
-                self.files[new] = self.files.pop(old)
-                return 0
-            if new.startswith(old + "/"):
-                return -22
-            if any(f.startswith(old + "/") for f in self.files) or any(d.startswith(old + "/") for d in self.directories):
-                if new in self.directories or new in self.files:
-                    return -39 if new in self.directories else -21
-            if new in self.files:
-                return -21
-            if new in self.directories:
-                if any(f.startswith(new + "/") for f in self.files) or any(d != new and d.startswith(new + "/") for d in self.directories):
-                    return -39
-                self.directories.remove(new)
-            moved_dirs = [d for d in self.directories if d == old or d.startswith(old + "/")]
-            for d in moved_dirs:
-                self.directories.remove(d)
-            for d in moved_dirs:
-                self.directories.add(new + d[len(old):])
-            moved_files = [(f, data) for f, data in self.files.items() if f.startswith(old + "/")]
-            for f, data in moved_files:
-                del self.files[f]
-                self.files[new + f[len(old):]] = data
-            return 0
-        if number == 46:  # AArch64 ftruncate on a writable VFS file.
-            fd, length = args[0], args[1]
-            if length >= 1 << 63:
-                length -= 1 << 64
-            if fd not in self.fds or self.fds[fd]["flags"] & O_PATH:
-                return -9
-            record = self.fds[fd]
-            if record.get("directory"):
-                return -22
-            if not record["flags"] & 3:
-                return -22
-            if not 0 <= length <= 16 * 1024 * 1024:
-                return -22
-            content = record["file"]["content"]
-            if length < len(content):
-                memory.trim_cache(record["file"], length)
-                record["file"]["content"] = content[:length]
-            elif length > len(content):
-                memory.trim_cache(record["file"], len(content))
-                self.vfs.writable_content(record["file"]).extend(bytes(length - len(content)))
-            return 0
+            return self.files.rename(self.directories, self.inodes, old, new)
+        if number == 46:
+            return kernel.truncate(self.vfs, self.fds.get(args[0]), args[1])
         if number == 53:  # AArch64 fchmodat.
             if args[0] & 0xFFFFFFFF != 0xFFFFFF9C or args[3] not in (0, 0x100):
                 return -22

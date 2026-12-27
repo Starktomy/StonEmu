@@ -6,6 +6,7 @@ import posixpath
 from ..errors import ArtifactError
 from ..interfaces import VFSProvider
 from ..io import integer
+from ..kernel.host import kernel
 
 
 O_PATH = 0x200000
@@ -14,8 +15,8 @@ O_PATH = 0x200000
 class MemoryVFS(VFSProvider):
     def __init__(self, *, now=0):
         self.now = now
-        self.files = {}
-        self.directories = {"/"}
+        self.files = kernel.Files()
+        self.directories = kernel.Directories()
         self.mounts = {"/": "ramfs"}
         self.inodes = {}
         self.resolver = None
@@ -108,62 +109,18 @@ class MemoryVFS(VFSProvider):
     def list_children(self, path):
         if path not in self.directories:
             return []
-        children = {name for name in self.files if posixpath.dirname(name) == path} | {
-            name for name in self.directories if name != "/" and posixpath.dirname(name) == path}
+        children = {name for name, _ in self.files.children(self.directories, path)}
         if self.resolver:
             children.update(posixpath.join(path, name) for name in self.resolver.children(path))
         return [(posixpath.basename(name), name in self.directories) for name in sorted(children)]
 
     def mkdir(self, path):
-        if path in self.files or path in self.directories or posixpath.dirname(path) not in self.directories:
-            return False
-        self.directories.add(path)
-        return True
+        return self.files.mkdir(self.directories, path) == 0
 
     def unlink(self, path):
-        if self.protected(path):
-            return False
-        if path in self.files:
-            del self.files[path]
-            return True
-        if path in self.directories and path != "/":
-            prefix = path + "/"
-            if any(name.startswith(prefix) for name in self.files) or any(
-                    name != path and name.startswith(prefix) for name in self.directories):
-                return False
-            self.directories.remove(path)
-            return True
-        return False
+        return not self.protected(path) and self.files.unlink(self.directories, path, path in self.directories) == 0
 
     def rename(self, old_path, new_path):
         if self.protected(old_path) or self.protected(new_path):
             return False
-        if old_path not in self.files and old_path not in self.directories:
-            return False
-        if old_path == "/" or new_path == "/":
-            return old_path == new_path
-        if posixpath.dirname(new_path) not in self.directories:
-            return False
-        if old_path in self.files:
-            if new_path in self.directories:
-                return False
-            self.files[new_path] = self.files.pop(old_path)
-            if old_path in self.inodes:
-                self.inodes[new_path] = self.inodes.pop(old_path)
-            return True
-        if new_path in self.files:
-            return False
-        prefix = old_path + "/"
-        dirs = [name for name in self.directories if name == old_path or name.startswith(prefix)]
-        files = [(name, data) for name, data in self.files.items() if name.startswith(prefix)]
-        for name in dirs:
-            self.directories.discard(name)
-        for name, _ in files:
-            del self.files[name]
-        for name in dirs:
-            self.directories.add(new_path + name[len(old_path):])
-        for name, data in files:
-            self.files[new_path + name[len(old_path):]] = data
-        for name in [key for key in self.inodes if key == old_path or key.startswith(prefix)]:
-            self.inodes[new_path + name[len(old_path):]] = self.inodes.pop(name)
-        return True
+        return self.files.rename(self.directories, self.inodes, old_path, new_path) == 0

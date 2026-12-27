@@ -10,12 +10,14 @@ use pyo3::prelude::*;
 mod io;
 mod memory;
 mod scheduler;
+mod vfs;
 
 #[pymodule]
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
     io::register(m)?;
     memory::register(m)?;
+    vfs::register(m)?;
     Ok(())
 }
 
