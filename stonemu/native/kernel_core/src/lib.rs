@@ -1,15 +1,13 @@
-//! Small, host-resident kernel core used by StonEMU.
-//!
-//! The core deliberately owns only synchronization and resource lifetime.  It
-//! does not know about Unicorn registers or Android Java objects.  The Python
-//! runtime can therefore migrate one subsystem at a time while keeping the
-//! same observable errno and queue semantics.
+//! Host kernel for StonEMU. The Python extension uses guest virtual clocks
+//! and Unicorn CPU contexts. The standalone ABI below uses host time.
 
 use pyo3::prelude::*;
 
+mod ashmem;
 mod binder;
 mod context;
 mod io;
+mod mapping;
 mod memory;
 mod scheduler;
 mod syscall;

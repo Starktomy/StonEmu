@@ -1,3 +1,5 @@
+from unicorn.arm64_const import UC_ARM64_REG_X8
+
 from stonemu.errors import ExecutionError
 from stonemu.snapshot import RuntimeCheckpoint
 from .java_calls import JavaCalls
@@ -71,9 +73,12 @@ class PreferencesTests(JavaCalls):
     def test_legacy_json_and_shared_vfs_view(self):
         self.a.add_file(PATH, b'{"n":4}')
         p = self.prefs()
-        fd = self.a._open(PATH, 2)
-        from stonemu.android.memory import mmap
-        view = mmap(self.a, 0, 7, 3, 1, fd, 0)
+        entry = 0x100000
+        self.m.map(entry, 4096, 5, "preferences-svc")
+        self.m.write(entry, bytes.fromhex("010000d4c0035fd6"), force=True)
+        path = self.m.alloc(PATH.encode() + b"\0")
+        fd = self.m.call(entry, (-100, path, 2, 0), registers={UC_ARM64_REG_X8: 56})
+        view = self.m.call(entry, (0, 7, 3, 1, fd, 0), registers={UC_ARM64_REG_X8: 222})
         self.assertEqual(self.call(p, "getInt", f"({STRING}I)I", self.s("n"), 0), 4)
         self.assertEqual(self.call(self.edit(p), "commit", "()Z"), 1)
         self.assertEqual(self.m.read(view, 5), b"<?xml")

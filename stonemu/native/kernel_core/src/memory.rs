@@ -7,29 +7,28 @@ use pyo3::{
 };
 use std::collections::BTreeMap;
 
-const PAGE: u64 = 4096;
-fn up(n: u64) -> Option<u64> {
+pub(crate) const PAGE: u64 = 4096;
+pub(crate) fn up(n: u64) -> Option<u64> {
     n.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Pages>()?;
     m.add_class::<Reservations>()?;
-    m.add_function(wrap_pyfunction!(remap, m)?)?;
     Ok(())
 }
 
 // The allocation never resizes. Only Unicorn and the owning interpreter
 // access bytes. No Rust slice into live guest memory escapes a call.
 #[pyclass(module = "stonemu.kernel._kernel")]
-struct Pages {
+pub(crate) struct Pages {
     storage: Py<PyByteArray>,
 }
 
 #[pymethods]
 impl Pages {
     #[new]
-    fn new(py: Python<'_>, size: usize) -> PyResult<Self> {
+    pub(crate) fn new(py: Python<'_>, size: usize) -> PyResult<Self> {
         if size > 512 << 20 {
             return Err(PyMemoryError::new_err("page allocation limit"));
         }
@@ -175,8 +174,7 @@ impl Reservations {
     }
 }
 
-#[pyfunction]
-fn remap(
+pub(crate) fn remap(
     android: &Bound<'_, PyAny>,
     adapter: &Bound<'_, PyAny>,
     address: u64,
@@ -220,9 +218,7 @@ fn remap(
     }
     if new <= old && !fixed && !keep {
         if new < old {
-            let error = adapter
-                .call_method1("munmap", (android, address + new, old - new))?
-                .extract::<i64>()?;
+            let error = crate::mapping::unmap(android, &m, address + new, old - new)?;
             if error != 0 {
                 return Ok(error);
             }

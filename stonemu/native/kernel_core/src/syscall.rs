@@ -88,7 +88,7 @@ fn libc(a: &Object, value: Object) -> ResultCode {
 
 fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> ResultCode {
     let py = m.py();
-    let [x, y, z, w, v, t] = args;
+    let [x, y, z, w, v, _] = args;
     let scheduler = a.getattr("scheduler")?;
     let scheduled = !scheduler.is_none();
     let fds = a.getattr("fds")?;
@@ -138,9 +138,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             if !file.contains("ashmem")? {
                 return Ok(-25);
             }
-            py.import("stonemu.android.ashmem")?
-                .call_method1("ioctl", (m, file.get_item("ashmem")?, y as u32, z))?
-                .extract()
+            crate::ashmem::ioctl(m, &file.get_item("ashmem")?, y as u32, z)
         }
         32 => {
             if !fds.contains(x)?
@@ -330,12 +328,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         209 => a
             .call_method1("_getsockopt", (x as u32, y as u32, z as u32, w, v))?
             .extract(),
-        215 | 216 | 222 | 226 | 227 | 233 => py
-            .import("stonemu.android.memory")?
-            .getattr("SYSCALLS")?
-            .get_item(n)?
-            .call1((a, x, y, z, w, v, t))?
-            .extract(),
+        215 | 216 | 222 | 226 | 227 | 233 => crate::mapping::dispatch(a, m, n, args),
         220 if scheduled => crate::context::clone_thread(&scheduler, a, m, args),
         220 => {
             if !a
