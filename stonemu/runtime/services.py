@@ -531,9 +531,16 @@ class SystemServices:
         """Create native event pools inside the owning ART process."""
         pid = android.pid
         if pid not in self.vsync_pools:
-            self.vsync_pools[pid] = NativeVsyncPool.create(android)
-            self.input_pools[pid] = NativeInputPool.create(android)
-            self.windows.input_pools[pid] = self.input_pools[pid]
+            vsync = NativeVsyncPool.create(android)
+            try:
+                inputs = NativeInputPool.create(android)
+            except Exception:
+                if vsync is not None:
+                    vsync.close(android)
+                raise
+            self.vsync_pools[pid] = vsync
+            self.input_pools[pid] = inputs
+            self.windows.input_pools[pid] = inputs
         return self.vsync_pools[pid], self.input_pools[pid]
 
     def close_process(self, android):

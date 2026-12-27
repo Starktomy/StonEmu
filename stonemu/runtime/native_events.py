@@ -78,26 +78,29 @@ class NativeVsyncProducer:
         self.stopped = True
 
 
-class NativeVsyncPool:
+class _NativePool:
+    """Keep ownership of workers after the window or display takes them."""
+
     def __init__(self, producers):
-        self.producers = producers
+        self.producers = list(producers)
+        self._issued = []
 
     def take(self, android):
-        while self.producers:
-            producer = self.producers.pop(0)
+        for index, producer in enumerate(self.producers):
             if producer.android is android:
+                self._issued.append(self.producers.pop(index))
                 return producer
-            producer.close()
         return None
 
     def close(self, android=None):
-        producers, self.producers = self.producers, []
-        for producer in producers:
-            if android is None or producer.android is android:
-                producer.close()
-            else:
-                self.producers.append(producer)
+        for workers in (self.producers, self._issued):
+            for producer in tuple(workers):
+                if android is None or producer.android is android:
+                    producer.close()
+                    workers.remove(producer)
 
+
+class NativeVsyncPool(_NativePool):
     @classmethod
     def create(cls, android):
         functions = _helper(android, ("stonemu_vsync_control_size", "stonemu_vsync_init",
@@ -109,23 +112,27 @@ class NativeVsyncPool:
             raise ExecutionError("native event helper reported an invalid control size")
 
         producers = []
-        for _ in range(POOL_SIZE):
-            tube = android.m.alloc(16)
-            control = android.m.alloc(size)
-            outputs = android.m.alloc(8)
-            status = android.m.call(functions["stonemu_vsync_init"], [tube, outputs],
-                                    timeout=20, max_instructions=100_000_000)
-            if status:
-                break
-            receive_fd, send_fd = struct.unpack("<ii", android.m.read(outputs, 8))
-            if receive_fd not in android.fds or send_fd not in android.fds:
-                raise ExecutionError("native BitTube returned an unknown guest descriptor")
-            status = android.m.call(functions["stonemu_vsync_start"], [control, tube],
-                                    timeout=20, max_instructions=100_000_000)
-            if status:
-                raise ExecutionError(f"native Vsync worker creation returned {status}")
-            producers.append(NativeVsyncProducer(
-                android.m, android, tube, control, android.fds[receive_fd], android.fds[send_fd]))
+        try:
+            for _ in range(POOL_SIZE):
+                tube = android.m.alloc(16)
+                control = android.m.alloc(size)
+                outputs = android.m.alloc(8)
+                status = android.m.call(functions["stonemu_vsync_init"], [tube, outputs],
+                                        timeout=20, max_instructions=100_000_000)
+                if status:
+                    break
+                receive_fd, send_fd = struct.unpack("<ii", android.m.read(outputs, 8))
+                if receive_fd not in android.fds or send_fd not in android.fds:
+                    raise ExecutionError("native BitTube returned an unknown guest descriptor")
+                producers.append(NativeVsyncProducer(
+                    android.m, android, tube, control, android.fds[receive_fd], android.fds[send_fd]))
+                status = android.m.call(functions["stonemu_vsync_start"], [control, tube],
+                                        timeout=20, max_instructions=100_000_000)
+                if status:
+                    raise ExecutionError(f"native Vsync worker creation returned {status}")
+        except Exception:
+            cls(producers).close()
+            raise
         if not producers:
             return None
         return cls(producers)
@@ -197,26 +204,7 @@ class NativeInputProducer:
         self.stopped = True
 
 
-class NativeInputPool:
-    def __init__(self, producers):
-        self.producers = producers
-
-    def take(self, android):
-        while self.producers:
-            producer = self.producers.pop(0)
-            if producer.android is android:
-                return producer
-            producer.close()
-        return None
-
-    def close(self, android=None):
-        producers, self.producers = self.producers, []
-        for producer in producers:
-            if android is None or producer.android is android:
-                producer.close()
-            else:
-                self.producers.append(producer)
-
+class NativeInputPool(_NativePool):
     @classmethod
     def create(cls, android):
         functions = _helper(android, ("stonemu_input_control_size", "stonemu_input_start"))
@@ -226,16 +214,20 @@ class NativeInputPool:
         if not 1048 <= size <= 2048:
             raise ExecutionError("native input helper reported an invalid control size")
         producers = []
-        for _ in range(POOL_SIZE):
-            control = android.m.alloc(size)
-            channel = android.m.alloc(40)
-            publisher = android.m.alloc(8)
-            android.m.wq(publisher, channel)
-            status = android.m.call(functions["stonemu_input_start"], [control, publisher],
-                                    timeout=20, max_instructions=100_000_000)
-            if status:
-                raise ExecutionError(f"native InputPublisher worker creation returned {status}")
-            producers.append(NativeInputProducer(android.m, android, control, publisher, channel))
+        try:
+            for _ in range(POOL_SIZE):
+                control = android.m.alloc(size)
+                channel = android.m.alloc(40)
+                publisher = android.m.alloc(8)
+                android.m.wq(publisher, channel)
+                status = android.m.call(functions["stonemu_input_start"], [control, publisher],
+                                        timeout=20, max_instructions=100_000_000)
+                if status:
+                    raise ExecutionError(f"native InputPublisher worker creation returned {status}")
+                producers.append(NativeInputProducer(android.m, android, control, publisher, channel))
+        except Exception:
+            cls(producers).close()
+            raise
         return cls(producers)
 
 
