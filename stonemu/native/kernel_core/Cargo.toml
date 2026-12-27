@@ -1,0 +1,14 @@
+[package]
+name = "stonemu-kernel-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Thread-safe native kernel primitives for StonEMU"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"

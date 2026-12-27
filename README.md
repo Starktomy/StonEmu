@@ -1,5 +1,7 @@
 # StonEMU
 
+Rust 常驻内核核心的构建、C ABI 和迁移边界见 [Rust 内核核心](stonemu/docs/native-kernel-core.md)。当前核心通过显式 `NativeKernelCore` 使用，不会改变默认 Python 内核路径。
+
 StonEMU 是一个基于 Unicorn 的离线 Android ARM64 模拟器。可以直接加载 `.so`，也可以从 APK 和 Split APK 中选择原生库，执行构造函数、调用导出函数或已注册的 JNI 方法。提供 Android 13 API 33 的真实 ART 运行环境后，还可以无界面启动 APK 的应用进程。
 
 默认环境为 **Android 13 · API 33 · arm64-v8a**。StonEMU 提供系统库、虚拟文件系统和可重放的进程状态。应用提供自己的库、资源及所需的 Java 行为。运行过程无需连接设备。
