@@ -734,7 +734,7 @@ class Android(SyscallHandler):
         self._sub("readlink", lambda m: self._readlink(self._vfs_path(m, m.reg(0)), m.reg(1), m.reg(2)))
         self._sub("stat", lambda m: self._stat(m.cstr(m.reg(0)).decode(), m.reg(1)))
         self._sub("fstat", lambda m: self._stat_record(self.fds[m.reg(0)]["file"], m.reg(1)) if m.reg(0) in self.fds else self.error(9))
-        for name, query in (("statfs", mounts.statfs), ("fstatfs", mounts.fstatfs)):
+        for name, query in (("statfs", kernel.statfs), ("fstatfs", kernel.fstatfs)):
             def statfs_import(m, query=query):
                 result = query(self, m.reg(0), m.reg(1))
                 return self.error(-result) if result < 0 else result

@@ -153,10 +153,8 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             Ok(0)
         }
         34 | 35 | 38 | 48 | 53 | 56 | 78 | 79 => path_call(a, m, n, args),
-        43 | 44 => py
-            .import("stonemu.android.mounts")?
-            .call_method1(if n == 43 { "statfs" } else { "fstatfs" }, (a, x, y))?
-            .extract(),
+        43 => file_io::statfs(a, m, x, y),
+        44 => file_io::fstatfs(a, m, x, y),
         46 => vfs::truncate(&a.getattr("vfs")?, &fds.call_method1("get", (x,))?, y),
         57 => file_io::close(a, x),
         59 | 198 | 199 | 203 | 206..=209 => crate::transport::dispatch(a, m, n, args),

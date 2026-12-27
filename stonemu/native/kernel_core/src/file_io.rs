@@ -6,6 +6,7 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict, PySlice},
 };
+use std::collections::VecDeque;
 type Obj<'p> = Bound<'p, PyAny>;
 const O_PATH: u64 = 0x200000;
 const O_NONBLOCK: u64 = 0x800;
@@ -516,6 +517,152 @@ pub fn fstat(a: &Obj, m: &Obj, fd: u64, ptr: u64) -> PyResult<i64> {
     )?;
     m.call_method1("write", (ptr, PyBytes::new(m.py(), &data)))?;
     Ok(0)
+}
+
+fn parent(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+        None => "/",
+    }
+}
+
+fn filesystem_magic(name: &str) -> PyResult<u32> {
+    Ok(match name {
+        "ramfs" => 0x8584_58f6,
+        "tmpfs" => 0x0102_1994,
+        "proc" => 0x0000_9fa0,
+        "sysfs" => 0x6265_6572,
+        "ext4" => 0x0000_ef53,
+        "erofs" => 0xe0f5_e1e2,
+        "selinuxfs" => 0xf97c_ff8c,
+        "pipefs" => 0x5049_5045,
+        "sockfs" => 0x534f_434b,
+        _ => return Err(Unsupported::new_err(format!("guest filesystem {name:?}"))),
+    })
+}
+
+fn path_filesystem_magic(vfs: &Obj, path: &str) -> PyResult<u32> {
+    let mounts = vfs.getattr("mounts")?;
+    let mut current = path;
+    loop {
+        if mounts.contains(current)? {
+            let name = mounts.get_item(current)?.extract::<String>()?;
+            return filesystem_magic(&name);
+        }
+        if current == "/" {
+            return Err(Unsupported::new_err("guest VFS is missing the root mount"));
+        }
+        current = parent(current);
+    }
+}
+
+fn record_filesystem_magic(vfs: &Obj, record: &Obj) -> PyResult<u32> {
+    if record.contains("pipe")? {
+        return filesystem_magic("pipefs");
+    }
+    if record.call_method1("get", ("socket",))?.is_truthy()? {
+        return filesystem_magic("sockfs");
+    }
+    path_filesystem_magic(vfs, &record.get_item("path")?.extract::<String>()?)
+}
+
+fn write_statfs(a: &Obj, m: &Obj, ptr: u64, magic: u32) -> PyResult<i64> {
+    if !check(m, ptr, 120, 2)? {
+        return fail(a, 14);
+    }
+    let mut data = [0u8; 120];
+    data[0..8].copy_from_slice(&u64::from(magic).to_le_bytes());
+    data[8..16].copy_from_slice(&4096u64.to_le_bytes());
+    data[64..72].copy_from_slice(&255u64.to_le_bytes());
+    data[72..80].copy_from_slice(&4096u64.to_le_bytes());
+    data[80..88].copy_from_slice(&0x20u64.to_le_bytes());
+    m.call_method1("write", (ptr, PyBytes::new(m.py(), &data)))?;
+    Ok(0)
+}
+
+#[pyfunction]
+pub fn fstatfs(a: &Obj, m: &Obj, fd: u64, ptr: u64) -> PyResult<i64> {
+    let row = a
+        .getattr("fds")?
+        .call_method1("get", ((fd & 0xffff_ffff),))?;
+    if row.is_none() {
+        return fail(a, 9);
+    }
+    let vfs = a.getattr("vfs")?;
+    write_statfs(a, m, ptr, record_filesystem_magic(&vfs, &row)?)
+}
+
+#[pyfunction]
+pub fn statfs(a: &Obj, m: &Obj, pathname: u64, ptr: u64) -> PyResult<i64> {
+    let raw = match m.call_method1("strn", (pathname, 4096)) {
+        Err(error) if error.is_instance_of::<ExecutionError>(m.py()) => return fail(a, 14),
+        result => result?,
+    };
+    let raw = raw.extract::<Vec<u8>>()?;
+    if raw.len() == 4096 {
+        return fail(a, 36);
+    }
+    if raw.is_empty() {
+        return fail(a, 2);
+    }
+    let Ok(text) = String::from_utf8(raw) else {
+        return fail(a, 2);
+    };
+    let mut components = VecDeque::<String>::new();
+    components.extend(text.split('/').map(str::to_owned));
+    let vfs = a.getattr("vfs")?;
+    let resolver = vfs.getattr("resolver")?;
+    let mut current = "/".to_owned();
+    let mut links = 0u32;
+    while let Some(part) = components.pop_front() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            current = parent(&current).to_owned();
+            continue;
+        }
+        if part.len() > 255 {
+            return fail(a, 36);
+        }
+        let path = if current == "/" {
+            format!("/{part}")
+        } else {
+            format!("{current}/{part}")
+        };
+        let target = vfs.call_method1("readlink", (&path,))?;
+        if !target.is_none() {
+            if components.is_empty() && !resolver.is_none() && resolver.is_truthy()? {
+                let record = resolver.getattr("proc")?.call_method1("fd", (&path,))?;
+                if !record.is_none() {
+                    return write_statfs(a, m, ptr, record_filesystem_magic(&vfs, &record)?);
+                }
+            }
+            links += 1;
+            if links > 40 {
+                return fail(a, 40);
+            }
+            let target = target.extract::<String>()?;
+            if target.starts_with('/') {
+                current = "/".to_owned();
+            }
+            for component in target.split('/').rev() {
+                components.push_front(component.to_owned());
+            }
+            continue;
+        }
+        if !vfs.call_method1("is_dir", (&path,))?.is_truthy()? {
+            if !vfs.call_method1("is_file", (&path,))?.is_truthy()? {
+                return fail(a, 2);
+            }
+            if !components.is_empty() {
+                return fail(a, 20);
+            }
+        }
+        current = path;
+    }
+    write_statfs(a, m, ptr, path_filesystem_magic(&vfs, &current)?)
 }
 
 pub fn duplicate(

@@ -1,10 +1,8 @@
 """Guest filesystem metadata and the Linux AArch64 statfs ABI."""
-from collections import deque
 import posixpath
-import struct
 
-from ..errors import ArtifactError, ExecutionError
-from ..core.machine import PAGE
+from ..errors import ArtifactError
+from ..kernel.host import kernel
 
 
 FILESYSTEM_TYPES = {
@@ -12,9 +10,6 @@ FILESYSTEM_TYPES = {
     "ext4": 0xEF53, "erofs": 0xE0F5E1E2, "selinuxfs": 0xF97CFF8C,
     "pipefs": 0x50495045, "sockfs": 0x534F434B,
 }
-STATFS = struct.Struct("<7Q2i7Q")
-
-
 def configure(vfs, mounts):
     """Add mount points to the in-memory VFS during environment construction."""
     if not isinstance(mounts, dict) or len(mounts) > 128:
@@ -34,83 +29,12 @@ def configure(vfs, mounts):
         vfs.mounts[path] = fs
 
 
-def filesystem(vfs, path):
-    while path not in vfs.mounts:
-        path = posixpath.dirname(path)
-    return vfs.mounts[path]
-
-
-def fd_filesystem(vfs, record):
-    if "pipe" in record:
-        return "pipefs"
-    if record.get("socket"):
-        return "sockfs"
-    return filesystem(vfs, record["path"])
-
-
-def _write_statfs(machine, pointer, fs):
-    if not machine.contains(pointer, STATFS.size, 2):
-        return -14  # EFAULT
-    # The VFS has no block allocator or backing disk. The allocator counters
-    # and fsid are zero. ST_VALID marks the f_flags field as supported.
-    machine.write(pointer, STATFS.pack(FILESYSTEM_TYPES[fs], PAGE, 0, 0, 0, 0, 0,
-                                      0, 0, 255, PAGE, 0x20, 0, 0, 0, 0))
-    return 0
-
-
 def statfs(android, pathname, pointer):
-    m, vfs = android.m, android.vfs
-    try:
-        raw = m.strn(pathname, 4096)
-    except ExecutionError:
-        return -14
-    if len(raw) == 4096:
-        return -36  # ENAMETOOLONG
-    if not raw:
-        return -2  # ENOENT
-
-    # The guest has a fixed cwd of /. Walk before normalizing so regular
-    # files, missing ancestors and trailing slashes get Linux path errors.
-    components = deque(raw.decode("utf-8", errors="surrogateescape").split("/"))
-    current = "/"
-    links = 0
-    while components:
-        part = components.popleft()
-        if part in ("", "."):
-            continue
-        if part == "..":
-            current = posixpath.dirname(current)
-            continue
-        if len(part.encode("utf-8", errors="surrogateescape")) > 255:
-            return -36
-        path = posixpath.join(current, part)
-        target = vfs.readlink(path)
-        if target is not None:
-            if not components and vfs.resolver:
-                record = vfs.resolver.proc.fd(path)
-                if record is not None:
-                    return _write_statfs(m, pointer, fd_filesystem(vfs, record))
-            links += 1
-            if links > 40:
-                return -40  # ELOOP
-            if target.startswith("/"):
-                current = "/"
-            components.extendleft(reversed(target.split("/")))
-            continue
-        if not vfs.is_dir(path):
-            if not vfs.is_file(path):
-                return -2
-            if components:
-                return -20  # ENOTDIR
-        current = path
-    return _write_statfs(m, pointer, filesystem(vfs, current))
+    return kernel.statfs(android, pathname, pointer)
 
 
 def fstatfs(android, fd, pointer):
-    record = android.fds.get(fd & 0xFFFFFFFF)
-    if record is None:
-        return -9  # EBADF
-    return _write_statfs(android.m, pointer, fd_filesystem(android.vfs, record))
+    return kernel.fstatfs(android, fd, pointer)
 
 
 def _escape(path):
