@@ -798,7 +798,7 @@ pub fn duplicate(
         return Ok(-9);
     }
     if fixed && fd != low && low < (1 << 20) && table.contains(low)? {
-        let result = a.call_method1("_close", (low,))?.extract::<i64>()?;
+        let result = close(a, low)?;
         if result != 0 {
             return Ok(result);
         }

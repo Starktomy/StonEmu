@@ -1076,18 +1076,6 @@ class Android(SyscallHandler):
         result = kernel.write(self, self.m, fd, pointer, size)
         return self._kernel_result(result, "VFS write fault")
 
-    def _duplicate(self, fd, low=10, *, fixed=False, cloexec=False):
-        if fd not in self.fds:
-            return -9
-        if fixed and fd != low and low < 1 << 20 and low in self.fds:
-            self._close(low)
-        low = self.fds.duplicate(fd, low, fixed, cloexec)
-        if low < 0:
-            return low
-        self.next_fd = self.fds.vacant(self.next_fd, 1 << 20)
-        self.m.substitute("fd-dup3" if fixed else "fd-dup", oldfd=fd, newfd=low, cloexec=cloexec)
-        return low
-
     def _close(self, fd):
         return self._kernel_result(kernel.close(self, fd))
 

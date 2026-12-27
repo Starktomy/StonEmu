@@ -339,12 +339,6 @@ fn report(m: &Object, name: &str, fields: &[(&str, u64)]) -> PyResult<()> {
     m.call_method("substitute", (name,), Some(&kw))?;
     Ok(())
 }
-fn duplicate(a: &Object, fd: u64, low: u64, fixed: bool, cloexec: bool) -> ResultCode {
-    let kw = PyDict::new(a.py());
-    kw.set_item("fixed", fixed)?;
-    kw.set_item("cloexec", cloexec)?;
-    a.call_method("_duplicate", (fd, low), Some(&kw))?.extract()
-}
 fn fcntl(a: &Object, m: &Object, fds: &Object, fd: u64, op: u64, arg: u64) -> ResultCode {
     if !fds.contains(fd)? {
         return Ok(-9);
@@ -352,7 +346,7 @@ fn fcntl(a: &Object, m: &Object, fds: &Object, fd: u64, op: u64, arg: u64) -> Re
     let file = fds.get_item(fd)?;
     let flags = file.call_method1("get", ("flags", 0))?.extract::<u64>()?;
     match op {
-        0 | 1030 => duplicate(a, fd, arg, false, op == 1030),
+        0 | 1030 => file_io::duplicate(a, m, fd, arg, false, op == 1030),
         1 => fds.call_method1("flags", (fd,))?.extract(),
         2 if arg <= 1 => {
             fds.call_method1("set_flags", (fd, arg))?;
