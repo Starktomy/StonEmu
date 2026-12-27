@@ -17,9 +17,6 @@ CLONE_THREAD, CLONE_SYSVSEM, CLONE_SETTLS = 0x10000, 0x40000, 0x80000
 CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID = 0x100000, 0x200000, 0x1000000
 REQUIRED = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS
 ALLOWED = REQUIRED | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
-FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET = 0, 1, 9, 10
-FUTEX_REQUEUE, FUTEX_CMP_REQUEUE = 3, 4
-FUTEX_PRIVATE_FLAG, FUTEX_CLOCK_REALTIME = 128, 256
 FUTEX_BITSET_MATCH_ANY = 0xFFFFFFFF
 
 
@@ -71,42 +68,6 @@ class TaskScheduler:
         self._timer_order = 0
         self.quantum = 1_000_000
 
-    def _capture(self, task):
-        a, m = self.android, self.machine
-        task.sigmask = a.sigmask
-        task.altstack = a.altstack
-        task.name = a.thread_name
-        a._thread_names[task.tid] = task.name
-        task.dlerror = a.dlerror_text
-        task.dl_iterate = a._dl_iterate_states
-        task.constructors = m.dynamic_constructors
-        task.pending_loads = a.linker.pending if a.linker else []
-
-    def _activate(self, task):
-        a, m = self.android, self.machine
-        self.current = task
-        if task.context is not None:
-            m.backend.context_restore(task.context)
-            task.context = None
-        m.set_thread_pointer(task.tls)
-        m.tls = task.tls
-        m.thread = task.thread
-        m.dtv = m.rq(task.tls)
-        m.bionic_tls = m.rq(task.tls - 8)
-        m.active_stack = task.stack
-        a.errno, a._active_tid = task.errno, task.tid
-        a.sigmask, a.altstack, a.thread_name = task.sigmask, task.altstack, task.name
-        a.dlerror_text, a._dl_iterate_states = task.dlerror, task.dl_iterate
-        m.dynamic_constructors = task.constructors
-        if a.linker:
-            a.linker.pending = task.pending_loads
-        if task.resume is not None:
-            result, explicit = task.resume
-            task.resume = None
-            if explicit and result < 0:
-                result = a.error(-result)
-            m.set_reg(0, result)
-
     @contextmanager
     def main_poll_window(self, wake_file, duration_ns):
         if self.running or self.failed or self.suspended or self._epoll_boundary is not None:
@@ -123,69 +84,13 @@ class TaskScheduler:
         wake_file, _ = self._epoll_boundary
         return self.main.poll_file["epoll"].watches(wake_file)
 
-    def _suspend_at_poll(self):
-        self._activate(self.main)
-        self.suspended = True
-
     def run(self, address, timeout, instructions):
         m = self.machine
         if self.running or self.failed or self.suspended or self.current is not self.main:
             raise ExecutionError("native task scheduler cannot start another host call")
-        self._capture(self.main)
-        m.backend.reg_write(arm64.UC_ARM64_REG_PC, address)
-        task = self.main
         self.running = True
-        deadline = time.perf_counter() + timeout
-        remaining = instructions
         try:
-            while True:
-                self._activate(task)
-                self.action = None
-                remaining_time = deadline - time.perf_counter()
-                if remaining_time <= 0 or remaining <= 0:
-                    m.failure = "native task scheduler execution budget exhausted"
-                    break
-                # The uniprocessor may run a larger turn before it has children.
-                quantum = self.quantum if len(self.tasks) > 1 else 10 * self.quantum
-                count = min(max(1, remaining // 2), quantum)
-                pc = m.backend.reg_read(arm64.UC_ARM64_REG_PC)
-                m.backend.emu_start(pc, m.sentinel, timeout=max(1, int(remaining_time * 1e6)), count=count)
-                remaining -= count
-                if m.failure is not None or m.backend.timed_out():
-                    break
-                pc = m.backend.reg_read(arm64.UC_ARM64_REG_PC)
-                if pc == m.sentinel:
-                    if task is not self.main:
-                        m.failure = "guest clone thread returned without exit"
-                        break
-                    self._capture(task)
-                    return
-                self._capture(task)
-                if self.action == "exit":
-                    self._reap(task)
-                else:
-                    task.context = m.backend.context_save()
-                    if self.action != "block":
-                        self.ready.append(task.tid)
-                self._wake_due()
-                if not self.ready:
-                    stop_reason = self._advance_time()
-                    if stop_reason is not None:
-                        self._suspend_at_poll()
-                        return stop_reason
-                if not self.ready:
-                    if self._at_main_poll() and not self._external_wait_pending():
-                        self._suspend_at_poll()
-                        return "epoll_idle"
-                    self._wait_external(deadline)
-                    if not self.ready and self._at_main_poll() and not self._external_wait_pending():
-                        self._suspend_at_poll()
-                        return "epoll_idle"
-                if not self.ready:
-                    if m.failure is None:
-                        m.failure = "guest deadlock: every runnable thread is blocked"
-                    break
-                task = self.tasks[self.ready.popleft()]
+            return kernel.run_tasks(self, address, timeout, instructions, arm64.UC_ARM64_REG_PC)
         finally:
             self.running = False
             if not self.suspended and (m.failure is not None or self.current is not self.main or
@@ -272,61 +177,6 @@ class TaskScheduler:
         self.tasks.pop(task.tid)
         m.event("task-exit", tid=task.tid)
 
-    def futex(self, address, opcode, value, timeout, address2, mask, *, explicit=False):
-        m = self.machine
-        operation = opcode & 0x7F
-        if opcode & ~(0x7F | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME):
-            return -22
-        if address % 4:
-            return -22
-        if not m.contains(address, 4, 1):
-            return -14
-        value &= 0xFFFFFFFF
-        bitset = mask & 0xFFFFFFFF if operation in (FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET) else FUTEX_BITSET_MATCH_ANY
-        if not bitset or (opcode & FUTEX_CLOCK_REALTIME and operation != FUTEX_WAIT_BITSET):
-            return -22
-        if operation in (FUTEX_WAKE, FUTEX_WAKE_BITSET):
-            if value >= 1 << 31:
-                return -22
-            return self.wake(address, value, bitset)
-        if operation in (FUTEX_REQUEUE, FUTEX_CMP_REQUEUE):
-            requeue = timeout & 0xFFFFFFFF
-            if value >= 1 << 31 or requeue >= 1 << 31 or address2 == address or address2 % 4:
-                return -22
-            if not m.contains(address2, 4, 1):
-                return -14
-            if operation == FUTEX_CMP_REQUEUE and struct.unpack("<I", m.read(address, 4))[0] != mask & 0xFFFFFFFF:
-                return -11
-            return self.requeue(address, address2, value, requeue)
-        if operation not in (FUTEX_WAIT, FUTEX_WAIT_BITSET):
-            raise Unsupported(f"native futex operation {opcode:#x}")
-        if struct.unpack("<I", m.read(address, 4))[0] != value:
-            return -11
-        deadline = None
-        clock = 0 if opcode & FUTEX_CLOCK_REALTIME else 1
-        if timeout:
-            if not m.contains(timeout, 16, 1):
-                return -14
-            seconds, nanos = struct.unpack("<qq", m.read(timeout, 16))
-            if seconds < 0 or not 0 <= nanos < 1_000_000_000:
-                return -22
-            deadline = seconds * 1_000_000_000 + nanos
-            now = self._now(clock)
-            if operation == FUTEX_WAIT:
-                deadline += now
-            if deadline <= now:
-                return -110
-        task = self.current
-        task.wait = {"kind": "futex", "address": address, "mask": bitset, "deadline": deadline,
-                     "clock": clock, "explicit": explicit}
-        self.ready.park(task.tid, address, bitset)
-        if deadline is not None:
-            self.ready.deadline(task.tid, clock, deadline)
-        self.action = "block"
-        m.event("futex-wait", tid=task.tid, address=hex(address), deadline_ns=deadline)
-        m.backend.emu_stop()
-        return 0
-
     def wait_signal(self, mask_addr, info, timeout, sigsetsize, *, explicit=False):
         m = self.machine
         if sigsetsize != 8:
@@ -397,7 +247,8 @@ class TaskScheduler:
         return domain is not None and domain.shared and any(
             task.binder_wait or (domain.shared_files and task.poll_file) for task in self.tasks.values())
 
-    def _wait_external(self, deadline):
+    def _wait_external(self, budget):
+        deadline = time.perf_counter() + budget
         if not self._external_wait_pending():
             return
         domain = self.android.binder_domain
@@ -485,9 +336,6 @@ class TaskScheduler:
 
     def wake(self, address, count, mask):
         return self._wake(address, count, mask, 0, 0)
-
-    def requeue(self, address, target, wake_count, requeue_count):
-        return self._wake(address, wake_count, FUTEX_BITSET_MATCH_ANY, target, requeue_count)
 
     def _wake(self, address, count, mask, target, move_count):
         woken, moved = self.ready.wake(address, mask, count, target, move_count)

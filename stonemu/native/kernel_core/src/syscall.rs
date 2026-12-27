@@ -239,9 +239,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             scheduler.getattr("current")?.setattr("clear_tid", x)?;
             a.getattr("_active_tid")?.extract()
         }
-        98 if scheduled => scheduler
-            .call_method("futex", (x, y, z, w, v, t), Some(&kw))?
-            .extract(),
+        98 if scheduled => futex(&scheduler, m, args, explicit),
         98 => match y & 127 {
             1 => Ok(0),
             0 => {
@@ -692,4 +690,108 @@ fn signals(a: &Object, m: &Object, n: u64, x: u64, y: u64, z: u64, w: u64) -> Re
     };
     m.call_method("substitute", (name,), Some(&meta))?;
     Ok(0)
+}
+
+fn futex(
+    s: &Object,
+    m: &Object,
+    [address, opcode, value, timeout, target, mask]: [u64; 6],
+    explicit: bool,
+) -> ResultCode {
+    if opcode & !0x1ff != 0 || address % 4 != 0 {
+        return Ok(-22);
+    }
+    if !contains(m, address, 4, 1)? {
+        return Ok(-14);
+    }
+    let op = opcode & 127;
+    let value = value as u32;
+    let bitset = if matches!(op, 9 | 10) {
+        mask as u32
+    } else {
+        u32::MAX
+    };
+    if bitset == 0 || (opcode & 256 != 0 && op != 9) {
+        return Ok(-22);
+    }
+    let word = || -> PyResult<u32> {
+        Ok(u32::from_le_bytes(
+            m.call_method1("read", (address, 4))?.extract()?,
+        ))
+    };
+    match op {
+        1 | 10 => {
+            if value > i32::MAX as u32 {
+                return Ok(-22);
+            }
+            s.call_method1("wake", (address, value, bitset))?.extract()
+        }
+        3 | 4 => {
+            let count = timeout as u32;
+            if value > i32::MAX as u32
+                || count > i32::MAX as u32
+                || target == address
+                || target % 4 != 0
+            {
+                return Ok(-22);
+            }
+            if !contains(m, target, 4, 1)? {
+                return Ok(-14);
+            }
+            if op == 4 && word()? != mask as u32 {
+                return Ok(-11);
+            }
+            s.call_method1("_wake", (address, value, bitset, target, count))?
+                .extract()
+        }
+        0 | 9 => {
+            if word()? != value {
+                return Ok(-11);
+            }
+            let clock = u32::from(opcode & 256 == 0);
+            let mut deadline = None;
+            if timeout != 0 {
+                let duration = s.call_method1("_timespec", (timeout,))?.extract::<i128>()?;
+                if duration < 0 {
+                    return Ok(duration as i64);
+                }
+                let now = s.call_method1("_now", (clock,))?.extract::<u128>()?;
+                let when = if op == 0 {
+                    now.saturating_add(duration as u128)
+                } else {
+                    duration as u128
+                };
+                if when <= now {
+                    return Ok(-110);
+                }
+                deadline = Some(when);
+            }
+            let task = s.getattr("current")?;
+            let tid = task.getattr("tid")?.extract::<u32>()?;
+            let ready = s.getattr("ready")?;
+            let wait = PyDict::new(s.py());
+            wait.set_item("kind", "futex")?;
+            wait.set_item("address", address)?;
+            wait.set_item("mask", bitset)?;
+            wait.set_item("deadline", deadline)?;
+            wait.set_item("clock", clock)?;
+            wait.set_item("explicit", explicit)?;
+            task.setattr("wait", wait)?;
+            ready.call_method1("park", (tid, address, bitset))?;
+            if let Some(when) = deadline {
+                ready.call_method1("deadline", (tid, clock, when))?;
+            }
+            s.setattr("action", "block")?;
+            let fields = PyDict::new(s.py());
+            fields.set_item("tid", tid)?;
+            fields.set_item("address", format!("{address:#x}"))?;
+            fields.set_item("deadline_ns", deadline)?;
+            m.call_method("event", ("futex-wait",), Some(&fields))?;
+            m.getattr("backend")?.call_method0("emu_stop")?;
+            Ok(0)
+        }
+        _ => Err(Unsupported::new_err(format!(
+            "native futex operation {opcode:#x}"
+        ))),
+    }
 }

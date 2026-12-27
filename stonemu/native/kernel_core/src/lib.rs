@@ -8,6 +8,7 @@
 use pyo3::prelude::*;
 
 mod binder;
+mod context;
 mod io;
 mod memory;
 mod scheduler;
@@ -17,6 +18,7 @@ mod vfs;
 #[pymodule]
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
+    m.add_function(wrap_pyfunction!(context::run_tasks, m)?)?;
     io::register(m)?;
     binder::register(m)?;
     memory::register(m)?;
