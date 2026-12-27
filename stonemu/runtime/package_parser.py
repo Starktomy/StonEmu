@@ -188,15 +188,18 @@ def parse_application_package(j, work, android, definitions, service_definitions
             provider_infos = {}
             provider_class = j.cls("android/content/pm/ProviderInfo")
             for name, parser_object in provider_objects.items():
-                info = j.call(
-                    parser_class, parser_class, "generateProviderInfo",
-                    "(Landroid/content/pm/PackageParser$Provider;ILandroid/content/pm/pkg/"
-                    "FrameworkPackageUserState;I)Landroid/content/pm/ProviderInfo;",
-                    parser_object, MATCH_DISABLED_COMPONENTS | GET_META_DATA, state, 0, static=True)
-                info = _retain(j, info, references)
-                j.text_fields(provider_class, info, {"packageName": package_name})
-                j.set(provider_class, info, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", application)
-                provider_infos[name] = info
+                for metadata in (False, True):
+                    flags = MATCH_DISABLED_COMPONENTS | (GET_META_DATA if metadata else 0)
+                    info = j.call(
+                        parser_class, parser_class, "generateProviderInfo",
+                        "(Landroid/content/pm/PackageParser$Provider;ILandroid/content/pm/pkg/"
+                        "FrameworkPackageUserState;I)Landroid/content/pm/ProviderInfo;",
+                        parser_object, flags, state, 0, static=True)
+                    info = _retain(j, info, references)
+                    j.text_fields(provider_class, info, {"packageName": package_name})
+                    j.set(provider_class, info, "applicationInfo",
+                          "Landroid/content/pm/ApplicationInfo;", application)
+                    provider_infos[name, metadata] = info
 
             version_name = _nullable_text(
                 j, j.get(package_class, packages[0], "mVersionName", "Ljava/lang/String;", nullable=True))

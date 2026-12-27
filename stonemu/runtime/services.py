@@ -136,6 +136,7 @@ class SystemServices:
             "hasUserRestriction", "hasUserRestrictionOnAnyUser", "isQuietModeEnabled", "isDemoUser", "getUserName",
         )),
         "appops": ("com.android.internal.app.IAppOpsService", ("checkOperation", "checkOperationRaw", "checkPackage")),
+        "mount": ("android.os.storage.IStorageManager", ("getVolumeList",)),
     }
 
     def __init__(self, domain, j, display, features, settings, android):
@@ -440,6 +441,14 @@ class SystemServices:
             state = self.tokens.get(reader.binder())
             return response.int(state is not None and state.state != "destroyed").finish()
         return response.int(0).finish()
+
+    def _mount(self, process, method, reader):
+        if method == "getVolumeList":
+            reader.int()  # user id
+            reader.string()  # package name
+            reader.int()  # flags
+            return ParcelWriter().int(0).finish()  # empty StorageVolume[]
+        return ParcelWriter().finish()
 
     def _permissionmgr(self, process, method, reader):
         return ParcelWriter().int(0).finish()

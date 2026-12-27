@@ -4,7 +4,7 @@ import struct
 
 from unicorn.arm64_const import UC_ARM64_REG_S0
 
-from ..errors import ArtifactError
+from ..errors import ArtifactError, ResearchError
 from .art import _check_jni
 from .components import class_name as _class_name, label_fields, process_name, resource_id
 
@@ -202,7 +202,7 @@ def _install_providers(j, process, thread_class, thread, app, info, manifests, r
                     "writePermission": attrs.get("writePermission", permission),
                 })
             else:
-                native_info = parsed.providers[name]
+                native_info = parsed.providers[name, True]
                 j.text_fields(provider_class, native_info, {
                     "packageName": package, "processName": process, "splitName": split,
                 })
@@ -243,10 +243,18 @@ def start_application(work, android, jni, result):
     parsed = parse_application_package(j, work, android, definitions, service_definitions, splits)
     result["package_parser"] = parsed.summary
     try:
-        return _bind_application(work, android, j, result, parsed, definitions, manifests,
-                                 service_definitions, services)
-    finally:
-        parsed.close()
+        loader = _bind_application(work, android, j, result, parsed, definitions, manifests,
+                                   service_definitions, services)
+    except BaseException:
+        try:
+            parsed.close()
+        except ResearchError:
+            # A failed guest call can leave the JNI scheduler failed; cleanup
+            # must not replace the original startup error.
+            pass
+        raise
+    parsed.close()
+    return loader
 
 
 def _bind_application(work, android, j, result, parsed, definitions, manifests,
