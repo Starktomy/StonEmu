@@ -347,6 +347,49 @@ pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
         .extract()
 }
 
+pub fn close(a: &Obj, fd: u64) -> PyResult<i64> {
+    let table = a.getattr("fds")?;
+    let record = table.call_method1("get", (fd,))?;
+    if record.is_none() {
+        return fail(a, 9);
+    }
+    let kw = PyDict::new(a.py());
+    kw.set_item("fd", fd)?;
+    a.call_method("_sync_file_mmaps", (), Some(&kw))?;
+    table.call_method1("__delitem__", (fd,))?;
+    let aliased = table.call_method1("has_alias", (&record,))?.is_truthy()?;
+    if record.contains("binder")? && !aliased {
+        record.get_item("binder")?.call_method0("close")?;
+    }
+    if (record.contains("pipe")? || record.contains("eventfd")?) && !aliased {
+        let domain = a.getattr("binder_domain")?;
+        if !domain.is_none() && domain.getattr("shared_files")?.is_truthy()? {
+            let lock = domain.call_method0("lock")?;
+            lock.call_method0("__enter__")?;
+            let release = domain.call_method1("release_open_file", (&record,));
+            let exit = lock.call_method1("__exit__", (a.py().None(), a.py().None(), a.py().None()));
+            release?;
+            exit?;
+        } else {
+            record.set_item("poll_closed", true)?;
+            if record.call_method1("get", ("duplex", false))?.is_truthy()? {
+                record.get_item("pipe")?.setattr("read_closed", true)?;
+                record
+                    .get_item("write_pipe")?
+                    .setattr("write_closed", true)?;
+            } else if record.contains("pipe")? {
+                let field = if record.get_item("read")?.is_truthy()? {
+                    "read_closed"
+                } else {
+                    "write_closed"
+                };
+                record.get_item("pipe")?.setattr(field, true)?;
+            }
+        }
+    }
+    Ok(0)
+}
+
 pub fn duplicate(
     a: &Obj,
     _m: &Obj,

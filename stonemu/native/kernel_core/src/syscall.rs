@@ -158,7 +158,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             .call_method1(if n == 43 { "statfs" } else { "fstatfs" }, (a, x, y))?
             .extract(),
         46 => vfs::truncate(&a.getattr("vfs")?, &fds.call_method1("get", (x,))?, y),
-        57 => libc(a, a.call_method1("_close", (x,))?),
+        57 => file_io::close(a, x),
         59 | 198 | 199 | 203 | 206..=209 => crate::transport::dispatch(a, m, n, args),
         61 => libc(a, a.call_method1("_getdents64", (x, y, z))?),
         62 => fds.call_method1("seek", (x, y, z))?.extract(),
