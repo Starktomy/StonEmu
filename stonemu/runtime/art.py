@@ -503,9 +503,11 @@ def probe(directory, *, query_only=False, timeout=ART_TIMEOUT, instructions=ART_
                     elif selected_activity is not None:
                         from .activity import ActivitySession
 
+                        # Native registration installs libhwui's renderer start hook;
+                        # repeating it after the renderer starts triggers a fatal assert.
+                        _install_android_thread_factory(machine, loader, jni, call, result)
                         session = ActivitySession(android, jni, selected_activity, result)
                         session.launch()
-                        _install_android_thread_factory(machine, loader, jni, call, result)
                         for action in activity_actions:
                             session.action(action)
                     if main_messages:
