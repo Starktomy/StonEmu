@@ -6,8 +6,8 @@ from pathlib import Path
 from ..core.elf import MAX_IMAGES
 from ..errors import ArtifactError
 from ..io import child_path, checked_bytes, digest, integer, parse_json, read_bytes, write_json
-from . import (ANDROID_API33_MANIFEST, TZDATA, _platform, _resource, _system_fonts,
-               _validate_platform, _verified_elf, load_manifest)
+from . import (ANDROID_API33_MANIFEST, MAX_FONT_FILE_SIZE, TZDATA, _platform, _resource,
+               _system_fonts, _validate_platform, _verified_elf, load_manifest)
 
 DEFAULT_RUNTIME = "api33"
 RUNTIMES = (DEFAULT_RUNTIME, "none")
@@ -202,8 +202,8 @@ def load_runtime(root, record, images):
                 or any(part in ("", ".", "..") for part in relative.split("/"))
                 or guest in seen_fonts):
             raise ArtifactError("invalid workspace system font path")
-        size = integer(row.get("size"), "workspace system font size", maximum=8 * 1024 * 1024)
-        if not 0 < size <= 8 * 1024 * 1024 or type(row.get("size")) is not int:
+        size = integer(row.get("size"), "workspace system font size", maximum=MAX_FONT_FILE_SIZE)
+        if not 0 < size <= MAX_FONT_FILE_SIZE or type(row.get("size")) is not int:
             raise ArtifactError("invalid workspace system font size")
         bound_fonts.append((guest, checked_bytes(child_path(root, relative), row.get("sha256"), size=size)))
         seen_fonts.add(guest)

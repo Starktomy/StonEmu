@@ -331,15 +331,17 @@ class AndroidPlatformTests(unittest.TestCase):
         create(self.work, self.source)
         runtime = load_json(self.work / "runtime.json")
         rows = runtime["system_fonts"]
-        self.assertEqual([row["guest_path"] for row in rows],
-                         ["/system/etc/fonts.xml", "/system/fonts/StonEMUSans-Regular.ttf"])
+        self.assertEqual(rows[0]["guest_path"], "/system/etc/fonts.xml")
+        paths = {row["guest_path"] for row in rows}
+        self.assertIn("/system/fonts/Roboto-Regular.ttf", paths)
+        self.assertIn("/system/fonts/NotoSansCJK-Regular.ttc", paths)
         with timer_period(sys.platform == "win32"):
             _, android, _ = Workspace(self.work).build()
         for row in rows:
             record = android.files[row["guest_path"]]
             self.assertTrue(record.get("readonly"))
             self.assertEqual(record["content"], (ANDROID_API33_SDK / row["file"]).read_bytes())
-        (self.work / "system/fonts/StonEMUSans-Regular.ttf").write_bytes(b"modified")
+        (self.work / "system/fonts/Roboto-Regular.ttf").write_bytes(b"modified")
         with self.assertRaisesRegex(ArtifactError, "identity mismatch"):
             Workspace(self.work)
 

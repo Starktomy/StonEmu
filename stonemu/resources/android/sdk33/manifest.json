@@ -119,13 +119,93 @@
   "system_fonts": [
     {
       "file": "system/etc/fonts.xml",
-      "sha256": "99b3fc482c04b86e83960577560ad1b9d5375339edbf87df8fab54d9b69041f0",
-      "size": 1769
+      "sha256": "e3ed2abe3236f0e9dbfcb7b7eac2d6e5b99e746b15e0d57d248de01ba62a4160",
+      "size": 78730
     },
     {
-      "file": "system/fonts/StonEMUSans-Regular.ttf",
-      "sha256": "2b87850211aea5b400a9d145831fa6f9cc15c51932c10b24ec837c65d472c4e2",
-      "size": 736
+      "file": "system/fonts/CarroisGothicSC-Regular.ttf",
+      "sha256": "3dfc5fe797ab3e04327287d9dbae313847623670417e850d39e24662071f1c98",
+      "size": 40356
+    },
+    {
+      "file": "system/fonts/ComingSoon.ttf",
+      "sha256": "cf81388f587ff6122de1a705d1070b8f00abccdba66108509908b5d10715068c",
+      "size": 53256
+    },
+    {
+      "file": "system/fonts/CutiveMono.ttf",
+      "sha256": "543c74f6185531aebf6151fba7c618f5aeb43af8cb6b09d70e97e3611b351e6e",
+      "size": 78984
+    },
+    {
+      "file": "system/fonts/DancingScript-Regular.ttf",
+      "sha256": "21808625578fe8d8cd10cb684be546dca077b27cd03a53a2f1ec11dc743c924c",
+      "size": 133636
+    },
+    {
+      "file": "system/fonts/DroidSansMono.ttf",
+      "sha256": "db19a1fdaba41cc4a2fec0330e5c15e71c6dd68a3ef074f4f28268828b45c862",
+      "size": 108128
+    },
+    {
+      "file": "system/fonts/NotoColorEmoji.ttf",
+      "sha256": "292f799100f358811337bc3c68da31e6b0c422e9ce8db27d6d52b6acbc5633f3",
+      "size": 2813064
+    },
+    {
+      "file": "system/fonts/NotoColorEmojiFlags.ttf",
+      "sha256": "509d49e189802591da8db061038409c91811916198ba6b4ba7ef360ccb166f99",
+      "size": 872756
+    },
+    {
+      "file": "system/fonts/NotoSansCJK-Regular.ttc",
+      "sha256": "3e7e5afaac2c6d872592d76abedac03a51c6f0fc42d11e311ff2816a6c368afe",
+      "size": 32355424
+    },
+    {
+      "file": "system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+      "sha256": "e47300d639a32c08610384baf325f021859da84a7ca129599af5130212dfea43",
+      "size": 708968
+    },
+    {
+      "file": "system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+      "sha256": "e178faa39809e969f59ab1eab9680fa8e03f07d728b5ed692f98809fcbed17a0",
+      "size": 32996
+    },
+    {
+      "file": "system/fonts/NotoSerif-Bold.ttf",
+      "sha256": "d245c6187216b7e2f943431525beb29a22c2141dd1c9e4a9de14f3899e6ab699",
+      "size": 247892
+    },
+    {
+      "file": "system/fonts/NotoSerif-BoldItalic.ttf",
+      "sha256": "e9421c1ca461ff0e5c9c3149e05a9880f92378def342dd09a567ee104330eef5",
+      "size": 263080
+    },
+    {
+      "file": "system/fonts/NotoSerif-Italic.ttf",
+      "sha256": "bb2ad30a8b95b367ed9576cea42bc085b7e69a6f81e6fe53ac3db6f10c7ff5f3",
+      "size": 249748
+    },
+    {
+      "file": "system/fonts/NotoSerif-Regular.ttf",
+      "sha256": "1e65d9bbb6864fd4a32b96a8f0de3739b667c9eac793ec2d6d00bab7adb5a965",
+      "size": 246740
+    },
+    {
+      "file": "system/fonts/Roboto-Regular.ttf",
+      "sha256": "9e157d5ff70ae52cc8c527b36e89d9b3c69c6c814da79fa6237a0bf0895abc7c",
+      "size": 2411308
+    },
+    {
+      "file": "system/fonts/RobotoFlex-Regular.ttf",
+      "sha256": "94a7ea95ccee28c54885a507e3cc0a534ce41ec61d413935df0e07261a7ffe63",
+      "size": 1775480
+    },
+    {
+      "file": "system/fonts/RobotoStatic-Regular.ttf",
+      "sha256": "06cba01eb71ea5cbd3a7df498910624db68953beead4be18fd91f8ec7dc72351",
+      "size": 305656
     }
   ],
   "archived_platforms": [

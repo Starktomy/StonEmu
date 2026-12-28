@@ -13,6 +13,7 @@ ANDROID_API33_DIR = ANDROID_API33_SDK / "lib64"
 ANDROID_API33_MANIFEST = ANDROID_API33_SDK / "manifest.json"
 ANDROID_API33_ART = ANDROID_API33_SDK / "art"
 TZDATA = "apex/com.android.tzdata/etc/tz/tzdata"
+MAX_FONT_FILE_SIZE = 64 * 1024 * 1024
 
 
 def _manifest_library_file(name, filename):
@@ -79,8 +80,8 @@ def _verified_elf(root, item, *, strict_dynamic=False):
     return path, elf
 
 
-def _resource(root, row, filename):
-    if not isinstance(row, dict) or type(row.get("size")) is not int or not 0 < row["size"] <= 8 * 1024 * 1024:
+def _resource(root, row, filename, *, maximum=8 * 1024 * 1024):
+    if not isinstance(row, dict) or type(row.get("size")) is not int or not 0 < row["size"] <= maximum:
         raise ArtifactError("invalid Android resource record: " + filename)
     if row.get("file") != filename:
         raise ArtifactError("unexpected Android resource path: " + filename)
@@ -106,7 +107,7 @@ def _system_fonts(root, document):
                 or "\\" in filename or "\0" in filename
                 or any(part in ("", ".", "..") for part in filename.split("/"))):
             raise ArtifactError("invalid Android system font path: " + repr(filename))
-        data = _resource(root, row, filename)
+        data = _resource(root, row, filename, maximum=MAX_FONT_FILE_SIZE)
         guest = "/" + filename
         if guest in seen:
             raise ArtifactError("duplicate Android system font path: " + guest)

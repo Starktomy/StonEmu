@@ -104,7 +104,7 @@ py -3.10 -m stonemu boot workspace/framework-check --constructors --timer-1ms
 | `/dev/{zero,null,random,urandom}` | 零字节流、空设备和与 `getrandom` 共用的可重放随机源，随机数据只用于离线模拟 |
 | `/dev/__properties__/` | 每次构建从合并后的属性生成 Android 13 只读属性区、上下文索引和序列号。使用一个合成上下文，短属性值最多 91 字节 |
 | `/apex/com.android.tzdata/etc/tz/tzdata` | Android 13 初版的 IANA 2022a 数据，同时挂载到 `/system/usr/share/zoneinfo/tzdata`。后续时区规则变动未覆盖 |
-| `/system/etc/fonts.xml`、`/system/fonts/StonEMUSans-Regular.ttf` | 合成的最小 Android 13 字体配置与静态 TrueType 字体。由 `manifest.json` 的 `system_fonts` 哈希绑定并复制进工作区，只提供空 `.notdef` 和空格字形，覆盖 `sans-serif` 等通用族 |
+| `/system/etc/fonts.xml`、`/system/fonts/` | 来自 Android Studio layoutlib Android 系统字体的真实字体集，包含可变 Roboto、Noto Sans CJK、Noto Serif、Droid Sans Mono、Noto Sans Symbols 与 emoji 等。由 `manifest.json` 的 `system_fonts` 哈希绑定并复制进工作区，支持中文和 `sans-serif`、`serif`、`monospace` 等通用族 |
 | `/dev/socket/logdw`、`/dev/log/*` | 捕获客体日志。Python 可读取 `android.logcat.records`，CLI 使用 `--logcat`。最多保留 256 条 |
 | `/dev/ashmem` | 支持设置和查询名称、大小、保护掩码、页范围 pin/unpin 与状态。单个区域最多 64 MiB。Unicorn 的共享映射即时互通，私有映射复制初值。没有跨进程传递或内存压力回收 |
 

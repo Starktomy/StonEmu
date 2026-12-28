@@ -32,15 +32,21 @@ class RuntimeBundleTests(unittest.TestCase):
 
     def test_system_font_resources_are_pinned(self):
         document = verify_bundle()
-        rows = document.get("system_fonts", [])
-        self.assertEqual([row["file"] for row in rows],
-                         ["system/etc/fonts.xml", "system/fonts/StonEMUSans-Regular.ttf"])
-        xml = (ANDROID_API33_SDK / rows[0]["file"]).read_bytes()
-        font = (ANDROID_API33_SDK / rows[1]["file"]).read_bytes()
+        rows = {row["file"]: row for row in document.get("system_fonts", [])}
+        self.assertIn("system/etc/fonts.xml", rows)
+        self.assertIn("system/fonts/Roboto-Regular.ttf", rows)
+        self.assertIn("system/fonts/NotoSansCJK-Regular.ttc", rows)
+        self.assertGreaterEqual(len(rows), 16)
+        xml = (ANDROID_API33_SDK / "system/etc/fonts.xml").read_bytes()
         self.assertIn(b'<family name="sans-serif">', xml)
-        self.assertIn(b"StonEMUSans-Regular.ttf", xml)
-        self.assertEqual(font[:4], b"\x00\x01\x00\x00")
-        self.assertEqual(len(font), rows[1]["size"])
+        self.assertIn(b'<family lang="zh-Hans">', xml)
+        self.assertIn(b"NotoSansCJK-Regular.ttc", xml)
+        self.assertEqual(xml and rows["system/etc/fonts.xml"]["size"], len(xml))
+        roboto = (ANDROID_API33_SDK / "system/fonts/Roboto-Regular.ttf").read_bytes()
+        cjk = (ANDROID_API33_SDK / "system/fonts/NotoSansCJK-Regular.ttc").read_bytes()
+        self.assertEqual(roboto[:4], b"\x00\x01\x00\x00")
+        self.assertEqual(cjk[:4], b"ttcf")
+        self.assertEqual(len(cjk), rows["system/fonts/NotoSansCJK-Regular.ttc"]["size"])
 
     def test_unknown_library_is_rejected(self):
         with self.assertRaises(ArtifactError):

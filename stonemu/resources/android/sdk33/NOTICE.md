@@ -42,11 +42,15 @@ hash-verified Android 13 export with its own manifest and guest paths under
 runtime. `stonemu art-install` can verify and replace the bundle, and the
 included files are packaged when building a wheel from this tree.
 
-The synthetic `system/etc/fonts.xml` and `system/fonts/StonEMUSans-Regular.ttf`
-provide the minimal Android 13 `SystemFonts` configuration for the headless
-runtime. The TrueType font is generated for StonEMU with an empty `.notdef`,
-an empty space glyph, regular metrics and no third-party outlines. Both files
-are pinned by SHA256 in `manifest.json`.
+The `system/etc/fonts.xml` and `system/fonts/` tree are real Android system font
+resources copied from the Android Studio layoutlib data directory
+(`plugins/design-tools/resources/layoutlib/data/fonts/`). They include
+variable Roboto, Noto Sans CJK, Noto Serif, Droid Sans Mono, Noto Sans Symbols,
+Noto Color Emoji and the base fallback families referenced by `fonts.xml`.
+The original Android/AOSP font licenses and notices apply; see the upstream
+AOSP `data/fonts/fonts.xml` and each font's embedded name/license metadata.
+Unreferenced font families are omitted, and every included file is pinned by
+SHA256 in `manifest.json`.
 
 The IANA 2022a compiled time zone database is from
 [AOSP android-13.0.0_r1](https://android.googlesource.com/platform/system/timezone/+/android-13.0.0_r1/output_data/iana/tzdata).
