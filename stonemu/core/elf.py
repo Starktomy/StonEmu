@@ -18,7 +18,7 @@ DT_ANDROID_RELA, DT_ANDROID_RELASZ = 0x60000011, 0x60000012
 DT_RELRSZ, DT_RELR, DT_RELRENT = 35, 36, 37
 MAX_ENTRIES = 1_000_000
 MAX_DYNAMIC_ENTRIES = 65536
-MAX_IMAGES = 256
+MAX_IMAGES = 512
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,10 @@ class Elf:
             kind, flags, off, va, _, filesz, memsz, align = self.unpack("<IIQQQQQQ", phoff + i * phsize)
             if filesz > memsz or va + memsz >= 1 << 64:
                 raise ArtifactError("ELF segment overflow")
-            self.slice(off, filesz)
+            # Only PT_LOAD bytes are mapped; metadata segments such as
+            # PT_GNU_RELRO may describe the tail of a memory range past EOF.
+            if kind == PT_LOAD:
+                self.slice(off, filesz)
             if align not in (0, 1) and (align & (align - 1) or off % align != va % align):
                 raise ArtifactError("invalid ELF segment alignment")
             self.segments.append(Segment(kind, flags, off, va, filesz, memsz, align))

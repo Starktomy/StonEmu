@@ -17,7 +17,7 @@ from ..kernel.host import kernel
 from ..kernel.binder import BINDER_WRITE_READ, BinderProcess
 from ..mode import COMPAT, resolve_mode
 from .formatting import Arguments, render
-from .linker import IMAGE_HANDLES, IMAGE_INDEX
+from .linker import GLOBAL_HANDLE, IMAGE_HANDLES, IMAGE_INDEX, MODEL_HANDLE_BASE
 from .properties import LONG_FLAG, LONG_OFFSET, PROP_INFO_SIZE, PROP_NAME_MAX, encode_prop_info, legacy_value
 from .vfs import MemoryVFS, O_PATH
 from .logcat import Logcat
@@ -290,6 +290,17 @@ class Android(SyscallHandler):
             symbols = self.binder.symbols
             self.model_libraries["libbinder_ndk.so"] = frozenset(symbols)
             model_symbols.extend(symbols)
+        if native_art:
+            # API 33 framework-statsd.jar loads stats_jni, whose native sink
+            # lives in an APEX library absent from the captured ART export.
+            # Recording stats is not observable headlessly; keep the real
+            # StatsLog class initializable and accept its writeImpl sink.
+            library = "libstats_jni.so"
+            symbol = "Java_android_util_StatsLog_writeImpl"
+            existing = self.model_libraries.get(library, frozenset())
+            if symbol not in existing:
+                self.model_libraries[library] = existing | {symbol}
+                model_symbols.append(symbol)
         if len(model_symbols) > 4096:
             raise ArtifactError("model_libraries total symbol budget exceeded")
         self._model_library_bindings = frozenset(model_symbols)
@@ -771,6 +782,7 @@ class Android(SyscallHandler):
             self._sub(name, lambda m: 0)  # Explicit model: does not advance configured wall clock.
         self._sub("__android_log_print", lambda m: self.logcat.native(m, formatted=True))
         self._sub("__android_log_write", lambda m: self.logcat.native(m))
+        self._sub("Java_android_util_StatsLog_writeImpl", lambda m: 0)
         self.event_loop = None
         self.binder = None
         if self.native_art:
@@ -852,7 +864,8 @@ class Android(SyscallHandler):
 
     def _gettimeofday(self, pointer, timezone):
         if timezone:
-            raise Unsupported("gettimeofday timezone not modeled")
+            # Linux keeps the legacy struct timezone; Android leaves it at UTC.
+            self.m.write(timezone, bytes(8))
         if pointer:
             self.m.write(pointer, struct.pack("<qq", self.now // 10**9, self.now % 10**9 // 1000))
         return 0
@@ -1592,7 +1605,7 @@ class Android(SyscallHandler):
             self._set_dlerror_text(name + ": path is absent from the APK workspace")
             return 0
         if name == "":
-            return 0xD1FF  # RTLD_DEFAULT-like handle for the manifest's global scope.
+            return GLOBAL_HANDLE  # RTLD_DEFAULT-like handle for the manifest's global scope.
         for i, image in enumerate(self.loader.images.values()):
             if name in (image.key, image.elf.name, image.elf.soname) or leaf in (image.elf.name, image.elf.soname):
                 if self.linker:
@@ -1600,7 +1613,7 @@ class Android(SyscallHandler):
                 return IMAGE_HANDLES[i]
         for i, library in enumerate(self.model_libraries):
             if name == library or leaf == library:
-                return 0xD200 + i
+                return MODEL_HANDLE_BASE + i
         if self.linker and self.linker.can_load(name, leaf) and not m.reg(1) & 4:  # RTLD_NOLOAD
             return self.linker.start(self.linker.load(leaf, namespace=namespace))
         self.dlerror_text = (name + ": library not supplied").encode() + b"\0"
@@ -1697,6 +1710,9 @@ class Android(SyscallHandler):
         handle = m.rq(ext + 40)
         namespace = self.linker.namespaces.names.get(handle)
         soname = path.rsplit("/", 1)[-1]
+        if soname in self.model_libraries:
+            m.substitute("android-model-library-load", name=path, soname=soname)
+            return self._dlopen(m, namespace=namespace)
         if not self.linker.can_load(path, soname):
             self._set_dlerror_text(path + ": library is absent from the pinned workspace")
             m.substitute("android-namespace-missing", name=path, namespace=namespace)
@@ -1721,8 +1737,8 @@ class Android(SyscallHandler):
         handle = m.reg(0)
         images = list(self.loader.images.values()) if self.loader is not None else []
         index = IMAGE_INDEX.get(handle, -1)
-        valid = (handle in (0, 0xD1FF) or 0 <= index < len(images)
-                 or 0xD200 <= handle < 0xD200 + len(self.model_libraries))
+        valid = (handle in (0, GLOBAL_HANDLE) or 0 <= index < len(images)
+                 or MODEL_HANDLE_BASE <= handle < MODEL_HANDLE_BASE + len(self.model_libraries))
         if not valid:
             self._set_dlerror_text("invalid dlopen handle")
             m.substitute("dlclose", handle=hex(handle), result=-1)
@@ -1789,7 +1805,7 @@ class Android(SyscallHandler):
             raise Unsupported("dlsym without loader")
         name = m.cstr(m.reg(1)).decode()
         handle = m.reg(0)
-        if handle in (0, 0xD1FF):
+        if handle in (0, GLOBAL_HANDLE):
             if self.linker and name not in self.loader.runtime_first:
                 provider = self.loader._find_provider(name)
                 if provider and provider[1].info & 15 == 10:
@@ -1797,8 +1813,8 @@ class Android(SyscallHandler):
             address, _ = self.loader.resolve(name)
         elif handle == (1 << 64) - 1:
             raise Unsupported("dlsym RTLD_NEXT scope")
-        elif 0xD200 <= handle < 0xD200 + len(self.model_libraries):
-            library = list(self.model_libraries)[handle - 0xD200]
+        elif MODEL_HANDLE_BASE <= handle < MODEL_HANDLE_BASE + len(self.model_libraries):
+            library = list(self.model_libraries)[handle - MODEL_HANDLE_BASE]
             address = self.resolve(name) if name in self.model_libraries[library] else None
         else:
             images = list(self.loader.images.values())

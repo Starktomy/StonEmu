@@ -166,7 +166,9 @@ namespace.vendor_only.visible = true
             self.assertEqual(m.call(dlsym, [0, m.alloc(missing.encode() + b"\0")]), 0)
             self.assertEqual(bindings[missing], "unresolved-trap")
         self.assertFalse(android.data_symbol_models)
-        self.assertFalse(android.model_libraries)
+        self.assertEqual(set(android.model_libraries), {"libstats_jni.so"})
+        self.assertEqual(android.model_libraries["libstats_jni.so"],
+                         frozenset({"Java_android_util_StatsLog_writeImpl"}))
         self.assertEqual(loader.resolve("free")[1], "guest-ownership-guard")
         self.assertEqual(loader.resolve("__loader_dlopen")[1], "virtual-linker-abi")
         address, provider = loader.resolve("dlopen")
@@ -194,7 +196,7 @@ namespace.vendor_only.visible = true
         manifest_path.write_text(json.dumps(document), encoding="utf-8")
         reopened = Workspace(self.work)
         _, android, _ = reopened.build()
-        self.assertFalse(android.model_libraries)
+        self.assertEqual(set(android.model_libraries), {"libstats_jni.so"})
         self.assertFalse(android.data_symbol_models)
 
     def test_art_explicit_python_bindings_are_distinguished_from_android_models(self):
@@ -313,6 +315,36 @@ namespace.vendor_only.visible = true
         other_dlopen = other.rq(other_image.base + relocations["__loader_android_dlopen_ext"])
         other_info = other.alloc(struct.pack("<Q32xQ", 0x200, handle))
         self.assertEqual(other.call(other_dlopen, [other.alloc(b"libapp.so\0"), 2, other_info]), 0)
+
+    def test_apk_library_loads_when_dt_soname_differs_from_file_name(self):
+        base = self.root / "odd.apk"
+        with zipfile.ZipFile(base, "w") as archive:
+            archive.writestr("AndroidManifest.xml", build_axml(("manifest", [("package", "demo.art")], [])))
+            archive.writestr("classes.dex", b"fixture DEX entry")
+            archive.writestr("lib/arm64-v8a/libpacked-6.8.so",
+                             elf_image(soname="libmain.so", constructors=True)[0])
+        prepare(self.work, self.bundle, apk=base)
+        work = Workspace(self.work)
+        m, android, loader = work.build()
+        image = loader.images["primary"]
+        relocations = {image.elf.symbols[rel.symbol].name: rel.offset
+                       for rel in image.elf.relocations if rel.symbol}
+        got = {name: m.rq(image.base + slot) for name, slot in relocations.items()}
+
+        def cstr(value):
+            return m.alloc(value.encode() + b"\0")
+
+        native = work.apk_metadata["native_library_dir"]
+        handle = m.call(got["__loader_android_create_namespace"],
+                        [cstr("classloader"), 0, cstr(native), 1, cstr("/data/app/demo.art/base.apk!/lib"), 0, 0])
+        self.assertNotEqual(handle, 0)
+        info = m.alloc(struct.pack("<Q32xQ", 0x200, handle))
+        loaded = m.call(got["__loader_android_dlopen_ext"],
+                        [cstr(native + "/libpacked-6.8.so"), 2, info])
+        self.assertNotEqual(loaded, 0)
+        self.assertIn("libpacked-6.8.so", loader.images)
+        self.assertEqual(loader.images["libpacked-6.8.so"].elf.soname, "libmain.so")
+        self.assertTrue(loader.images["libpacked-6.8.so"].initialized)
 
     def test_art_system_libraries_shadow_same_named_apk_libraries(self):
         base = self.root / "shadow.apk"

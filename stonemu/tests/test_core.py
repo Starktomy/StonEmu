@@ -136,6 +136,17 @@ class ElfTests(unittest.TestCase):
             elf.at(0x2000, -1)
         with self.assertRaises(ArtifactError):
             elf.at(0x7000 + 0x2000, 1)
+        relro = bytearray(raw)
+        struct.pack_into("<H", relro, 56, 4)
+        struct.pack_into("<IIQQQQQQ", relro, 64 + 3 * 56, 0x6474E552, 4,
+                         len(relro) - 16, 0, 0, 64, 64, 1)
+        parsed = Elf(bytes(relro))
+        self.assertTrue(any(s.kind == 0x6474E552 and s.offset + s.filesz > len(relro)
+                            for s in parsed.segments))
+        bad_load = bytearray(raw)
+        struct.pack_into("<Q", bad_load, 64 + 8, len(bad_load) - 8)
+        with self.assertRaisesRegex(ArtifactError, "outside artifact"):
+            Elf(bytes(bad_load))
 
     def test_provider_index_cache_weak_precedence_and_add_invalidation(self):
         weak, _ = elf_image(export="provider")
@@ -655,7 +666,7 @@ class MachineTests(unittest.TestCase):
 
 class BundleTests(unittest.TestCase):
     def test_workspace_image_limit_extended_beyond_64(self):
-        self.assertEqual(MAX_IMAGES, 256)
+        self.assertEqual(MAX_IMAGES, 512)
         with tempfile.TemporaryDirectory(prefix="stonemu-") as temp:
             root = Path(temp)
             primary = root / "main.so"

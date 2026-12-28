@@ -1,6 +1,7 @@
 """Incremental guest linking with constructor and IFUNC calls on the active guest stack."""
 from __future__ import annotations
 
+from ..core.elf import MAX_IMAGES
 from ..errors import ArtifactError, ExecutionError
 from ..runtime import ANDROID_API33_SDK, _platform
 from ..runtime.platform import platform_data_models, platform_overrides, select_libraries
@@ -8,7 +9,10 @@ from ..runtime_patches import apply_library_patches
 from .apk import LIB
 
 # Keep 0xD1FF for global lookup and 0xD200 onward for modeled libraries.
-IMAGE_HANDLES = (*range(0xD100, 0xD1FF), 0xD0FF)
+GLOBAL_HANDLE = 0xD1FF
+MODEL_HANDLE_BASE = 0xD200
+IMAGE_HANDLE_BASE = 0x10000
+IMAGE_HANDLES = tuple(range(IMAGE_HANDLE_BASE, IMAGE_HANDLE_BASE + MAX_IMAGES))
 IMAGE_INDEX = {handle: index for index, handle in enumerate(IMAGE_HANDLES)}
 
 

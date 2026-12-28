@@ -113,11 +113,15 @@ class DynamicLinkerTests(unittest.TestCase):
             self.assertEqual(native.resolve(name)[1], "libc.so")
 
     def test_image_handle_limit_does_not_overlap_global_or_model_handles(self):
-        from stonemu.android.linker import IMAGE_HANDLES, IMAGE_INDEX
+        from stonemu.android.linker import (GLOBAL_HANDLE, IMAGE_HANDLES, IMAGE_INDEX,
+                                           MODEL_HANDLE_BASE)
         from stonemu.core.elf import MAX_IMAGES
         self.assertEqual(len(IMAGE_INDEX), MAX_IMAGES)
-        self.assertNotIn(0xD1FF, IMAGE_INDEX)
-        self.assertLess(max(IMAGE_HANDLES), 0xD200)
+        self.assertEqual(len(set(IMAGE_HANDLES)), MAX_IMAGES)
+        self.assertNotIn(GLOBAL_HANDLE, IMAGE_INDEX)
+        # The runtime caps modeled libraries at 64 handles.
+        self.assertTrue(set(IMAGE_HANDLES).isdisjoint(
+            {GLOBAL_HANDLE, *range(MODEL_HANDLE_BASE, MODEL_HANDLE_BASE + 64)}))
         self.assertEqual(IMAGE_INDEX[IMAGE_HANDLES[-1]], MAX_IMAGES - 1)
 
     def test_real_libdl_no_double_relocation_or_initialization(self):

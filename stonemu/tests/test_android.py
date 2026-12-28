@@ -61,6 +61,10 @@ class AndroidTests(unittest.TestCase):
             self.call("clock_gettime", 1, output)
         self.call("gettimeofday", output, 0)
         self.assertEqual(struct.unpack("<qq", self.m.read(output, 16)), (1, 234567))
+        timezone = self.m.alloc(b"\xff" * 8)
+        self.call("gettimeofday", output, timezone)
+        self.assertEqual(struct.unpack("<qq", self.m.read(output, 16)), (1, 234567))
+        self.assertEqual(self.m.read(timezone, 8), bytes(8))
         self.assertTrue(self.m.last_report["substitutions"])
         m = Machine()
         android = Android(m, {"missing_property": "empty"})
@@ -365,6 +369,31 @@ class AndroidTests(unittest.TestCase):
         with self.assertRaises(ArtifactError):
             Android(m, {"rlimits": {"7": [4096, 1024]}})
 
+    def test_setpriority_honors_rlimit_nice(self):
+        def raw(android, *args):
+            m = android.m
+            m.set_reg(8, 140)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        limited = Android(Machine(), {"uid": 10000, "rlimits": {}})
+        denied = raw(limited, 0, 0, -2)
+        self.assertEqual(denied, -13)
+        allowed = Android(Machine(), {"uid": 10000, "rlimits": {"13": [40, 40]}})
+        self.assertEqual(raw(allowed, 0, 0, -2), 0)
+        self.assertEqual(allowed._priorities[allowed.pid], -2)
+        self.assertEqual(raw(allowed, 0, 0, 10), 0)
+        self.assertEqual(raw(allowed, 0, 0, -20), 0)
+        self.assertEqual(raw(allowed, 0, 0, -21), 0)
+        self.assertEqual(allowed._priorities[allowed.pid], -20)
+        self.assertEqual(raw(allowed, 0, 0, 20), 0)
+        self.assertEqual(allowed._priorities[allowed.pid], 19)
+        tight = Android(Machine(), {"uid": 10000, "rlimits": {"13": [30, 30]}})
+        self.assertEqual(raw(tight, 0, 0, -10), 0)
+        self.assertEqual(raw(tight, 0, 0, -11), -13)
+        self.assertEqual(tight._priorities[tight.pid], -10)
+
     def test_auxv_shared_globals_and_loader_overrides(self):
         m = Machine()
         android = Android(m, {"auxv": {"16": 0, "26": 0}, "runtime_import_overrides": ["malloc"]})
@@ -405,7 +434,7 @@ class AndroidTests(unittest.TestCase):
         loader.relocate()
         dlopen = android.resolve("dlopen")
         handle = m.call(dlopen, [m.alloc(b"/system/lib64/libc.so\0"), 2])
-        self.assertEqual(handle, 0xD100)
+        self.assertEqual(handle, 0x10000)
         dlsym = android.resolve("dlsym")
         resolved = m.call(dlsym, [handle, m.alloc(b"__system_property_get\0")])
         self.assertEqual(resolved, android.resolve("__system_property_get"))
@@ -509,7 +538,7 @@ class AndroidTests(unittest.TestCase):
         loader.relocate()
         dlopen = android.resolve("__loader_dlopen")
         handle = m.call(dlopen, [m.alloc(b"test.so\0"), 0, 0])
-        self.assertEqual(handle, 0xD100)
+        self.assertEqual(handle, 0x10000)
         dlsym = android.resolve("__loader_dlsym")
         self.assertEqual(m.call(dlsym, [handle, m.alloc(b"add_one\0"), 0]), image.address("add_one"))
         self.assertEqual(m.call(dlsym, [handle, m.alloc(b"missing\0"), 0]), 0)
@@ -591,6 +620,13 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(raw(25, opened, 4, 8), -22)
         self.assertEqual(raw(25, opened, 6, 0), 0)
         self.assertEqual(m.substitutions[-1]["kind"], "fcntl-lock")
+        flock = m.alloc(struct.pack("<hh4xqqi4x", 1, 0, 0, 0, 0))
+        self.assertEqual(raw(25, opened, 5, flock), 0)
+        self.assertEqual(struct.unpack_from("<h", m.read(flock, 2))[0], 2)
+        self.assertEqual(m.substitutions[-1]["kind"], "fcntl-lock")
+        self.assertEqual(raw(25, opened, 5, 0), -14)
+        bad_flock = m.alloc(struct.pack("<hh4xqqi4x", 3, 0, 0, 0, 0))
+        self.assertEqual(raw(25, opened, 5, bad_flock), -22)
         self.assertEqual(raw(32, opened, 2), 0)
         self.assertEqual(raw(32, opened, 3), -22)
         self.assertEqual(raw(46, opened, 2), 0)
@@ -804,6 +840,32 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(raw(206, second, one, 3, 0, 0, 0), 3)
         self.assertEqual(raw(207, first, target, 8, 0, 0, 0), 3)
         self.assertEqual(m.read(target, 3), b"one")
+
+    def test_stream_socketpair_and_fcntl_status_flags(self):
+        m = Machine()
+        android = Android(m)
+
+        def raw(number, *args):
+            m.set_reg(8, number)
+            for index in range(6):
+                m.set_reg(index, args[index] if index < len(args) else 0)
+            return android.syscall(m)
+
+        output = m.alloc(8)
+        self.assertEqual(raw(199, 1, 1 | 0x80000, 0, output), 0)
+        first, second = struct.unpack("<ii", m.read(output, 8))
+        self.assertEqual(android.fds[first]["type"], 1)
+        self.assertEqual(android.fds[first]["flags"], 0)
+        self.assertEqual(raw(25, first, 4, 0x802), 0)
+        self.assertEqual(raw(25, first, 3) & 0x803, 0x800)
+        self.assertEqual(raw(25, first, 4, 0x10000), -22)
+        one, two = m.alloc(b"one"), m.alloc(b"two")
+        target = m.alloc(16)
+        self.assertEqual(raw(206, first, one, 3, 0, 0, 0), 3)
+        self.assertEqual(raw(206, first, two, 3, 0, 0, 0), 3)
+        self.assertEqual(raw(207, second, target, 16, 0, 0, 0), 6)
+        self.assertEqual(m.read(target, 6), b"onetwo")
+        self.assertEqual(raw(199, 1, 3, 0, output), -97)
 
     def test_offline_network_sendto_fails_deterministically(self):
         m = Machine()

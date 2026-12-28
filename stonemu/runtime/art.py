@@ -156,7 +156,8 @@ def _environment(manifest, files):
     rlimits = manifest.get("rlimits", {})
     if not isinstance(rlimits, dict):
         raise ArtifactError("invalid ART resource limits")
-    rlimits = {"3": [8 * 1024 * 1024, (1 << 64) - 1], "7": [32768, 32768], **rlimits}
+    rlimits = {"3": [8 * 1024 * 1024, (1 << 64) - 1], "7": [32768, 32768],
+               "13": [40, 40], **rlimits}
     stack_limit = rlimits["3"]
     if not isinstance(stack_limit, list) or len(stack_limit) != 2:
         raise ArtifactError("invalid ART stack resource limit")
@@ -601,6 +602,19 @@ def _prepare_framework(machine, loader, jni, call, result, *, track_main_poll=Fa
     framework["registration_entrypoint"] = "registerFrameworkNatives"
     _check_jni(jni, not framework["registration_status"], "register Android Framework natives", result)
     jni("PopLocalFrame", 0)
+
+    # ActivityThread.main initializes the mainline service managers before it
+    # prepares the main Looper.  App processes inherit this state; without it
+    # TelephonyManager/StatsLog dereference a null TelephonyServiceManager.
+    activity_thread = jni("FindClass", machine.alloc(b"android/app/ActivityThread\0"))
+    _check_jni(jni, activity_thread, "find android.app.ActivityThread", result)
+    initialize_mainline = jni("GetStaticMethodID", activity_thread,
+                              machine.alloc(b"initializeMainlineModules\0"),
+                              machine.alloc(b"()V\0"))
+    _check_jni(jni, initialize_mainline, "resolve ActivityThread.initializeMainlineModules", result)
+    jni("CallStaticVoidMethodA", activity_thread, initialize_mainline, 0)
+    _check_jni(jni, True, "initialize Android mainline modules", result)
+    framework["mainline_modules"] = True
 
     looper = jni("FindClass", machine.alloc(b"android/os/Looper\0"))
     _check_jni(jni, looper, "find android.os.Looper", result)
