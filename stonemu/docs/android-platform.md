@@ -141,7 +141,7 @@ SDK 的合成属性包含 `ro.arch=arm64-v8a`、`ro.build.version.sdk=33`、
   同时开启会被拒绝。允许 `AF_INET`（2）和 `AF_INET6`（10）时，`socket`、`bind`、`listen`、
   `accept`/`accept4`、`connect`、`sendto`/`recvfrom`、`getsockname`/`getpeername`、`shutdown`、
   `read`/`write`、`readv`/`writev`、`sendmsg`/`recvmsg`、`setsockopt`/`getsockopt` 会创建真实的
-  宿主非阻塞 TCP/UDP 套接字，并由 `poll`/`ppoll`/`epoll_wait` 报告宿主就绪状态。阻塞模式需要
+  宿主非阻塞 TCP/UDP 套接字，并由 `poll`/`ppoll`/`pselect6`/`epoll_wait` 报告宿主就绪状态。阻塞模式需要
   `native_threads` 调度器：等待期间挂起客体线程，按真实宿主时间等待并把经过时间计入客体时钟；
   单次 I/O 缓冲区和 iovec 总量上限均为 16 MiB，iovec 数量上限 1024。设置了
   `SO_RCVTIMEO`/`SO_SNDTIMEO` 时，超时后返回 `-EAGAIN`（连接超时返回 `-EINPROGRESS`）。

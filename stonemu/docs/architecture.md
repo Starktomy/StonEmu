@@ -158,6 +158,15 @@ VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进�
 `prctl` 仅建模显式选项：`PR_SET_NAME`/`PR_GET_NAME`、`PR_GET_DUMPABLE`、
 `PR_SET_DUMPABLE`、`PR_SET_NO_NEW_PRIVS`、`PR_GET_NO_NEW_PRIVS` 和 Android 匿名 VMA
 命名 `PR_SET_VMA(0x53564d41)`（记录 `prctl-vma-name`）；其他选项停止。
+异步信号支持 `kill`/`tkill`/`tgkill`、`rt_sigaction`、`rt_sigprocmask`、`rt_sigpending`、
+`rt_sigtimedwait`、`sigaltstack` 以及 ARM64 内核 ABI 的 `rt_sigframe`/`ucontext`/`siginfo`
+和 `rt_sigreturn`。投递时保存通用寄存器、PSTATE、信号掩码、备用栈和 FPSIMD 上下文，并支持
+`SA_SIGINFO`、`SA_ONSTACK`、`SA_NODEFER`、`SA_RESETHAND`；阻塞中的 sleep/futex/select/poll/
+epoll/套接字等待会被可投递信号中断为 `-EINTR`。信号在系统调用或调度边界协作投递，不模拟
+同步 CPU 故障信号；`SA_RESTART` 重启语义、`rt_sigsuspend`、`rt_sigqueueinfo` 的发送者凭据和
+实时信号 `sigval` 仍停止或未建模。
+通用内核补充实现了 `memfd_create`（含 `F_ADD_SEALS`/`F_GET_SEALS` 基本密封检查与 mmap 文件
+回写）、`statx`、`pwrite64`、`pselect6`、`close_range` 和 `clock_getres`。
 网络访问、DNS、反向解析和未建模信号默认失败。对已允许的套接字，`offline_network: true` 让带目标
 地址的 `sendto` 返回 `-ENETUNREACH` 并记录替代。平台支持到内存日志服务的本地数据报。
 显式设置 `host_network: true` 后，允许的 IPv4/IPv6 套接字使用宿主非阻塞 TCP/UDP，阻塞调用

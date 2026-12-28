@@ -12,6 +12,7 @@ mod mapping;
 mod memory;
 mod process;
 mod scheduler;
+mod signal;
 mod syscall;
 mod transport;
 mod vfs;
@@ -27,6 +28,7 @@ fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(wait::wait_binder, m)?)?;
     m.add_function(wrap_pyfunction!(transport::retry_io_wait, m)?)?;
     m.add_function(wrap_pyfunction!(io::retry_poll_wait, m)?)?;
+    m.add_function(wrap_pyfunction!(io::retry_select_wait, m)?)?;
     io::register(m)?;
     binder::register(m)?;
     memory::register(m)?;

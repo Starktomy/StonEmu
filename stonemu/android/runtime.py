@@ -236,6 +236,8 @@ class Android(SyscallHandler):
         self.sigactions = {}
         self.sigmask = 0
         self.altstack = bytes(24)
+        self.signal_restorer = 0
+        self._next_memfd_inode = 0x100000
         self.thread_name = b""
         self._active_tid = self.pid
         self._next_tid = self.pid

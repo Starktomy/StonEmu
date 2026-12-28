@@ -323,7 +323,13 @@ pub fn truncate(vfs: &Bound<'_, PyAny>, record: &Bound<'_, PyAny>, length: u64) 
     if length > MAX_FILE_SIZE {
         return Ok(-27);
     }
-    resize(vfs, &record.get_item("file")?, length as usize)?;
+    let file = record.get_item("file")?;
+    let seals: u32 = file.call_method1("get", ("seals", 0))?.extract()?;
+    let old = file.get_item("content")?.len()? as u64;
+    if seals & 2 != 0 && length < old || seals & 4 != 0 && length > old {
+        return Ok(-1);
+    }
+    resize(vfs, &file, length as usize)?;
     Ok(0)
 }
 
@@ -334,6 +340,10 @@ pub(crate) fn write_file(
     data: &Bound<'_, PyBytes>,
 ) -> PyResult<i64> {
     let file = record.get_item("file")?;
+    let seals: u32 = file.call_method1("get", ("seals", 0))?.extract()?;
+    if seals & (8 | 16) != 0 {
+        return Ok(-1);
+    }
     let len = file.get_item("content")?.len()?;
     let start = if record.get_item("flags")?.extract::<u64>()? & 0x400 != 0 {
         len

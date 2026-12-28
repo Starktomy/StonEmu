@@ -1,5 +1,5 @@
 //! Scheduling at guest syscall boundaries. Never park the host on virtual time.
-use crate::syscall::{contains, ExecutionError, Unsupported};
+use crate::syscall::{contains, ExecutionError};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
@@ -227,49 +227,65 @@ pub fn signal(s: &Obj, a: &Obj, n: u64, [x, y, z, _, _, _]: [u64; 6]) -> PyResul
             }
         }
     }
-    let wait = task.getattr("wait")?;
     let code = if n == 129 { 0 } else { -6 };
+    let wait = task.getattr("wait")?;
     if accepts(&wait, bit)? {
         let value = signal_info(s, wait.get_item("info")?.extract()?, signal as u32, code)?;
         resume(s, &task, value)?;
         return Ok(0);
     }
-    let mask = if task.is(&s.getattr("current")?) {
-        a
-    } else {
-        &task
-    }
-    .getattr("sigmask")?
-    .extract::<u64>()?;
-    if mask & bit != 0 {
-        let pending = task.getattr("signals")?;
-        if signal < 32
-            && pending
-                .extract::<Vec<(u64, i32)>>()?
-                .iter()
-                .any(|(sig, _)| *sig == signal)
-        {
-            return Ok(0);
+    if n == 129 {
+        let current = task.clone();
+        let mut selected = None;
+        let mut fallback = None;
+        for candidate in tasks.call_method0("values")?.try_iter()? {
+            let candidate = candidate?;
+            if fallback.is_none() {
+                fallback = Some(candidate.clone());
+            }
+            let mask = if candidate.is(&s.getattr("current")?) {
+                a.getattr("sigmask")?.extract::<u64>()?
+            } else {
+                candidate.getattr("sigmask")?.extract::<u64>()?
+            };
+            if signal == 9 || signal == 19 || mask & bit == 0 {
+                selected = Some(candidate);
+                break;
+            }
         }
-        if pending.len()? >= 256 {
-            return Ok(-11);
-        }
-        pending.call_method1("append", ((signal, code),))?;
-        return Ok(0);
+        task = selected.or(fallback).unwrap_or(current);
     }
     let action = a.getattr("sigactions")?.call_method1("get", (signal,))?;
     let handler = if action.is_none() {
         0
     } else {
-        let data = action.extract::<[u8; 32]>()?;
-        u64::from_le_bytes(data[..8].try_into().unwrap())
+        let data = action.extract::<Vec<u8>>()?;
+        if data.len() < 8 {
+            0
+        } else {
+            u64::from_le_bytes(data[..8].try_into().unwrap())
+        }
     };
-    if handler == 1 || handler == 0 && matches!(signal, 17 | 23 | 28) {
+    if handler == 1 && signal != 9 && signal != 19 {
         return Ok(0);
     }
-    Err(Unsupported::new_err(format!(
-        "asynchronous guest signal delivery: signal {signal} to thread {tid}"
-    )))
+    let queued = crate::signal::queue_pending(s, a, &task, signal as u32, code)?;
+    if queued < 0 {
+        return Ok(queued);
+    }
+    let current = s.getattr("current")?;
+    if !task.is(&current) {
+        let mask = if task.is(&current) {
+            a.getattr("sigmask")?.extract::<u64>()?
+        } else {
+            task.getattr("sigmask")?.extract::<u64>()?
+        };
+        let deliverable = signal == 9 || signal == 19 || mask & bit == 0;
+        if deliverable {
+            crate::signal::interruptible_wake(s, &task)?;
+        }
+    }
+    Ok(0)
 }
 
 fn clocks(s: &Obj) -> PyResult<[u128; 3]> {

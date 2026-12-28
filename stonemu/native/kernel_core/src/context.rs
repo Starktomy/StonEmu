@@ -131,6 +131,12 @@ pub fn run_tasks(
     let quantum = s.getattr("quantum")?.extract::<u64>()?;
     loop {
         runtime.activate(&task)?;
+        crate::signal::deliver_pending(
+            &runtime.scheduler,
+            &runtime.android,
+            &runtime.machine,
+            &task,
+        )?;
         s.setattr("action", py.None())?;
         let time = timeout - began.elapsed().as_secs_f64();
         if time <= 0.0 || remaining == 0 {
@@ -164,11 +170,17 @@ pub fn run_tasks(
         }
         runtime.capture(&task)?;
         let action = s.getattr("action")?;
+        let mut blocked = action.eq("block")?;
+        if action.eq("sigreturn")? {
+            crate::signal::apply_sigreturn(&runtime.machine, &task)?;
+            s.setattr("action", py.None())?;
+            blocked = false;
+        }
         if action.eq("exit")? {
             s.call_method1("_reap", (&task,))?;
         } else {
             task.setattr("context", backend.call_method0("context_save")?)?;
-            if !action.eq("block")? {
+            if !blocked {
                 runtime
                     .ready
                     .call_method1("append", (task.getattr("tid")?,))?;

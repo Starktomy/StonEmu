@@ -739,18 +739,223 @@ pub fn retry_poll_wait(s: &Obj, task: &Obj) -> PyResult<Option<i64>> {
     Ok(Some(ready as i64))
 }
 
-pub fn poll_syscall(
+fn select_bits(bytes: &[u8], fd: u32) -> bool {
+    bytes
+        .get((fd / 8) as usize)
+        .is_some_and(|byte| byte & (1 << (fd % 8)) != 0)
+}
+fn select_set(bytes: &mut [u8], fd: u32) {
+    bytes[(fd / 8) as usize] |= 1 << (fd % 8);
+}
+fn select_evaluate(
     a: &Obj,
+    nfds: u32,
+    rbits: &[u8],
+    wbits: &[u8],
+    ebits: &[u8],
+) -> PyResult<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let len = rbits.len();
+    let mut out_r = vec![0u8; len];
+    let mut out_w = vec![0u8; len];
+    let mut out_e = vec![0u8; len];
+    let fds = a.getattr("fds")?;
+    let mut count = 0i64;
+    for fd in 0..nfds {
+        let want_r = select_bits(rbits, fd);
+        let want_w = select_bits(wbits, fd);
+        let want_e = select_bits(ebits, fd);
+        if !want_r && !want_w && !want_e {
+            continue;
+        }
+        let row = fds.call_method1("get", (fd as u64,))?;
+        if row.is_none() || row.call_method1("get", ("flags", 0))?.extract::<u64>()? & 0x200000 != 0
+        {
+            return Ok((-9, vec![0; len], vec![0; len], vec![0; len]));
+        }
+        let bits = poll_bits_for_row(a, &row)?;
+        if want_r && bits & (1 | 8 | 16) != 0 {
+            select_set(&mut out_r, fd);
+            count += 1;
+        }
+        if want_w && bits & (4 | 8 | 16) != 0 {
+            select_set(&mut out_w, fd);
+            count += 1;
+        }
+        if want_e && bits & 8 != 0 {
+            select_set(&mut out_e, fd);
+            count += 1;
+        }
+    }
+    Ok((count, out_r, out_w, out_e))
+}
+fn read_select_set(m: &Obj, ptr: u64, len: usize) -> PyResult<Result<Vec<u8>, i64>> {
+    if ptr == 0 || len == 0 {
+        return Ok(Ok(vec![0; len]));
+    }
+    if !contains(m, ptr, len as u64, 3)? {
+        return Ok(Err(-14));
+    }
+    Ok(Ok(m
+        .call_method1("read", (ptr, len as u64))?
+        .extract::<Vec<u8>>()?))
+}
+fn write_select_set(m: &Obj, ptr: u64, bytes: &[u8]) -> PyResult<i64> {
+    if ptr == 0 || bytes.is_empty() {
+        return Ok(0);
+    }
+    if !contains(m, ptr, bytes.len() as u64, 2)? {
+        return Ok(-14);
+    }
+    m.call_method1("write", (ptr, PyBytes::new(m.py(), bytes)))?;
+    Ok(0)
+}
+fn write_select_outputs(
     m: &Obj,
-    n: u64,
-    [fd, x, y, z, mask, _]: [u64; 6],
-    explicit: bool,
+    rp: u64,
+    rb: &[u8],
+    wp: u64,
+    wb: &[u8],
+    ep: u64,
+    eb: &[u8],
 ) -> PyResult<i64> {
+    for (ptr, bytes) in [(rp, rb), (wp, wb), (ep, eb)] {
+        let result = write_select_set(m, ptr, bytes)?;
+        if result != 0 {
+            return Ok(result);
+        }
+    }
+    Ok(0)
+}
+fn pselect6_syscall(a: &Obj, m: &Obj, args: [u64; 6], explicit: bool) -> PyResult<i64> {
+    let [nfds_raw, rp, wp, ep, timeout_ptr, sig_arg] = args;
+    if nfds_raw > 16384 {
+        return Ok(-22);
+    }
+    if sig_arg != 0 {
+        return Err(Unsupported::new_err(
+            "pselect6 with a temporary signal mask is not modeled",
+        ));
+    }
+    let nfds = nfds_raw as u32;
+    let len = ((nfds_raw as usize + 63) / 64) * 8;
+    let rbits = match read_select_set(m, rp, len)? {
+        Ok(value) => value,
+        Err(code) => return Ok(code),
+    };
+    let wbits = match read_select_set(m, wp, len)? {
+        Ok(value) => value,
+        Err(code) => return Ok(code),
+    };
+    let ebits = match read_select_set(m, ep, len)? {
+        Ok(value) => value,
+        Err(code) => return Ok(code),
+    };
+    let timeout_ns: Option<u64> = if timeout_ptr != 0 {
+        let duration = wait::timespec(m, timeout_ptr)?;
+        if duration < 0 {
+            return Ok(duration as i64);
+        }
+        if duration > u64::MAX as i128 {
+            return Ok(-22);
+        }
+        Some(duration as u64)
+    } else {
+        None
+    };
+    let (count, out_r, out_w, out_e) = select_evaluate(a, nfds, &rbits, &wbits, &ebits)?;
+    if count < 0 {
+        return Ok(count);
+    }
+    if count > 0 || timeout_ns == Some(0) {
+        let failed = write_select_outputs(m, rp, &out_r, wp, &out_w, ep, &out_e)?;
+        if failed != 0 {
+            return Ok(failed);
+        }
+        return Ok(count);
+    }
+    let failed = write_select_outputs(m, rp, &out_r, wp, &out_w, ep, &out_e)?;
+    if failed != 0 {
+        return Ok(failed);
+    }
+    let scheduler = a.getattr("scheduler")?;
+    if scheduler.is_none() {
+        return Err(Unsupported::new_err(
+            "blocking select requires a native task scheduler",
+        ));
+    }
+    let fds = a.getattr("fds")?;
+    let mut host_backed = false;
+    for fd in 0..nfds {
+        if select_bits(&rbits, fd) || select_bits(&wbits, fd) || select_bits(&ebits, fd) {
+            let row = fds.call_method1("get", (fd as u64,))?;
+            if !row.is_none() && !row.call_method1("get", ("host",))?.is_none() {
+                host_backed = true;
+                break;
+            }
+        }
+    }
+    let py = m.py();
+    let state = PyDict::new(py);
+    state.set_item("nfds", nfds)?;
+    state.set_item("rb", PyBytes::new(py, &rbits))?;
+    state.set_item("wb", PyBytes::new(py, &wbits))?;
+    state.set_item("eb", PyBytes::new(py, &ebits))?;
+    state.set_item("rp", rp)?;
+    state.set_item("wp", wp)?;
+    state.set_item("ep", ep)?;
+    let deadline = if host_backed {
+        state.set_item("host_backed", true)?;
+        state.set_item("timeout_ns", timeout_ns)?;
+        state.set_item("timeout_result", 0)?;
+        None
+    } else if let Some(ns) = timeout_ns {
+        Some(wait::now(&scheduler, 1)?.saturating_add(ns as u128))
+    } else {
+        None
+    };
+    wait::block(&scheduler, "select", &state, 1, deadline, explicit)?;
+    Ok(0)
+}
+
+#[pyfunction]
+pub fn retry_select_wait(s: &Obj, task: &Obj) -> PyResult<Option<i64>> {
+    let wait = task.getattr("wait")?;
+    if wait.is_none() || !wait.get_item("kind")?.eq("select")? {
+        return Ok(None);
+    }
+    let a = s.getattr("android")?;
+    let m = s.getattr("machine")?;
+    let nfds: u32 = wait.get_item("nfds")?.extract()?;
+    let rbits = wait.get_item("rb")?.extract::<Vec<u8>>()?;
+    let wbits = wait.get_item("wb")?.extract::<Vec<u8>>()?;
+    let ebits = wait.get_item("eb")?.extract::<Vec<u8>>()?;
+    let rp: u64 = wait.get_item("rp")?.extract()?;
+    let wp: u64 = wait.get_item("wp")?.extract()?;
+    let ep: u64 = wait.get_item("ep")?.extract()?;
+    let (count, out_r, out_w, out_e) = select_evaluate(&a, nfds, &rbits, &wbits, &ebits)?;
+    if count < 0 {
+        return Ok(Some(count));
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let failed = write_select_outputs(&m, rp, &out_r, wp, &out_w, ep, &out_e)?;
+    if failed != 0 {
+        return Ok(Some(failed));
+    }
+    Ok(Some(count))
+}
+
+pub fn poll_syscall(a: &Obj, m: &Obj, n: u64, args: [u64; 6], explicit: bool) -> PyResult<i64> {
+    let [fd, x, y, z, mask, _] = args;
     let py = a.py();
     let fds = a.getattr("fds")?;
     let invalid = |file: &Obj| -> PyResult<bool> {
         Ok(file.is_none() || file.get_item("flags")?.extract::<u64>()? & 0x200000 != 0)
     };
+    if n == 72 {
+        return pselect6_syscall(a, m, args, explicit);
+    }
     if n == 73 {
         return ppoll_syscall(a, m, fd, x, y, z, mask, explicit);
     }

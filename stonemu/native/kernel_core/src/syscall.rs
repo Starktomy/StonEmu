@@ -61,6 +61,15 @@ impl Kernel {
         )?;
         m.call_method("substitute", ("syscall",), Some(&meta))?;
         let result = dispatch(android, m, number, args, explicit)?;
+        if matches!(number, 129 | 130 | 131 | 132 | 134 | 135 | 138) {
+            let scheduler = android.getattr("scheduler")?;
+            if !scheduler.is_none()
+                && scheduler.getattr("action")?.is_none()
+                && crate::signal::has_deliverable(&scheduler, android, m)?
+            {
+                m.getattr("backend")?.call_method0("emu_stop")?;
+            }
+        }
         if explicit && result < 0 {
             return android.call_method1("error", (-result,))?.extract();
         }
@@ -103,7 +112,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             m.call_method1("write", (x, PyBytes::new(py, b"/\0")))?;
             Ok(2)
         }
-        19..=22 | 73 => crate::io::poll_syscall(a, m, n, args, explicit),
+        19..=22 | 72 | 73 => crate::io::poll_syscall(a, m, n, args, explicit),
         23 => file_io::duplicate(a, m, x, 10, false, false),
         24 => {
             if !fds.contains(x)? {
@@ -164,6 +173,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         64 => file_io::write(a, m, x, y, z),
         65 => crate::transport::readv(a, m, x, y, z),
         66 => crate::process::writev(a, m, x, y, z),
+        68 => file_io::pwrite(a, m, x, y, z, w),
         67 => {
             if !fds.contains(x)? {
                 return Ok(-9);
@@ -238,6 +248,20 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             wait::sleep(&scheduler, m, req, explicit)
         }
         113 => libc(a, a.call_method1("_clock", (x, y))?),
+        114 | 406 => {
+            if x > 15 {
+                return Ok(-22);
+            }
+            if y != 0 {
+                if !contains(m, y, 16, 2)? {
+                    return Ok(-14);
+                }
+                let mut resolution = [0u8; 16];
+                resolution[8] = 1;
+                m.call_method1("write", (y, PyBytes::new(py, &resolution)))?;
+            }
+            Ok(0)
+        }
         118..=121 | 123 | 140 | 141 => scheduling(a, m, n, x, y, z),
         124 if scheduled => crate::context::finish_turn(&scheduler, m, None),
         124 if a
@@ -268,6 +292,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             Ok(0)
         }
         137 if scheduled => wait::wait_signal(&scheduler, m, args, explicit),
+        139 if scheduled => crate::signal::sigreturn(&scheduler, a, m),
         160 => crate::process::uname(a, m, x),
         163 | 164 => {
             let limits = a.getattr("rlimits")?;
@@ -322,6 +347,9 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         }
         270 | 271 => crate::process::process_vm(a, m, n, args),
         278 => crate::process::random(a, m, x, y, z),
+        279 => file_io::memfd_create(a, m, x, y),
+        291 => file_io::statx(a, m, x, y, z, w, args[4]),
+        436 => file_io::close_range(a, m, x, y, z),
         _ if a.getattr("mode")?.eq("compat")? => {
             let opts = PyDict::new(py);
             opts.set_item("number", n)?;
@@ -373,6 +401,28 @@ fn fcntl(a: &Object, m: &Object, fds: &Object, fd: u64, op: u64, arg: u64) -> Re
                 "fcntl-lock",
                 &[("fd", fd), ("command", op), ("result", 0)],
             )?;
+            Ok(0)
+        }
+        1033 | 1034 => {
+            let object = file.get_item("file")?;
+            if !object.call_method1("get", ("memfd", false))?.is_truthy()? {
+                return Ok(-22);
+            }
+            let seals: u32 = object.call_method1("get", ("seals", 0))?.extract()?;
+            if op == 1034 {
+                return Ok(seals as i64);
+            }
+            if arg & !0x1f != 0 {
+                return Ok(-22);
+            }
+            if !object
+                .call_method1("get", ("allow_seals", false))?
+                .is_truthy()?
+                || seals & 1 != 0
+            {
+                return Ok(-1);
+            }
+            object.set_item("seals", seals | arg as u32)?;
             Ok(0)
         }
         _ => Err(Unsupported::new_err(format!(
@@ -563,7 +613,7 @@ fn scheduling(a: &Object, m: &Object, n: u64, x: u64, y: u64, z: u64) -> ResultC
 fn signals(a: &Object, m: &Object, n: u64, x: u64, y: u64, z: u64, w: u64) -> ResultCode {
     let py = m.py();
     let meta = PyDict::new(py);
-    meta.set_item("delivery", "not modeled")?;
+    meta.set_item("delivery", "modeled")?;
     let name = match n {
         132 => {
             let current = if x != 0 {

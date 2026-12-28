@@ -351,6 +351,32 @@ class HostNetworkTests(unittest.TestCase):
         self.assertGreater(a.clocks[1] - start, 0)
         self.assertLess(a.clocks[1] - start, 900_000_000)
 
+        # pselect6 on a host socket waits in the scheduler and reports the bit.
+        fdsize = ((fd // 64) + 2) * 8
+        select_set = m.alloc(bytes(fdsize))
+        m.write(select_set + (fd // 64) * 8, struct.pack("<Q", 1 << (fd % 64)))
+        select_timeout = m.alloc(struct.pack("<qq", 1, 0))
+
+        def send_later3():
+            time.sleep(0.04)
+            conn.sendall(b"select-ready")
+
+        thread = threading.Thread(target=send_later3)
+        thread.start()
+        start = a.clocks[1]
+        self.assertEqual(raw(72, fd + 1, select_set, 0, 0, select_timeout, 0), 1)
+        self.assertEqual(struct.unpack_from("<Q", m.read(select_set + (fd // 64) * 8, 8))[0],
+                         1 << (fd % 64))
+        self.assertGreater(a.clocks[1] - start, 0)
+        thread.join(2)
+        self.assertEqual(raw(207, fd, buf, 64, 0, 0, 0), 12)
+        self.assertEqual(m.read(buf, 12), b"select-ready")
+        m.write(select_set, bytes(fdsize))
+        m.write(select_set + (fd // 64) * 8, struct.pack("<Q", 1 << (fd % 64)))
+        short_select = m.alloc(struct.pack("<qq", 0, 80_000_000))
+        self.assertEqual(raw(72, fd + 1, select_set, 0, 0, short_select, 0), 0)
+        self.assertEqual(struct.unpack_from("<Q", m.read(select_set + (fd // 64) * 8, 8))[0], 0)
+
         # SO_RCVTIMEO on a blocking UDP socket returns EAGAIN after real timeout.
         udp = raw(198, 2, 2, 0)
         self.assertEqual(raw(200, udp, m.alloc(sockaddr4("127.0.0.1", 0)), 16), 0)

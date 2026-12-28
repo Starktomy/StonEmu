@@ -282,6 +282,343 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     Ok(result)
 }
 
+#[pyfunction]
+pub fn pwrite(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64, offset: u64) -> PyResult<i64> {
+    if size > MAX {
+        return Err(ExecutionError::new_err("VFS write budget"));
+    }
+    let row = a.getattr("fds")?.call_method1("get", (fd,))?;
+    if row.is_none() {
+        return fail(a, 9);
+    }
+    let flags = row.call_method1("get", ("flags", 0))?.extract::<u64>()?;
+    if flags & O_PATH != 0 {
+        return fail(a, 9);
+    }
+    if row.contains("binder")?
+        || row.contains("epoll")?
+        || row.contains("pipe")?
+        || row.contains("eventfd")?
+        || row.contains("host")?
+        || row.contains("dns_proxy")?
+        || row.call_method1("get", ("socket", false))?.is_truthy()?
+    {
+        return fail(a, 29);
+    }
+    if row.call_method1("get", ("directory", false))?.is_truthy()? {
+        return fail(a, 21);
+    }
+    let file = row.get_item("file")?;
+    if file.call_method1("get", ("device",))?.is_truthy()? {
+        return fail(a, 29);
+    }
+    if flags & 3 == 0 {
+        return fail(a, 9);
+    }
+    if offset > i64::MAX as u64 {
+        return fail(a, 22);
+    }
+    if !check(m, ptr, size, 1)? {
+        return fail(a, 14);
+    }
+    if size == 0 {
+        return Ok(0);
+    }
+    let data = m.call_method1("read", (ptr, size))?.extract::<Vec<u8>>()?;
+    let old_position = row.get_item("position")?.extract::<u64>()?;
+    row.set_item("position", offset)?;
+    row.set_item("flags", flags & !0x400)?;
+    let result = vfs::write_file(&a.getattr("vfs")?, &row, &PyBytes::new(m.py(), &data));
+    row.set_item("position", old_position)?;
+    row.set_item("flags", flags)?;
+    result
+}
+
+#[pyfunction]
+pub fn memfd_create(a: &Obj, m: &Obj, name_ptr: u64, flags: u64) -> PyResult<i64> {
+    if flags & !3 != 0 {
+        return Ok(-22);
+    }
+    if !check(m, name_ptr, 1, 1)? {
+        return Ok(-14);
+    }
+    let raw = m
+        .call_method1("strn", (name_ptr, 4096))?
+        .extract::<Vec<u8>>()?;
+    if raw.len() >= 4096 || raw.len() > 249 {
+        return Ok(-22);
+    }
+    let name = String::from_utf8_lossy(&raw).into_owned();
+    let py = m.py();
+    let inode: u64 = a.getattr("_next_memfd_inode")?.extract()?;
+    a.setattr("_next_memfd_inode", inode + 1)?;
+    let file = PyDict::new(py);
+    file.set_item(
+        "content",
+        py.import("builtins")?.getattr("bytearray")?.call0()?,
+    )?;
+    file.set_item(
+        "mtime",
+        a.getattr("now")?.extract::<u128>()? / 1_000_000_000,
+    )?;
+    file.set_item("mode", 0o100777u32)?;
+    file.set_item("inode", inode)?;
+    let uid: u64 = a.getattr("uid")?.extract()?;
+    file.set_item("uid", uid)?;
+    file.set_item("gid", uid)?;
+    file.set_item("rdev", 0u64)?;
+    file.set_item("memfd", true)?;
+    file.set_item("seals", 0u32)?;
+    file.set_item("allow_seals", flags & 2 != 0)?;
+    let path = format!("/memfd:{name} (deleted)");
+    let fd: i64 = a
+        .call_method1("_store_open_file", (path, file, 2u64))?
+        .extract()?;
+    if flags & 1 != 0 {
+        a.getattr("fds")?
+            .call_method1("set_flags", (fd as u64, 1u8))?;
+    }
+    let fields = PyDict::new(py);
+    fields.set_item("fd", fd)?;
+    fields.set_item("name", name)?;
+    fields.set_item("flags", flags)?;
+    fields.set_item("seals_allowed", flags & 2 != 0)?;
+    m.call_method("substitute", ("memfd-create",), Some(&fields))?;
+    Ok(fd)
+}
+
+fn statx_encode(meta: &StatMeta) -> [u8; 256] {
+    let mut data = [0u8; 256];
+    data[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    data[16..20].copy_from_slice(&meta.nlink.to_le_bytes());
+    data[20..24].copy_from_slice(&meta.uid.to_le_bytes());
+    data[24..28].copy_from_slice(&meta.gid.to_le_bytes());
+    data[28..30].copy_from_slice(&(meta.mode as u16).to_le_bytes());
+    data[32..40].copy_from_slice(&meta.inode.to_le_bytes());
+    data[40..48].copy_from_slice(&meta.size.to_le_bytes());
+    data[48..56].copy_from_slice(&meta.size.saturating_add(511).div_euclid(512).to_le_bytes());
+    for offset in [64usize, 96, 112] {
+        data[offset..offset + 8].copy_from_slice(&meta.mtime.to_le_bytes());
+    }
+    let major = ((meta.rdev >> 8) & 0xfff) as u32;
+    let minor = ((meta.rdev & 0xff) | ((meta.rdev >> 12) & 0xfff00)) as u32;
+    data[128..132].copy_from_slice(&major.to_le_bytes());
+    data[132..136].copy_from_slice(&minor.to_le_bytes());
+    data[144..152].copy_from_slice(&1u64.to_le_bytes());
+    data
+}
+
+struct StatMeta {
+    inode: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    rdev: u64,
+    size: u64,
+    mtime: i64,
+}
+
+fn file_stat_meta(file: &Obj, fallback_inode: u64, fallback_uid: u64) -> PyResult<StatMeta> {
+    let inode = file
+        .call_method1("get", ("inode", fallback_inode))?
+        .extract::<u64>()?;
+    let mode = file.call_method1("get", ("mode", 0))?.extract::<u32>()?;
+    let uid = file
+        .call_method1("get", ("uid", fallback_uid))?
+        .extract::<u64>()? as u32;
+    let gid = file
+        .call_method1("get", ("gid", fallback_uid))?
+        .extract::<u64>()? as u32;
+    let rdev = file.call_method1("get", ("rdev", 0))?.extract::<u64>()?;
+    let size = file.get_item("content")?.len()? as u64;
+    let mtime = file.call_method1("get", ("mtime", 0))?.extract::<i64>()?;
+    Ok(StatMeta {
+        inode,
+        mode,
+        uid,
+        gid,
+        nlink: 1,
+        rdev,
+        size,
+        mtime,
+    })
+}
+
+#[pyfunction]
+pub fn statx(
+    a: &Obj,
+    m: &Obj,
+    dirfd: u64,
+    path_ptr: u64,
+    flags: u64,
+    _request_mask: u64,
+    out_ptr: u64,
+) -> PyResult<i64> {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const ALLOWED: u64 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x4000;
+    if flags & !ALLOWED != 0 {
+        return Ok(-22);
+    }
+    let py = m.py();
+    let dirfd_signed = dirfd as i32;
+    let raw = match m.call_method1("strn", (path_ptr, 4096)) {
+        Err(_) => return Ok(-14),
+        Ok(value) => value.extract::<Vec<u8>>()?,
+    };
+    if raw.len() >= 4096 {
+        return Ok(-36);
+    }
+    let meta: StatMeta;
+    if raw.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Ok(-2);
+        }
+        if dirfd_signed < 0 {
+            return Ok(-9);
+        }
+        let row = a.getattr("fds")?.call_method1("get", (dirfd as u32,))?;
+        if row.is_none() {
+            return Ok(-9);
+        }
+        if row.call_method1("get", ("flags", 0))?.extract::<u64>()? & O_PATH != 0
+            && !row.contains("file")?
+        {
+            return Ok(-9);
+        }
+        meta = file_stat_meta(&row.get_item("file")?, 0, a.getattr("uid")?.extract()?)?;
+    } else {
+        let text = match String::from_utf8(raw) {
+            Ok(value) => value,
+            Err(_) => return Ok(-14),
+        };
+        let normalized: String;
+        if text.starts_with('/') {
+            normalized = match a.call_method1("_vfs_path", (m, path_ptr)) {
+                Err(error) if error.is_instance_of::<ExecutionError>(py) => return Ok(-14),
+                Err(error) => return Err(error),
+                Ok(value) => value.extract()?,
+            };
+        } else {
+            let base = if dirfd_signed == -100 {
+                "/".to_owned()
+            } else if dirfd_signed < 0 {
+                return Ok(-9);
+            } else {
+                let row = a.getattr("fds")?.call_method1("get", (dirfd as u32,))?;
+                if row.is_none() {
+                    return Ok(-9);
+                }
+                if !row.call_method1("get", ("directory", false))?.is_truthy()? {
+                    let mode = row
+                        .get_item("file")?
+                        .call_method1("get", ("mode", 0))?
+                        .extract::<u32>()?;
+                    if mode & 0o170000 != 0o040000 {
+                        return Ok(-20);
+                    }
+                }
+                row.get_item("path")?.extract::<String>()?
+            };
+            let joined = format!("{}/{}", base.trim_end_matches('/'), text);
+            normalized = py
+                .import("posixpath")?
+                .call_method1("normpath", (joined,))?
+                .extract()?;
+            if !normalized.starts_with('/') {
+                return Ok(-14);
+            }
+        }
+        let vfs = a.getattr("vfs")?;
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            let target = vfs.call_method1("readlink", (&normalized,))?;
+            if !target.is_none() {
+                let target = target.extract::<String>()?;
+                meta = StatMeta {
+                    inode: a
+                        .getattr("inodes")?
+                        .call_method1("get", (&normalized, 0))?
+                        .extract()?,
+                    mode: 0o120777,
+                    uid: a.getattr("uid")?.extract::<u32>()?,
+                    gid: a.getattr("uid")?.extract::<u32>()?,
+                    nlink: 1,
+                    rdev: 0,
+                    size: target.len() as u64,
+                    mtime: (a.getattr("now")?.extract::<u64>()? / 1_000_000_000) as i64,
+                };
+                let data = statx_encode(&meta);
+                if !check(m, out_ptr, 256, 2)? {
+                    return Ok(-14);
+                }
+                m.call_method1("write", (out_ptr, PyBytes::new(py, &data)))?;
+                return Ok(0);
+            }
+        }
+        if a.getattr("directories")?.contains(&normalized)? {
+            meta = StatMeta {
+                inode: a
+                    .getattr("inodes")?
+                    .call_method1("get", (&normalized, 0))?
+                    .extract()?,
+                mode: 0o040755,
+                uid: a.getattr("uid")?.extract::<u32>()?,
+                gid: a.getattr("uid")?.extract::<u32>()?,
+                nlink: 2,
+                rdev: 0,
+                size: 0,
+                mtime: (a.getattr("now")?.extract::<u64>()? / 1_000_000_000) as i64,
+            };
+        } else {
+            let file = vfs.call_method1("lookup", (&normalized,))?;
+            if file.is_none() {
+                return Ok(-2);
+            }
+            meta = file_stat_meta(
+                &file,
+                a.getattr("inodes")?
+                    .call_method1("get", (&normalized, 0))?
+                    .extract()?,
+                a.getattr("uid")?.extract()?,
+            )?;
+        }
+    }
+    if !check(m, out_ptr, 256, 2)? {
+        return Ok(-14);
+    }
+    let data = statx_encode(&meta);
+    m.call_method1("write", (out_ptr, PyBytes::new(py, &data)))?;
+    let fields = PyDict::new(py);
+    fields.set_item("flags", flags)?;
+    fields.set_item("inode", meta.inode)?;
+    fields.set_item("mode", meta.mode)?;
+    m.call_method("substitute", ("statx",), Some(&fields))?;
+    Ok(0)
+}
+
+#[pyfunction]
+pub fn close_range(a: &Obj, _m: &Obj, first: u64, last: u64, flags: u64) -> PyResult<i64> {
+    if flags & !0x6 != 0 || first > last {
+        return Ok(-22);
+    }
+    let table = a.getattr("fds")?;
+    let keys = table.call_method0("keys")?.extract::<Vec<u64>>()?;
+    for fd in keys {
+        let value = fd as u32;
+        if value < first as u32 || value > last as u32 {
+            continue;
+        }
+        if flags & 4 != 0 {
+            table.call_method1("set_flags", (fd, 1u8))?;
+        } else {
+            close(a, fd)?;
+        }
+    }
+    Ok(0)
+}
+
 const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
 const O_TRUNC: u64 = 0x200;

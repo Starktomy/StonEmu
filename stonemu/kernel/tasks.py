@@ -141,6 +141,10 @@ class TaskScheduler:
                 result = kernel.retry_poll_wait(self, task)
                 if result is not None:
                     kernel.resume(self, task, result)
+            elif kind == "select":
+                result = kernel.retry_select_wait(self, task)
+                if result is not None:
+                    kernel.resume(self, task, result)
 
     def wait_binder(self, process, arg, *, explicit):
         return kernel.wait_binder(self, process, arg, explicit)
@@ -152,7 +156,7 @@ class TaskScheduler:
         kind = wait.get("kind")
         if kind == "socket":
             return True
-        if kind in ("poll", "epoll"):
+        if kind in ("poll", "epoll", "select"):
             return bool(wait.get("host_backed"))
         return False
 
@@ -261,6 +265,27 @@ class TaskScheduler:
                     if events & 4:
                         poll_events |= 4
                     add_host(row.get("host"), poll_events)
+            elif kind == "select" and wait.get("host_backed"):
+                nfds = int(wait.get("nfds", 0))
+                rb = wait.get("rb") or b""
+                wb = wait.get("wb") or b""
+                eb = wait.get("eb") or b""
+                for fd in range(min(nfds, 16384)):
+                    byte = fd // 8
+                    bit = 1 << (fd % 8)
+                    if byte >= len(rb) or not ((rb[byte] | wb[byte] | eb[byte]) & bit):
+                        continue
+                    row = self.android.fds.get(fd)
+                    if not row:
+                        continue
+                    events = 0
+                    if rb[byte] & bit:
+                        events |= 1
+                    if wb[byte] & bit:
+                        events |= 4
+                    if eb[byte] & bit:
+                        events |= 8
+                    add_host(row.get("host"), events)
             elif kind == "epoll" and wait.get("host_backed") and task.poll_file is not None:
                 epoll = task.poll_file.get("epoll")
                 if epoll is not None:
