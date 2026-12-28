@@ -6,6 +6,7 @@ in-process model and never touch the host network stack.
 """
 from __future__ import annotations
 
+import ipaddress
 import select
 import socket
 import struct
@@ -226,6 +227,9 @@ def _format_sockaddr(address, domain: int) -> bytes:
                 + socket.inet_pton(socket.AF_INET, host.split("%")[0]) + bytes(8))
     if domain == AF_INET6:
         host = address[0].split("%")[0]
+        if ":" not in host:
+            # A dual-stack Android socket reports IPv4 peers in mapped form.
+            host = "::ffff:" + host
         port = int(address[1]) & 0xFFFF
         flowinfo = int(address[2]) & 0xFFFFFFFF if len(address) > 2 else 0
         scope_id = int(address[3]) & 0xFFFFFFFF if len(address) > 3 else 0
@@ -234,6 +238,23 @@ def _format_sockaddr(address, domain: int) -> bytes:
                 + socket.inet_pton(socket.AF_INET6, host)
                 + struct.pack("<I", scope_id))
     raise OSError(EAFNOSUPPORT, "unsupported socket address family")
+
+
+def _host_destination(raw: bytes, domain: int):
+    """Translate a guest sockaddr into a host address and host family."""
+    address = _parse_sockaddr(raw, domain)
+    if domain != AF_INET6:
+        return address, AF_INET
+    host = address[0].split("%", 1)[0]
+    try:
+        mapped = ipaddress.IPv6Address(host).ipv4_mapped
+    except ValueError as error:
+        raise OSError(EINVAL, "invalid IPv6 socket address") from error
+    if mapped is not None:
+        # Windows AF_INET6 sockets reject IPv4-mapped destinations; keep the
+        # guest socket dual-stack while connecting a host AF_INET socket.
+        return (str(mapped), address[1]), AF_INET
+    return address, AF_INET6
 
 
 def _map_flags(flags: int, *, recv: bool) -> int:
@@ -338,7 +359,7 @@ class HostSocket:
     """One live host socket shared by duplicate guest descriptors."""
 
     __slots__ = (
-        "_sock", "network", "domain", "socktype", "protocol", "listener",
+        "_sock", "network", "domain", "host_domain", "socktype", "protocol", "listener",
         "connected", "connect_pending", "bound", "pending_error",
         "shutdown_read", "shutdown_write", "rcvtimeout_ns", "sndtimeout_ns",
         "closed",
@@ -349,6 +370,7 @@ class HostSocket:
         self._sock = sock
         self.network = network
         self.domain = domain
+        self.host_domain = AF_INET if sock.family == socket.AF_INET else AF_INET6
         self.socktype = socktype
         self.protocol = protocol
         self.listener = listener
@@ -487,13 +509,37 @@ class HostSocket:
                     bits |= POLLOUT
         return bits
 
+    def _switch_host_family(self, target: int) -> int:
+        if self.host_domain == target:
+            return 0
+        if self.listener or self.connected or self.connect_pending or self.bound:
+            return EAFNOSUPPORT
+        try:
+            host_family = socket.AF_INET if target == AF_INET else socket.AF_INET6
+            host_type = socket.SOCK_STREAM if self.socktype == SOCK_STREAM else socket.SOCK_DGRAM
+            sock = socket.socket(host_family, host_type, self.protocol)
+            sock.setblocking(False)
+        except (OSError, ValueError) as error:
+            return _linux_errno(error) if isinstance(error, OSError) else EAFNOSUPPORT
+        previous, self._sock = self._sock, sock
+        self.host_domain = target
+        if previous is not None:
+            try:
+                previous.close()
+            except OSError:
+                pass
+        return 0
+
     def bind(self, raw: bytes) -> int:
         if self.closed:
             return EBADF
         if self.listener:
             return EINVAL
         try:
-            address = _parse_sockaddr(raw, self.domain)
+            address, target = _host_destination(raw, self.domain)
+            code = self._switch_host_family(target)
+            if code:
+                return code
             self._sock.bind(address)
         except OSError as error:
             return _linux_errno(error)
@@ -548,7 +594,10 @@ class HostSocket:
             return EISCONN
         self.pending_error = 0
         try:
-            address = _parse_sockaddr(raw, self.domain)
+            address, target = _host_destination(raw, self.domain)
+            family_error = self._switch_host_family(target)
+            if family_error:
+                return family_error
             code = self._sock.connect_ex(address)
         except OSError as error:
             return _linux_errno(error)
@@ -577,7 +626,10 @@ class HostSocket:
             return 0, (EPIPE if self.socktype == SOCK_STREAM else EBADF)
         if raw_addr is not None:
             try:
-                address = _parse_sockaddr(raw_addr, self.domain)
+                address, target = _host_destination(raw_addr, self.domain)
+                family_error = self._switch_host_family(target)
+                if family_error:
+                    return 0, family_error
             except OSError as error:
                 return 0, _linux_errno(error)
             except ValueError:
@@ -671,6 +723,9 @@ class HostSocket:
             return None, EINVAL
 
     def _get_option_bytes(self, level: int, option: int):
+        if (self.domain == AF_INET6 and self.host_domain == AF_INET and
+                level == _IPPROTO_IPV6 and option == _IPV6_V6ONLY):
+            return struct.pack("<i", 0), 0
         if level == _SOL_SOCKET:
             if option == _SO_TYPE:
                 return struct.pack("<I", self.socktype), 0
@@ -742,6 +797,9 @@ class HostSocket:
             return 0
         if level == _SOL_SOCKET and option == _SO_BINDTODEVICE:
             return ENOPROTOOPT
+        if (self.domain == AF_INET6 and self.host_domain == AF_INET and
+                level == _IPPROTO_IPV6 and option == _IPV6_V6ONLY):
+            return 0 if len(data) >= 4 else EINVAL
         host_level, host_option = _host_option(level, option)
         if host_level is None or host_option is None:
             return ENOPROTOOPT
