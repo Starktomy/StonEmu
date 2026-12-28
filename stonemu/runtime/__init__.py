@@ -182,7 +182,11 @@ def verify_bundle(path=ANDROID_API33_MANIFEST):
     document = load_manifest(path)
     if "platform" in document or "build_properties" in document or any(
             item["file"].startswith("lib64/") for item in document["libraries"]):
-        _platform(root, document)
+        validation = document
+        if (root / "art" / "manifest.json").is_file():
+            from .platform import _library_bundle
+            validation = _library_bundle(root, document)
+        _platform(root, validation)
         for record in document.get("archived_platforms", []):
             _resource(root, record, record["file"])
         _resource(root, document.get("tzdata"), TZDATA)

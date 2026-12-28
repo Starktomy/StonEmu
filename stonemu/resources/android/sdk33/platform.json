@@ -4,7 +4,11 @@
   "abi": "arm64-v8a",
   "environment": {
     "single_thread": true,
-    "directories": ["/dev", "/proc", "/system/lib64"],
+    "directories": [
+      "/dev",
+      "/proc",
+      "/system/lib64"
+    ],
     "auxv": {
       "6": 4096,
       "16": 0,
@@ -259,6 +263,24 @@
           "rva": "0x49670",
           "expected": "080148b2",
           "replacement": "08010091"
+        }
+      ]
+    },
+    {
+      "soname": "libopenjdk.so",
+      "library_sha256": "af5975be3367a26fd26cafc1519e6220c846353e2cac98a0799094b881baffce",
+      "source": "Android API 33 arm64-v8a libopenjdk.so, JarFile_getMetaInfEntryNames export at rva 0x187fc (ELF dynsym)",
+      "reason": "Headless classpath resource discovery (Kotlin coroutines ServiceLoader) opens jar: URLs; JarFile eager signature verification parses multi-megabyte APK manifests in the Unicorn interpreter. Disable eager JarFile verifier discovery; PackageManager signatures remain parsed from the APK PKCS#7 block.",
+      "replacements": [
+        {
+          "rva": "0x187fc",
+          "expected": "3f2303d5",
+          "replacement": "e0031faa"
+        },
+        {
+          "rva": "0x18800",
+          "expected": "fd7bbca9",
+          "replacement": "c0035fd6"
         }
       ]
     }

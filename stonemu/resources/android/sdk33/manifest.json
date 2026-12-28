@@ -4,8 +4,8 @@
   "abi": "arm64-v8a",
   "platform": {
     "file": "platform.json",
-    "sha256": "12f5bc0c183151d90f47567bc23c4860f9d9ef98b941c10bbb79a6bc5a2ce667",
-    "size": 7789
+    "sha256": "4cbada397a21333833cd20f9a572283a2c95b98feb479deeeaf3e992498053fa",
+    "size": 8661
   },
   "source": "API 33 arm64-v8a workspace artifacts; exact hashes are part of the runtime bundle contract",
   "libraries": [
@@ -213,6 +213,11 @@
       "file": "platform-0b1ae74cc301.json",
       "sha256": "0b1ae74cc301a64e93d9d7477e96210064eae1b08c62c05ffc7f2394f03bcffc",
       "size": 4920
+    },
+    {
+      "file": "platform-12f5bc0c1831.json",
+      "sha256": "12f5bc0c183151d90f47567bc23c4860f9d9ef98b941c10bbb79a6bc5a2ce667",
+      "size": 7789
     }
   ]
 }

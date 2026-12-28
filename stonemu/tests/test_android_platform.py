@@ -122,6 +122,17 @@ class AndroidPlatformTests(unittest.TestCase):
                 self.assertEqual(m.rq(envp + len(pairs) * 8), 0)
                 self.assertEqual(m.call(libc.address("getenv"), [m.alloc(b"MISSING\0")]), 0)
 
+    def test_bionic_get_nprocs_counts_synthetic_cpu_directories(self):
+        self.source.write_bytes(elf_image(needed=["libc.so"])[0])
+        create(self.work, self.source)
+        with timer_period(sys.platform == "win32"):
+            for cpus in (1, 3):
+                m, android, loader = Workspace(self.work).build(environment={"cpus": cpus})
+                loader.initialize("primary")
+                libc = loader.images["libc.so"]
+                self.assertEqual(m.call(libc.address("get_nprocs_conf"), []), cpus)
+                self.assertEqual(m.call(libc.address("get_nprocs"), []), cpus)
+
     def test_bionic_getpriority_converts_kernel_range_and_errno(self):
         self.source.write_bytes(elf_image(needed=["libc.so"])[0])
         create(self.work, self.source)
@@ -349,7 +360,8 @@ class AndroidPlatformTests(unittest.TestCase):
         self.source.write_bytes(elf_image(needed=["libc.so"])[0])
         libc = self.root / "renamed.so"
         shutil.copyfile(library_path("libc.so"), libc)
-        patches = load_json(ANDROID_API33_SDK / "platform.json")["runtime_library_patches"]
+        patches = [row for row in load_json(ANDROID_API33_SDK / "platform.json")["runtime_library_patches"]
+                   if row["soname"] == "libc.so"]
         adapter = self.root / "adapter.json"
         doc = {"schema": 1, "elf_sha256": digest(self.source.read_bytes()), "runtime_library_patches": patches}
         adapter.write_text(json.dumps(doc))
