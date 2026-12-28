@@ -346,6 +346,12 @@ pub fn advance(s: &Obj, ready: &Obj) -> PyResult<Option<String>> {
 }
 
 #[pyfunction]
+pub fn wake_timers(s: &Obj) -> PyResult<()> {
+    let ready = s.getattr("ready")?;
+    wake_due(s, &ready)
+}
+
+#[pyfunction]
 pub fn wake(
     s: &Obj,
     address: u64,

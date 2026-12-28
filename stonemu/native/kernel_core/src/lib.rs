@@ -22,8 +22,11 @@ fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<scheduler::RunQueue>()?;
     m.add_function(wrap_pyfunction!(context::run_tasks, m)?)?;
     m.add_function(wrap_pyfunction!(wait::wake, m)?)?;
+    m.add_function(wrap_pyfunction!(wait::wake_timers, m)?)?;
     m.add_function(wrap_pyfunction!(wait::resume, m)?)?;
     m.add_function(wrap_pyfunction!(wait::wait_binder, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::retry_io_wait, m)?)?;
+    m.add_function(wrap_pyfunction!(io::retry_poll_wait, m)?)?;
     io::register(m)?;
     binder::register(m)?;
     memory::register(m)?;

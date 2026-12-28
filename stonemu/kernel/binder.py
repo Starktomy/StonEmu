@@ -154,7 +154,12 @@ class BinderDomain:
         if any(entry[0] is record for entry in self.file_transfers) or any(
                 fd is record for process in self.processes for fd in process.android.fds.values()):
             return
-        if "pipe" in record or "eventfd" in record:
+        if "host" in record or "dns_proxy" in record:
+            record["poll_closed"] = True
+            target = record.get("host") or record.get("dns_proxy")
+            if target is not None:
+                target.close()
+        elif "pipe" in record or "eventfd" in record:
             record["poll_closed"] = True
             if record.get("duplex"):
                 record["pipe"].read_closed = True

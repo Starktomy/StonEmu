@@ -128,6 +128,11 @@ class Android(SyscallHandler):
         self.offline_network = self.env.get("offline_network", False)
         if type(self.offline_network) is not bool:
             raise ArtifactError("offline_network must be boolean")
+        self.host_network_enabled = self.env.get("host_network", False)
+        if type(self.host_network_enabled) is not bool:
+            raise ArtifactError("host_network must be boolean")
+        if self.host_network_enabled and self.offline_network:
+            raise ArtifactError("offline_network and host_network cannot both be enabled")
         self.data_symbol_models = {}
         self.install_data_symbol_models(self.env.get("data_symbol_models", {}))
         self._data_symbol_addresses = {}
@@ -213,6 +218,11 @@ class Android(SyscallHandler):
         mounts.configure(self.vfs, self.env.get("mounts", {}))
         self.kernel = kernel.Kernel()
         self.fds = kernel.FileTable()
+        self.host_network = None
+        if self.host_network_enabled:
+            from .network import HostNetwork
+
+            self.host_network = HostNetwork(self)
         self.next_fd = 10
         self.errno = machine.thread + 0x300  # bionic pthread_internal_t::errno_value
         self.symbols, self.functions = {}, {}

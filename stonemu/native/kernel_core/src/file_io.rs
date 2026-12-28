@@ -35,6 +35,9 @@ pub fn read(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     if row.contains("binder")? || row.contains("epoll")? {
         return fail(a, 22);
     }
+    if row.contains("host")? || row.contains("dns_proxy")? {
+        return crate::transport::read_row(a, m, fd, &row, ptr, size, false);
+    }
     if row.call_method1("get", ("socket", false))?.is_truthy()? && !row.contains("pipe")? {
         return fail(a, 11);
     }
@@ -188,6 +191,9 @@ pub fn write(a: &Obj, m: &Obj, fd: u64, ptr: u64, size: u64) -> PyResult<i64> {
     }
     if row.contains("binder")? || row.contains("epoll")? {
         return fail(a, 22);
+    }
+    if row.contains("host")? || row.contains("dns_proxy")? {
+        return crate::transport::write_row(a, m, fd, &row, ptr, size, false);
     }
     if row.call_method1("get", ("socket", false))?.is_truthy()? && !row.contains("pipe")? {
         if !row.call_method1("get", ("logd", false))?.is_truthy()? {
@@ -420,7 +426,12 @@ pub fn close(a: &Obj, fd: u64) -> PyResult<i64> {
     if record.contains("binder")? && !aliased {
         record.get_item("binder")?.call_method0("close")?;
     }
-    if (record.contains("pipe")? || record.contains("eventfd")?) && !aliased {
+    if (record.contains("pipe")?
+        || record.contains("eventfd")?
+        || record.contains("host")?
+        || record.contains("dns_proxy")?)
+        && !aliased
+    {
         let domain = a.getattr("binder_domain")?;
         if !domain.is_none() && domain.getattr("shared_files")?.is_truthy()? {
             let lock = domain.call_method0("lock")?;
@@ -431,7 +442,11 @@ pub fn close(a: &Obj, fd: u64) -> PyResult<i64> {
             exit?;
         } else {
             record.set_item("poll_closed", true)?;
-            if record.call_method1("get", ("duplex", false))?.is_truthy()? {
+            if record.contains("host")? {
+                record.get_item("host")?.call_method0("close")?;
+            } else if record.contains("dns_proxy")? {
+                record.get_item("dns_proxy")?.call_method0("close")?;
+            } else if record.call_method1("get", ("duplex", false))?.is_truthy()? {
                 record.get_item("pipe")?.setattr("read_closed", true)?;
                 record
                     .get_item("write_pipe")?

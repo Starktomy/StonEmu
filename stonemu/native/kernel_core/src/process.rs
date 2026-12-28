@@ -194,6 +194,9 @@ pub fn process_vm(
 
 pub fn writev(a: &Obj, m: &Obj, fd: u64, ptr: u64, count: u64) -> PyResult<i64> {
     let py = m.py();
+    if let Some(result) = crate::transport::writev_host(a, m, fd, ptr, count)? {
+        return Ok(result);
+    }
     let row = a
         .getattr("fds")?
         .call_method1("get", (fd, PyDict::new(py)))?;

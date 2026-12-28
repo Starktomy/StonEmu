@@ -103,7 +103,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             m.call_method1("write", (x, PyBytes::new(py, b"/\0")))?;
             Ok(2)
         }
-        19..=22 => crate::io::poll_syscall(a, m, n, args, explicit),
+        19..=22 | 73 => crate::io::poll_syscall(a, m, n, args, explicit),
         23 => file_io::duplicate(a, m, x, 10, false, false),
         24 => {
             if !fds.contains(x)? {
@@ -157,11 +157,12 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         44 => file_io::fstatfs(a, m, x, y),
         46 => vfs::truncate(&a.getattr("vfs")?, &fds.call_method1("get", (x,))?, y),
         57 => file_io::close(a, x),
-        59 | 198 | 199 | 203 | 206..=209 => crate::transport::dispatch(a, m, n, args),
+        59 | 198..=212 | 242 => crate::transport::dispatch(a, m, n, args, explicit),
         61 => file_io::getdents(a, m, x, y, z),
         62 => fds.call_method1("seek", (x, y, z))?.extract(),
         63 => file_io::read(a, m, x, y, z),
         64 => file_io::write(a, m, x, y, z),
+        65 => crate::transport::readv(a, m, x, y, z),
         66 => crate::process::writev(a, m, x, y, z),
         67 => {
             if !fds.contains(x)? {

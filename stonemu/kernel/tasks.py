@@ -1,6 +1,8 @@
 """Deterministic guest threads sharing a Unicorn address space."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+import select
+import struct
 import time
 
 from unicorn import arm64_const as arm64
@@ -110,31 +112,216 @@ class TaskScheduler:
         m.event("task-exit", tid=task.tid)
 
     def _poll_waiters(self):
-        for task in self.tasks.values():
+        for task in list(self.tasks.values()):
             if task.poll_file is not None:
                 wait = task.wait
+                if wait is None:
+                    continue
                 domain = self.android.binder_domain
                 with domain.lock() if domain is not None and domain.shared_files else nullcontext():
                     result = task.poll_file["epoll"].collect(self.machine, wait["output"], wait["count"])
                 if result:
                     kernel.resume(self, task, result)
+                    continue
             if task.binder_wait is not None:
                 process, arg = task.binder_wait
                 result = process.receive(task.tid, arg)
+                if result is not None:
+                    kernel.resume(self, task, result)
+                    continue
+            wait = task.wait
+            if not wait:
+                continue
+            kind = wait.get("kind")
+            if kind == "socket":
+                result = kernel.retry_io_wait(self, task)
+                if result is not None:
+                    kernel.resume(self, task, result)
+            elif kind == "poll":
+                result = kernel.retry_poll_wait(self, task)
                 if result is not None:
                     kernel.resume(self, task, result)
 
     def wait_binder(self, process, arg, *, explicit):
         return kernel.wait_binder(self, process, arg, explicit)
 
-    def _external_wait_pending(self):
+    def _host_backed_task(self, task):
+        wait = task.wait
+        if not wait:
+            return False
+        kind = wait.get("kind")
+        if kind == "socket":
+            return True
+        if kind in ("poll", "epoll"):
+            return bool(wait.get("host_backed"))
+        return False
+
+    def _host_wait_pending(self):
+        return any(self._host_backed_task(task) for task in self.tasks.values())
+
+    def _binder_external_pending(self):
         domain = self.android.binder_domain
         if domain is not None and domain.application_group is not None and self._at_main_poll():
             return domain.application_group.wait_at_idle(self.android.pid)
         return domain is not None and domain.shared and any(
             task.binder_wait or (domain.shared_files and task.poll_file) for task in self.tasks.values())
 
+    def _external_wait_pending(self):
+        return self._binder_external_pending() or self._host_wait_pending()
+
+    def _advance_guest_time(self, elapsed_ns):
+        if elapsed_ns <= 0:
+            return
+        limit = (1 << 63) - 1
+        a = self.android
+        a.now = min(limit, a.now + elapsed_ns)
+        a.vfs.now = a.now
+        for clock in (1, 4, 6, 7):
+            if clock in a.clocks:
+                a.clocks[clock] = min(limit, a.clocks[clock] + elapsed_ns)
+
+    def _init_host_deadlines(self):
+        now = time.monotonic_ns()
+        for task in self.tasks.values():
+            if not self._host_backed_task(task):
+                continue
+            wait = task.wait
+            if "_host_deadline" in wait:
+                continue
+            timeout = wait.get("timeout_ns")
+            wait["_host_deadline"] = None if timeout is None else now + int(timeout)
+
+    def _next_host_timeout_ns(self):
+        now = time.monotonic_ns()
+        result = None
+        for task in self.tasks.values():
+            if not self._host_backed_task(task):
+                continue
+            deadline = task.wait.get("_host_deadline")
+            if deadline is None:
+                continue
+            delay = max(0, deadline - now)
+            result = delay if result is None else min(result, delay)
+        return result
+
+    def _expire_host_waits(self):
+        now = time.monotonic_ns()
+        for task in list(self.tasks.values()):
+            wait = task.wait
+            if not wait or not self._host_backed_task(task):
+                continue
+            deadline = wait.get("_host_deadline")
+            if deadline is None or deadline > now:
+                continue
+            result = int(wait.get("timeout_result", -11 if wait.get("kind") == "socket" else 0))
+            kernel.resume(self, task, result)
+
+    def _host_select_lists(self):
+        reads, writes, errors = {}, {}, {}
+        has_host = False
+
+        def add_sock(sock, events):
+            nonlocal has_host
+            if sock is None:
+                return
+            has_host = True
+            key = id(sock)
+            if events & 1:
+                reads[key] = sock
+            if events & 4:
+                writes[key] = sock
+            errors[key] = sock
+
+        def add_host(host, events):
+            if host is None or getattr(host, "closed", False):
+                return
+            sock = host.selectable() if hasattr(host, "selectable") else None
+            add_sock(sock, events)
+
+        for task in self.tasks.values():
+            wait = task.wait
+            if not wait:
+                continue
+            kind = wait.get("kind")
+            if kind == "socket":
+                add_host(wait.get("host"), int(wait.get("events", 0)))
+            elif kind == "poll" and wait.get("host_backed"):
+                snapshot = wait.get("snapshot") or b""
+                for offset in range(0, len(snapshot) - 7, 8):
+                    fd = struct.unpack_from("<i", snapshot, offset)[0]
+                    if fd < 0:
+                        continue
+                    row = self.android.fds.get(fd)
+                    if not row:
+                        continue
+                    events = struct.unpack_from("<H", snapshot, offset + 4)[0]
+                    poll_events = 0
+                    if events & 3:
+                        poll_events |= 1
+                    if events & 4:
+                        poll_events |= 4
+                    add_host(row.get("host"), poll_events)
+            elif kind == "epoll" and wait.get("host_backed") and task.poll_file is not None:
+                epoll = task.poll_file.get("epoll")
+                if epoll is not None:
+                    for sock, events in epoll.host_sockets():
+                        add_sock(sock, events)
+        return list(reads.values()), list(writes.values()), list(errors.values()), has_host
+
+    def _wait_host(self, budget):
+        deadline = time.perf_counter() + budget
+        domain = self.android.binder_domain
+        while not self.ready and not self.failed and not self.suspended:
+            lock = domain.lock() if domain is not None and domain.shared else nullcontext()
+            with lock:
+                if domain is not None and domain.shared and domain.stopped:
+                    for task in list(self.tasks.values()):
+                        if task.poll_file is not None or self._host_backed_task(task):
+                            kernel.resume(self, task, -4)
+                    return
+                self._poll_waiters()
+                self._init_host_deadlines()
+                self._expire_host_waits()
+                if self.ready:
+                    return
+            remaining_ns = int((deadline - time.perf_counter()) * 1_000_000_000)
+            if remaining_ns <= 0:
+                self.machine.failure = "native external wait budget exhausted"
+                return
+            limits = [remaining_ns]
+            host_timeout = self._next_host_timeout_ns()
+            if host_timeout is not None:
+                limits.append(host_timeout)
+            clocks = (int(self.android.now), int(self.android.clocks.get(1, 0)),
+                      int(self.android.clocks.get(7, 0)))
+            virtual_delay = self.ready.delay(clocks)
+            if virtual_delay is not None:
+                limits.append(int(virtual_delay))
+            with lock:
+                binder_pending = self._binder_external_pending()
+            if binder_pending:
+                limits.append(10_000_000)
+            timeout_ns = max(0, min(limits))
+            reads, writes, errors, has_host = self._host_select_lists()
+            if not has_host and binder_pending:
+                timeout_ns = min(timeout_ns, 10_000_000)
+            before = time.monotonic_ns()
+            if has_host or reads or writes or errors:
+                try:
+                    select.select(reads, writes, errors, timeout_ns / 1_000_000_000)
+                except (OSError, ValueError):
+                    time.sleep(min(timeout_ns / 1_000_000_000, 0.001))
+            elif timeout_ns > 0:
+                time.sleep(timeout_ns / 1_000_000_000)
+            elapsed = time.monotonic_ns() - before
+            if elapsed > 0:
+                self._advance_guest_time(elapsed)
+                kernel.wake_timers(self)
+
     def _wait_external(self, budget):
+        if self._host_wait_pending():
+            self._wait_host(budget)
+            return
         deadline = time.perf_counter() + budget
         if not self._external_wait_pending():
             return

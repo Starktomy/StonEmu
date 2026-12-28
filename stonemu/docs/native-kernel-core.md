@@ -10,11 +10,11 @@ ARM64 客体在 Unicorn 中执行。每个 Android 进程持有自己的 Rust `K
 |---|---|---|
 | `syscall.rs`、`process.rs` | 寄存器解码、错误返回、资源限制、进程控制、同进程内存向量读写和向量写入 | 提供可重放的熵、时钟、日志和设备数据 |
 | `context.rs`、`scheduler.rs`、`wait.rs` | clone、寄存器上下文切换、运行队列、futex、信号等待和虚拟时钟 | 保存线程记录，接入 Unicorn、动态 TLS、设备回调和跨进程条件变量 |
-| `io.rs`、`file_io.rs`、`transport.rs`、`vfs.rs` | 描述符、dup/dup3、读写偏移、管道、离线套接字、eventfd、epoll、文件和目录状态 | 解析 Android 特殊路径，提供文件元数据、设备读写和日志端点 |
+| `io.rs`、`file_io.rs`、`transport.rs`、`vfs.rs` | 描述符、dup/dup3、读写偏移、管道、离线/显式宿主套接字、DNS 代理、eventfd、poll/ppoll/epoll、文件和目录状态 | 解析 Android 特殊路径，提供文件元数据、设备读写、日志端点和显式宿主网络后端 |
 | `memory.rs`、`mapping.rs`、`ashmem.rs` | 虚拟地址区间、共享页、映射权限、mremap 决策、ashmem ioctl | 将页绑定到 Unicorn，执行文件填充、写回和回滚 |
 | `binder.rs` | ioctl 参数、命令流、句柄、引用、分配器、事务队列、同步调用栈和死亡通知 | 处理 Parcel、跨进程对象和 FD 转移，调用系统服务 |
 
-线程按指令预算轮转。阻塞时先保存 CPU 上下文，其他线程仍可继续运行。可运行队列为空时才推进虚拟时间。同一时间点的设备事件先于 epoll 超时处理。打开和关闭描述符仍需要 Android 路径解析、Binder 进程回收和共享映射写回等宿主适配。Parcel 编解码、系统服务对象和异步信号处理函数继续位于 Python 与客体 Framework 边界。完整 Linux 网络栈仍未覆盖。
+线程按指令预算轮转。阻塞时先保存 CPU 上下文，其他线程仍可继续运行。可运行队列为空时才推进虚拟时间。同一时间点的设备事件先于 epoll 超时处理。显式开启 `host_network` 后，套接字数据和 DNS 代理由 Python 宿主适配器持有真实非阻塞套接字，Rust 内核负责系统调用 ABI、错误码、缓冲区和等待状态；宿主就绪事件由调度器选择超时并唤醒客体线程。打开和关闭描述符仍需要 Android 路径解析、Binder 进程回收和共享映射写回等宿主适配。Parcel 编解码、系统服务对象和异步信号处理函数继续位于 Python 与客体 Framework 边界。
 
 ## 构建与验证
 

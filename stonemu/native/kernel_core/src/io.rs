@@ -18,6 +18,8 @@ const WRITE: u32 = 0x104;
 const HUP: u32 = 16;
 const ERR: u32 = 8;
 const ONESHOT: u32 = 1 << 30;
+const POLLNVAL: u32 = 0x20;
+const MAX_POLL_FDS: u64 = 16384;
 const MAX: u64 = u64::MAX - 1;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -301,16 +303,50 @@ struct Poll {
     watches: VecDeque<Watch>,
 }
 
-fn readiness(file: &Bound<'_, PyDict>) -> PyResult<u32> {
-    if let Some(value) = file.get_item("eventfd")? {
+fn dict_get<'p>(file: &Bound<'p, PyAny>, key: &str) -> PyResult<Option<Bound<'p, PyAny>>> {
+    let value = file.call_method1("get", (key,))?;
+    if value.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(value))
+    }
+}
+
+fn host_epoll_bits(bits: u32) -> u32 {
+    let mut out = 0u32;
+    if bits & 1 != 0 {
+        out |= READ;
+    }
+    if bits & 4 != 0 {
+        out |= WRITE;
+    }
+    if bits & 8 != 0 {
+        out |= ERR;
+    }
+    if bits & 16 != 0 {
+        out |= HUP;
+    }
+    out
+}
+
+fn readiness(file: &Bound<'_, PyAny>) -> PyResult<u32> {
+    if let Some(host) = dict_get(file, "host")? {
+        let bits: u32 = host.call_method0("readiness")?.extract()?;
+        return Ok(host_epoll_bits(bits));
+    }
+    if let Some(proxy) = dict_get(file, "dns_proxy")? {
+        let bits: u32 = proxy.call_method0("readiness")?.extract()?;
+        return Ok(host_epoll_bits(bits));
+    }
+    if let Some(value) = dict_get(file, "eventfd")? {
         let value = value.extract::<u64>()?;
         return Ok((if value > 0 { READ } else { 0 }) | (if value < MAX { WRITE } else { 0 }));
     }
-    let pipe = file.as_any().get_item("pipe")?;
+    let pipe = file.get_item("pipe")?;
     let mut bits = pipe
         .extract::<PyRef<'_, Pipe>>()?
-        .readiness(file.as_any().get_item("read")?.is_truthy()?);
-    if let Some(outgoing) = file.get_item("write_pipe")? {
+        .readiness(dict_get(file, "read")?.is_some_and(|v| v.is_truthy().unwrap_or(false)));
+    if let Some(outgoing) = dict_get(file, "write_pipe")? {
         bits |= outgoing.extract::<PyRef<'_, Pipe>>()?.readiness(false);
     }
     Ok(bits)
@@ -340,6 +376,43 @@ impl Poll {
     }
     fn watches(&self, file: &Bound<'_, PyDict>) -> bool {
         self.watches.iter().any(|w| w.enabled && w.file.is(file))
+    }
+    fn has_host(&self, py: Python<'_>) -> PyResult<bool> {
+        for watch in &self.watches {
+            if !watch.enabled {
+                continue;
+            }
+            if dict_get(watch.file.bind(py), "host")?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn host_sockets(&self, py: Python<'_>) -> PyResult<Vec<(Py<PyAny>, u32)>> {
+        let mut result = Vec::new();
+        for watch in &self.watches {
+            if !watch.enabled {
+                continue;
+            }
+            let Some(host) = dict_get(watch.file.bind(py), "host")? else {
+                continue;
+            };
+            let socket = host.call_method0("selectable")?;
+            if socket.is_none() {
+                continue;
+            }
+            let mut events = 0u32;
+            if watch.events & (1 | 0x40) != 0 {
+                events |= 1;
+            }
+            if watch.events & (4 | 0x100) != 0 {
+                events |= 4;
+            }
+            if events != 0 {
+                result.push((socket.unbind(), events));
+            }
+        }
+        Ok(result)
     }
     fn control(
         &mut self,
@@ -393,7 +466,7 @@ impl Poll {
             if !w.enabled {
                 continue;
             }
-            let bits = readiness(w.file.bind(m.py()))? & (w.events | ERR | HUP);
+            let bits = readiness(w.file.bind(m.py()).as_any())? & (w.events | ERR | HUP);
             if bits != 0 {
                 selected.push(i);
                 bytes.extend((bits as u64).to_le_bytes());
@@ -465,6 +538,207 @@ pub(crate) fn counter_io(a: &Obj, file: &Obj, ptr: u64, size: u64, write: bool) 
     Ok(status)
 }
 
+fn poll_bits_for_row(a: &Obj, row: &Obj) -> PyResult<u32> {
+    for key in ["host", "dns_proxy"] {
+        let value = row.call_method1("get", (key,))?;
+        if !value.is_none() {
+            let bits: u32 = value.call_method0("readiness")?.extract()?;
+            return Ok(bits & 0x3f);
+        }
+    }
+    if !row.call_method1("get", ("eventfd",))?.is_none() {
+        let value: u64 = row.get_item("eventfd")?.extract()?;
+        let mut bits = READ;
+        if value == 0 {
+            bits = 0;
+        }
+        if value < MAX {
+            bits |= WRITE;
+        }
+        let mut poll_bits = 0u32;
+        if bits & 1 != 0 {
+            poll_bits |= 1;
+        }
+        if bits & 4 != 0 {
+            poll_bits |= 4;
+        }
+        return Ok(poll_bits);
+    }
+    if !row.call_method1("get", ("pipe",))?.is_none() {
+        let bits = readiness(row)?;
+        let mut poll_bits = 0u32;
+        if bits & 1 != 0 {
+            poll_bits |= 1;
+        }
+        if bits & 4 != 0 {
+            poll_bits |= 4;
+        }
+        if bits & ERR != 0 {
+            poll_bits |= 8;
+        }
+        if bits & HUP != 0 {
+            poll_bits |= 16;
+        }
+        return Ok(poll_bits);
+    }
+    let flags = row.call_method1("get", ("flags", 0))?.extract::<u64>()?;
+    if flags & 0x200000 != 0 {
+        return Ok(POLLNVAL);
+    }
+    if row.call_method1("get", ("socket", false))?.is_truthy()? {
+        return Ok(0);
+    }
+    if !row.call_method1("get", ("file",))?.is_none() {
+        return Ok(1 | 4);
+    }
+    let _ = a;
+    Ok(0)
+}
+
+fn evaluate_poll(a: &Obj, m: &Obj, _ptr: u64, snapshot: &[u8]) -> PyResult<(usize, Vec<u8>)> {
+    let py = m.py();
+    let fds = a.getattr("fds")?;
+    let mut output = snapshot.to_vec();
+    let mut ready = 0usize;
+    let count = snapshot.len() / 8;
+    for index in 0..count {
+        let offset = index * 8;
+        let fd = i32::from_le_bytes(snapshot[offset..offset + 4].try_into().unwrap()) as i64;
+        let events = u16::from_le_bytes(snapshot[offset + 4..offset + 6].try_into().unwrap());
+        if fd < 0 {
+            output[offset + 6..offset + 8].copy_from_slice(&0u16.to_le_bytes());
+            continue;
+        }
+        let row = fds.call_method1("get", (fd as u64,))?;
+        let revents = if row.is_none() {
+            POLLNVAL
+        } else {
+            poll_bits_for_row(a, &row)? & (u32::from(events) | 8 | 16 | POLLNVAL)
+        } as u16;
+        if revents != 0 {
+            ready += 1;
+        }
+        output[offset + 6..offset + 8].copy_from_slice(&revents.to_le_bytes());
+    }
+    let _ = py;
+    Ok((ready, output))
+}
+
+fn ppoll_syscall(
+    a: &Obj,
+    m: &Obj,
+    fds_ptr: u64,
+    nfds: u64,
+    timeout_ptr: u64,
+    sigmask: u64,
+    sigsetsize: u64,
+    explicit: bool,
+) -> PyResult<i64> {
+    let py = m.py();
+    if nfds > MAX_POLL_FDS {
+        return Ok(-72);
+    }
+    if sigmask != 0 {
+        if sigsetsize != 8 {
+            return Ok(-22);
+        }
+        return Err(Unsupported::new_err(
+            "ppoll with a temporary signal mask is not modeled",
+        ));
+    }
+    let bytes = nfds * 8;
+    if bytes > 0 && !contains(m, fds_ptr, bytes, 3)? {
+        return Ok(-14);
+    }
+    let snapshot: Vec<u8> = if bytes > 0 {
+        m.call_method1("read", (fds_ptr, bytes))?
+            .extract::<Vec<u8>>()?
+    } else {
+        Vec::new()
+    };
+    let timeout_ns: Option<u64> = if timeout_ptr != 0 {
+        let duration = wait::timespec(m, timeout_ptr)?;
+        if duration < 0 {
+            return Ok(duration as i64);
+        }
+        if duration > u64::MAX as i128 {
+            return Ok(-22);
+        }
+        Some(duration as u64)
+    } else {
+        None
+    };
+    let (ready, output) = evaluate_poll(a, m, fds_ptr, &snapshot)?;
+    if ready > 0 || timeout_ns == Some(0) {
+        if bytes > 0 {
+            m.call_method1("write", (fds_ptr, PyBytes::new(py, &output)))?;
+        }
+        return Ok(ready as i64);
+    }
+    if bytes > 0 {
+        m.call_method1("write", (fds_ptr, PyBytes::new(py, &output)))?;
+    }
+    let scheduler = a.getattr("scheduler")?;
+    if scheduler.is_none() {
+        return Err(Unsupported::new_err(
+            "blocking ppoll requires a native task scheduler",
+        ));
+    }
+    let fds = a.getattr("fds")?;
+    let mut host_backed = false;
+    for index in 0..(nfds as usize) {
+        let offset = index * 8;
+        let fd = i32::from_le_bytes(snapshot[offset..offset + 4].try_into().unwrap()) as i64;
+        if fd < 0 {
+            continue;
+        }
+        let row = fds.call_method1("get", (fd as u64,))?;
+        if row.is_none() {
+            continue;
+        }
+        if !row.call_method1("get", ("host",))?.is_none() {
+            host_backed = true;
+            break;
+        }
+    }
+    let state = PyDict::new(py);
+    state.set_item("fds_ptr", fds_ptr)?;
+    state.set_item("snapshot", PyBytes::new(py, &snapshot))?;
+    state.set_item("host_backed", host_backed)?;
+    let deadline = if host_backed {
+        state.set_item("timeout_ns", timeout_ns)?;
+        state.set_item("timeout_result", 0)?;
+        None
+    } else if let Some(ns) = timeout_ns {
+        Some(wait::now(&scheduler, 1)?.saturating_add(ns as u128))
+    } else {
+        None
+    };
+    wait::block(&scheduler, "poll", &state, 1, deadline, explicit)?;
+    Ok(0)
+}
+
+#[pyfunction]
+pub fn retry_poll_wait(s: &Obj, task: &Obj) -> PyResult<Option<i64>> {
+    let wait = task.getattr("wait")?;
+    if wait.is_none() || !wait.get_item("kind")?.eq("poll")? {
+        return Ok(None);
+    }
+    let a = s.getattr("android")?;
+    let m = s.getattr("machine")?;
+    let ptr: u64 = wait.get_item("fds_ptr")?.extract()?;
+    let snapshot_obj = wait.get_item("snapshot")?;
+    let snapshot = snapshot_obj.extract::<Vec<u8>>()?;
+    let (ready, output) = evaluate_poll(&a, &m, ptr, &snapshot)?;
+    if ready == 0 {
+        return Ok(None);
+    }
+    if !snapshot.is_empty() {
+        m.call_method1("write", (ptr, PyBytes::new(m.py(), &output)))?;
+    }
+    Ok(Some(ready as i64))
+}
+
 pub fn poll_syscall(
     a: &Obj,
     m: &Obj,
@@ -477,6 +751,9 @@ pub fn poll_syscall(
     let invalid = |file: &Obj| -> PyResult<bool> {
         Ok(file.is_none() || file.get_item("flags")?.extract::<u64>()? & 0x200000 != 0)
     };
+    if n == 73 {
+        return ppoll_syscall(a, m, fd, x, y, z, mask, explicit);
+    }
     if n == 19 || n == 20 {
         let (name, flags, allowed) = if n == 19 {
             ("eventfd", x, CLOEXEC | NONBLOCK | 1)
@@ -519,7 +796,11 @@ pub fn poll_syscall(
         if !ep.contains("epoll")? || file.is(&ep) || !(1..=3).contains(&x) {
             return Ok(-22);
         }
-        if !file.contains("eventfd")? && !file.contains("pipe")? {
+        if !file.contains("eventfd")?
+            && !file.contains("pipe")?
+            && !file.contains("host")?
+            && !file.contains("dns_proxy")?
+        {
             return Ok(-1);
         }
         let (bits, cookie) = if x == 2 {
@@ -573,7 +854,11 @@ pub fn poll_syscall(
             "blocking epoll wait requires a native task scheduler",
         ));
     }
-    let deadline = if timeout > 0 {
+    let host_backed = ep
+        .get_item("epoll")?
+        .extract::<PyRef<Poll>>()?
+        .has_host(py)?;
+    let deadline = if timeout > 0 && !host_backed {
         Some(wait::now(&s, 1)?.saturating_add(timeout as u128 * 1_000_000))
     } else {
         None
@@ -581,6 +866,18 @@ pub fn poll_syscall(
     let state = PyDict::new(py);
     state.set_item("output", x)?;
     state.set_item("count", y)?;
+    if host_backed {
+        state.set_item("host_backed", true)?;
+        state.set_item(
+            "timeout_ns",
+            if timeout > 0 {
+                Some(timeout as u64 * 1_000_000)
+            } else {
+                None
+            },
+        )?;
+        state.set_item("timeout_result", 0)?;
+    }
     wait::block(&s, "epoll", &state, 1, deadline, explicit)?;
     s.getattr("current")?.setattr("poll_file", ep)?;
     Ok(0)

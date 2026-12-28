@@ -158,8 +158,12 @@ VFS；`Android.add_file` 允许超过 16 MiB 的文件内容，读取按块进�
 `prctl` 仅建模显式选项：`PR_SET_NAME`/`PR_GET_NAME`、`PR_GET_DUMPABLE`、
 `PR_SET_DUMPABLE`、`PR_SET_NO_NEW_PRIVS`、`PR_GET_NO_NEW_PRIVS` 和 Android 匿名 VMA
 命名 `PR_SET_VMA(0x53564d41)`（记录 `prctl-vma-name`）；其他选项停止。
-网络访问、DNS 和未建模信号默认失败。对已允许的套接字，`offline_network: true` 让带目标
+网络访问、DNS、反向解析和未建模信号默认失败。对已允许的套接字，`offline_network: true` 让带目标
 地址的 `sendto` 返回 `-ENETUNREACH` 并记录替代。平台支持到内存日志服务的本地数据报。
+显式设置 `host_network: true` 后，允许的 IPv4/IPv6 套接字使用宿主非阻塞 TCP/UDP，阻塞调用
+由 native 调度器按宿主就绪事件挂起，`poll`/`ppoll` 以及包含宿主套接字的 `epoll` 等待由同一
+路径唤醒；Bionic DNS 通过虚拟 `/dev/socket/dnsproxyd` 文本协议代理到宿主解析器。该模式使用
+宿主真实网络和等待时间，不承诺离线确定性；活动主机套接字拒绝快照/检查点。
 `clone` 仍未实现。单线程模式下，`pthread_create` 把任务加入 FIFO 就绪队列。
 `Android.run_deferred_threads(limit=1)` 执行一次调度，省略上限时处理本轮开始时已就绪的任务。
 `sched_yield` 可执行另一项就绪任务，嵌套让出最多进入两层工作线程。

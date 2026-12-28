@@ -127,8 +127,8 @@ SDK 的合成属性包含 `ro.arch=arm64-v8a`、`ro.build.version.sdk=33`、
   "pid": 1234,
   "uid": 10123,
   "clock_step_ns": 1000000,
-  "allowed_socket_domains": [2, 10],
-  "offline_network": true
+  "allowed_socket_domains": [1, 2, 10],
+  "host_network": true
 }
 ```
 
@@ -137,6 +137,21 @@ SDK 的合成属性包含 `ro.arch=arm64-v8a`、`ro.build.version.sdk=33`、
 - `offline_network` 默认关闭。开启后，在 `allowed_socket_domains` 已允许的套接字上，
   带目标地址的 `sendto` 系统调用返回 `-ENETUNREACH`（−101），并记录 `sendto-offline`。
   此设置不会开放套接字域，也不会连接宿主网络。
+- `host_network` 默认关闭，开启后仍受 `allowed_socket_domains` 白名单限制；与 `offline_network`
+  同时开启会被拒绝。允许 `AF_INET`（2）和 `AF_INET6`（10）时，`socket`、`bind`、`listen`、
+  `accept`/`accept4`、`connect`、`sendto`/`recvfrom`、`getsockname`/`getpeername`、`shutdown`、
+  `read`/`write`、`readv`/`writev`、`sendmsg`/`recvmsg`、`setsockopt`/`getsockopt` 会创建真实的
+  宿主非阻塞 TCP/UDP 套接字，并由 `poll`/`ppoll`/`epoll_wait` 报告宿主就绪状态。阻塞模式需要
+  `native_threads` 调度器：等待期间挂起客体线程，按真实宿主时间等待并把经过时间计入客体时钟；
+  单次 I/O 缓冲区和 iovec 总量上限均为 16 MiB，iovec 数量上限 1024。设置了
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` 时，超时后返回 `-EAGAIN`（连接超时返回 `-EINPROGRESS`）。
+  `host_network` 会使用宿主网络和宿主解析器，结果不再具有离线确定性，也不能与活动主机套接字
+  一起创建 `RuntimeCheckpoint`；没有该开关时继续保持离线模型。
+- DNS 优先使用客体 VFS 中的 `/etc/hosts`；需要解析其他名称时，Bionic 的
+  `/dev/socket/dnsproxyd`（以及抽象名 `dnsproxyd`/`/dev/socket/dnsproxyd`）会连接到虚拟
+  `AF_UNIX` 流套接字代理，因此白名单还需包含 `AF_UNIX`（1）。代理接受 Bionic 的文本
+  `getaddrinfo` 协议并转发到宿主解析器，按进程缓存成功结果，记录 `dns-host-query`；失败按
+  Bionic 代理协议返回 `EAI_NODATA`。`gethostby*` 代理命令和其他宿主 Unix 套接字不会开放。
 
 ## APK 和资源
 
