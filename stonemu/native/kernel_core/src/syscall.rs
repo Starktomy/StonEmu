@@ -319,6 +319,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             m.call_method("substitute", ("clone-thread-unavailable",), Some(&event))?;
             Ok(-11)
         }
+        270 | 271 => crate::process::process_vm(a, m, n, args),
         278 => crate::process::random(a, m, x, y, z),
         _ if a.getattr("mode")?.eq("compat")? => {
             let opts = PyDict::new(py);

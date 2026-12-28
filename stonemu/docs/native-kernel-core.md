@@ -8,7 +8,7 @@ ARM64 客体在 Unicorn 中执行。每个 Android 进程持有自己的 Rust `K
 
 | Rust 源文件 | 内核职责 | 宿主适配 |
 |---|---|---|
-| `syscall.rs`、`process.rs` | 寄存器解码、错误返回、资源限制、进程控制和向量写入 | 提供可重放的熵、时钟、日志和设备数据 |
+| `syscall.rs`、`process.rs` | 寄存器解码、错误返回、资源限制、进程控制、同进程内存向量读写和向量写入 | 提供可重放的熵、时钟、日志和设备数据 |
 | `context.rs`、`scheduler.rs`、`wait.rs` | clone、寄存器上下文切换、运行队列、futex、信号等待和虚拟时钟 | 保存线程记录，接入 Unicorn、动态 TLS、设备回调和跨进程条件变量 |
 | `io.rs`、`file_io.rs`、`transport.rs`、`vfs.rs` | 描述符、dup/dup3、读写偏移、管道、离线套接字、eventfd、epoll、文件和目录状态 | 解析 Android 特殊路径，提供文件元数据、设备读写和日志端点 |
 | `memory.rs`、`mapping.rs`、`ashmem.rs` | 虚拟地址区间、共享页、映射权限、mremap 决策、ashmem ioctl | 将页绑定到 Unicorn，执行文件填充、写回和回滚 |

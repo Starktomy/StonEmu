@@ -85,6 +85,38 @@ class PlatformIOTests(unittest.TestCase):
         self.a.add_file("/proc/self/maps", b"explicit")
         self.assertEqual(self.read("/proc/self/maps"), b"explicit")
 
+    def test_process_vm_iovecs_copy_same_process_memory(self):
+        m, pid = self.m, self.a.pid
+        def vectors(*pairs):
+            return m.alloc(b"".join(struct.pack("<QQ", base, size) for base, size in pairs))
+
+        first, second = m.alloc(b"alpha"), m.alloc(b"beta")
+        output = m.alloc(b"\0" * 9)
+        local = vectors((output, 9))
+        remote = vectors((first, 5), (second, 4))
+        self.assertEqual(self.raw(270, pid, local, 1, remote, 2, 0), 9)
+        self.assertEqual(m.read(output, 9), b"alphabeta")
+        self.assertEqual(self.raw(270, pid, local, 1, remote, 2, 1), -22)
+        self.assertEqual(self.raw(270, pid + 1, local, 1, remote, 2, 0), -3)
+        self.assertEqual(self.raw(270, pid, local, 1025, remote, 2, 0), -22)
+        self.assertEqual(self.raw(270, pid, local, 0, remote, 2, 0), 0)
+        self.assertEqual(self.raw(270, pid, 0, 1, remote, 2, 0), -14)
+        bad = vectors((0xDEADBEEF, 5))
+        self.assertEqual(self.raw(270, pid, local, 1, bad, 1, 0), -14)
+
+        left, right = m.alloc(b"hi"), m.alloc(b"world")
+        target = m.alloc(b"\0" * 7)
+        source = vectors((left, 2), (right, 5))
+        destination = vectors((target, 7))
+        self.assertEqual(self.raw(271, pid, source, 2, destination, 1, 0), 7)
+        self.assertEqual(m.read(target, 7), b"hiworld")
+
+        partial = m.alloc(b"\0" * 16)
+        partial_local = vectors((partial, 16))
+        partial_remote = vectors((first, 5), (0xDEADBEEF, 4))
+        self.assertEqual(self.raw(270, pid, partial_local, 1, partial_remote, 2, 0), 5)
+        self.assertEqual(m.read(partial, 5), b"alpha")
+
     def test_large_vfs_file_write_and_truncate(self):
         path = self.m.alloc(b"/large-vfs-file\0")
         fd = self.raw(56, -100, path, 0x242)

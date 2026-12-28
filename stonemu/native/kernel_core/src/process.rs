@@ -104,6 +104,94 @@ pub fn prctl(a: &Obj, m: &Obj, [cmd, ptr, addr, len, name, _]: [u64; 6]) -> PyRe
     m.call_method("substitute", ("prctl",), Some(&event))?;
     Ok(0)
 }
+const IOV_MAX: u64 = 1024;
+const PAGE_SIZE: u64 = 4096;
+
+fn iovecs(m: &Obj, ptr: u64, count: u64) -> PyResult<Option<Vec<(u64, u64)>>> {
+    let Some(size) = count.checked_mul(16) else {
+        return Ok(None);
+    };
+    if ptr.checked_add(size).is_none() || !contains(m, ptr, size, 1)? {
+        return Ok(None);
+    }
+    let mut vectors = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let start = ptr + index * 16;
+        let base = m.call_method1("rq", (start,))?.extract::<u64>()?;
+        let length = m.call_method1("rq", (start + 8,))?.extract::<u64>()?;
+        vectors.push((base, length));
+    }
+    Ok(Some(vectors))
+}
+
+fn copy_iovecs(m: &Obj, local: &[(u64, u64)], remote: &[(u64, u64)], write: bool) -> PyResult<i64> {
+    let (mut li, mut ri) = (0usize, 0usize);
+    let (mut loff, mut roff, mut total) = (0u64, 0u64, 0u64);
+    loop {
+        while li < local.len() && loff >= local[li].1 {
+            li += 1;
+            loff = 0;
+        }
+        while ri < remote.len() && roff >= remote[ri].1 {
+            ri += 1;
+            roff = 0;
+        }
+        if li >= local.len() || ri >= remote.len() {
+            break;
+        }
+        let (lbase, llen) = local[li];
+        let (rbase, rlen) = remote[ri];
+        let (Some(laddr), Some(raddr)) = (lbase.checked_add(loff), rbase.checked_add(roff)) else {
+            return Ok(if total > 0 { total as i64 } else { -14 });
+        };
+        let mut size = (llen - loff).min(rlen - roff);
+        size = size
+            .min(PAGE_SIZE - (laddr & (PAGE_SIZE - 1)))
+            .min(PAGE_SIZE - (raddr & (PAGE_SIZE - 1)));
+        let (source, source_prot, target, target_prot) = if write {
+            (laddr, 1, raddr, 2)
+        } else {
+            (raddr, 1, laddr, 2)
+        };
+        if !contains(m, source, size, source_prot)? || !contains(m, target, size, target_prot)? {
+            return Ok(if total > 0 { total as i64 } else { -14 });
+        }
+        let data = m.call_method1("read", (source, size))?;
+        m.call_method1("write", (target, data))?;
+        if total > i64::MAX as u64 - size {
+            return Ok(i64::MAX);
+        }
+        total += size;
+        loff += size;
+        roff += size;
+    }
+    Ok(total as i64)
+}
+
+pub fn process_vm(
+    a: &Obj,
+    m: &Obj,
+    number: u64,
+    [pid, local, lcount, remote, rcount, flags]: [u64; 6],
+) -> PyResult<i64> {
+    if flags != 0 || lcount > IOV_MAX || rcount > IOV_MAX {
+        return Ok(-22);
+    }
+    if pid != a.getattr("pid")?.extract::<u64>()? {
+        return Ok(-3);
+    }
+    if lcount == 0 || rcount == 0 {
+        return Ok(0);
+    }
+    let Some(local_iovecs) = iovecs(m, local, lcount)? else {
+        return Ok(-14);
+    };
+    let Some(remote_iovecs) = iovecs(m, remote, rcount)? else {
+        return Ok(-14);
+    };
+    copy_iovecs(m, &local_iovecs, &remote_iovecs, number == 271)
+}
+
 pub fn writev(a: &Obj, m: &Obj, fd: u64, ptr: u64, count: u64) -> PyResult<i64> {
     let py = m.py();
     let row = a
