@@ -23,6 +23,57 @@ def safe_name(name):
             and all(part not in ("", ".", "..") for part in name.split("/")))
 
 
+def _der_element(data, offset):
+    if offset < 0 or offset + 2 > len(data):
+        raise ValueError("truncated DER element")
+    tag, first = data[offset], data[offset + 1]
+    cursor = offset + 2
+    if first & 0x80:
+        count = first & 0x7F
+        if not 1 <= count <= 4 or cursor + count > len(data):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(data[cursor:cursor + count], "big")
+        cursor += count
+    else:
+        length = first
+    end = cursor + length
+    if end > len(data):
+        raise ValueError("truncated DER value")
+    return tag, cursor, end
+
+
+def _pkcs7_certificates(block):
+    """Return X.509 DER certificates embedded in a PKCS#7 SignedData block."""
+    tag, start, _ = _der_element(block, 0)
+    if tag != 0x30:
+        return ()
+    tag, _, cursor = _der_element(block, start)
+    if tag != 0x06:
+        return ()
+    tag, content, _ = _der_element(block, cursor)
+    if tag != 0xA0:
+        return ()
+    tag, cursor, signed_end = _der_element(block, content)
+    if tag != 0x30:
+        return ()
+    for expected in (0x02, 0x31, 0x30):  # version, digestAlgorithms, encapContentInfo
+        tag, _, cursor = _der_element(block, cursor)
+        if tag != expected or cursor > signed_end:
+            return ()
+    if cursor >= signed_end:
+        return ()
+    tag, certificates, certificates_end = _der_element(block, cursor)
+    if tag != 0xA0:
+        return ()
+    result = []
+    while certificates < certificates_end:
+        tag, _, end = _der_element(block, certificates)
+        if tag == 0x30:
+            result.append(block[certificates:end])
+        certificates = end
+    return tuple(result)
+
+
 class ApkSet:
     def __init__(self, archives):
         if not 1 <= len(archives) <= MAX_ARCHIVES or sum(map(len, archives.values())) > BUDGET:
@@ -97,15 +148,32 @@ class ApkSet:
         if name not in self.libraries:
             raise ArtifactError("arm64-v8a APK library missing: " + str(name))
         path = self.libraries[name]
+        # Android loads APK libraries by file name; DT_SONAME may differ (for
+        # example packed libraries whose recorded SONAME is a generic stub).
         elf = Elf(self._read(path, LIB + name, 128 * 1024 * 1024), name, strict_dynamic=strict_dynamic)
-        if elf.soname != name:
-            raise ArtifactError("APK library SONAME mismatch: " + name)
         return Path(path + "!/" + LIB + name), elf
 
     def asset(self, name):
         if not safe_name(name) or name not in self.assets:
             return None
         return self._read(self.assets[name], "assets/" + name, 16 * 1024 * 1024)
+
+    def signing_certificates(self):
+        """Extract v1 JAR signing certificates in archive order, deduplicated."""
+        certificates = []
+        for path in self.archives:
+            for info in self._index[path].infolist():
+                name = info.orig_filename
+                upper = name.upper()
+                if (not name.startswith("META-INF/") or "/" in name[len("META-INF/"):]
+                        or not upper.endswith((".RSA", ".DSA", ".EC"))):
+                    continue
+                try:
+                    block = self._read(path, name, 1024 * 1024)
+                    certificates.extend(_pkcs7_certificates(block))
+                except (ArtifactError, ValueError, IndexError):
+                    continue
+        return tuple(dict.fromkeys(certificates))
 
     def manifest(self, path=None, *, limit=8 * 1024 * 1024):
         """Parse one archive's AndroidManifest.xml, defaulting to the base APK."""

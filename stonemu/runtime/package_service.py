@@ -15,8 +15,11 @@ from .parcel import parceled_list_slice
 GET_ACTIVITIES = 1
 GET_SERVICES = 4
 GET_PROVIDERS = 8
+GET_SIGNATURES = 64
 GET_META_DATA = 128
 GET_PERMISSIONS = 4096
+GET_SIGNING_CERTIFICATES = 0x08000000
+SIGNATURE_FLAGS = GET_SIGNATURES | GET_SIGNING_CERTIFICATES
 MATCH_DISABLED_COMPONENTS = 512
 MATCH_DEFAULT_ONLY = 65536
 DEFAULT_CATEGORY = "android.intent.category.DEFAULT"
@@ -40,6 +43,8 @@ class InstalledPackage:
     application_slices: dict = field(default_factory=dict)
     package_slices: dict = field(default_factory=dict)
     resolved_slices: dict = field(default_factory=dict)
+    signed_packages: dict = field(default_factory=dict)
+    signed_package_slices: dict = field(default_factory=dict)
 
     @property
     def user(self):
@@ -52,6 +57,22 @@ def _int_array(j, values):
         data = j.machine.alloc(struct.pack(f"<{len(values)}I", *values))
         j.checked("SetIntArrayRegion", array, 0, len(values), data, required=False)
         j.machine.free(data)
+    return array
+
+
+def _signature_array(j, certificates):
+    clazz = j.cls("android/content/pm/Signature")
+    array = j.checked("NewObjectArray", len(certificates), clazz, 0)
+    for index, certificate in enumerate(certificates):
+        with j.local_frame():
+            data = j.machine.alloc(certificate)
+            try:
+                encoded = j.checked("NewByteArray", len(certificate))
+                j.checked("SetByteArrayRegion", encoded, 0, len(certificate), data, required=False)
+            finally:
+                j.machine.free(data)
+            signature = j.new(clazz, "([B)V", encoded)
+            j.checked("SetObjectArrayElement", array, index, signature, required=False)
     return array
 
 
@@ -82,6 +103,7 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
         raise ArtifactError("granted_permissions contains an undeclared permission")
     granted = frozenset(set(requested) & _normal_permissions(android, manifests) | set(explicit))
     hashes = tuple(file["sha256"] for file in work.vfs_files if file["path"] in work.packages.archives)
+    certificates = work.packages.signing_certificates()
     row = InstalledPackage(apk["package"], android.uid, target_sdk,
                            apk["application"].get("enabled", True), granted, hashes, {}, {}, {}, {}, definitions)
     row.service_definitions = services(apk, manifests)
@@ -107,6 +129,7 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
         provider_class = j.cls("android/content/pm/ProviderInfo")
         package_class = j.cls("android/content/pm/PackageInfo")
         resolve_class = j.cls("android/content/pm/ResolveInfo")
+        signature_array = _signature_array(j, certificates)
         # GET_META_DATA changes both the application and component payloads.
         for metadata in (False, True):
             with j.local_frame(64):
@@ -180,6 +203,11 @@ def prepare_package(j, work, android, app_info, target_sdk, definitions, manifes
                             key = metadata, include_activities, include_permissions, include_providers
                             row.package[key] = j.parcel_bytes(package_class, info)
                             row.package_slices[key] = parceled_list_slice(j, (info,))
+                            j.set(package_class, info, "signatures", "[Landroid/content/pm/Signature;",
+                                  signature_array)
+                            row.signed_packages[key] = j.parcel_bytes(package_class, info)
+                            row.signed_package_slices[key] = parceled_list_slice(j, (info,))
+                            j.set(package_class, info, "signatures", "[Landroid/content/pm/Signature;", 0)
     return row
 
 
@@ -323,8 +351,11 @@ class PackageService:
 
     @staticmethod
     def _package_bytes(row, flags):
-        return row.package[bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES),
-                           bool(flags & GET_PERMISSIONS), bool(flags & GET_PROVIDERS)]
+        key = (bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES),
+               bool(flags & GET_PERMISSIONS), bool(flags & GET_PROVIDERS))
+        if flags & SIGNATURE_FLAGS and key in row.signed_packages:
+            return row.signed_packages[key]
+        return row.package[key]
 
     def dispatch(self, process, method, reader):
         response = ParcelWriter()
@@ -416,9 +447,12 @@ class PackageService:
                     return response.typed(self.empty_slice).finish()
                 if len(rows) == 1:
                     row = rows[0]
-                    return response.typed(row.package_slices[
-                        bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES),
-                        bool(flags & GET_PERMISSIONS), bool(flags & GET_PROVIDERS)]).finish()
+                    key = (bool(flags & GET_META_DATA), bool(flags & GET_ACTIVITIES),
+                           bool(flags & GET_PERMISSIONS), bool(flags & GET_PROVIDERS))
+                    slices = (row.signed_package_slices
+                              if flags & SIGNATURE_FLAGS and key in row.signed_package_slices
+                              else row.package_slices)
+                    return response.typed(slices[key]).finish()
                 return _list_slice("android.content.pm.PackageInfo", (self._package_bytes(row, flags) for row in rows))
             if not rows:
                 return response.typed(self.empty_slice).finish()

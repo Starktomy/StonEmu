@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from stonemu.android.apk import ApkSet, _pkcs7_certificates
 from stonemu.android.assets import CLASS
 from stonemu.android.jni import Jni
 from stonemu.batch import timer_period
@@ -57,6 +58,23 @@ class ApkTests(unittest.TestCase):
         self.assertTrue(loader.images["liblate.so"].initialized)
         self.assertIn("config.arm64_v8a.apk!", loader.images["liblate.so"].guest_path)
         self.assertIn(b"libmain.so", a.vfs.lookup("/proc/self/maps")["content"])
+
+    def test_pkcs7_signing_certificate_extraction(self):
+        def der(tag, body):
+            if len(body) >= 128:
+                encoded = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+                return bytes([tag, 0x80 | len(encoded)]) + encoded + body
+            return bytes([tag, len(body)]) + body
+
+        cert = der(0x30, b"\x02\x01\x07")
+        signed = der(0x30, der(0x02, b"\x01") + der(0x31, b"") + der(0x30, b"")
+                     + der(0xA0, cert) + der(0x31, b""))
+        block = der(0x30, der(0x06, bytes.fromhex("2a864886f70d010702")) + der(0xA0, signed))
+        self.assertEqual(_pkcs7_certificates(block), (cert,))
+        with zipfile.ZipFile(self.base, "a") as archive:
+            archive.writestr("META-INF/CERT.RSA", block)
+        packages = ApkSet({"/data/app/demo/base.apk": self.base.read_bytes()})
+        self.assertEqual(packages.signing_certificates(), (cert,))
 
     def test_strict_elf_applies_to_late_apk_libraries(self):
         raw = bytearray(elf_image(soname="libshort.so")[0])

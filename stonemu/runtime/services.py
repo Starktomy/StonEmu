@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import struct
 
+from ..android.java_services import network_spec
 from ..errors import ArtifactError
 from ..kernel.binder import UNKNOWN_TRANSACTION
 from ..kernel.binder_parcel import BinderNode, Parcel, ParcelWriter
@@ -10,6 +11,19 @@ from .native_events import NativeInputPool, NativeVsyncPool
 from .package_service import PackageService, prepare_package
 from .parcel import parcelable, parceled_list_slice
 from .window_session import WindowSessions
+
+
+def _typed_array_reply(items):
+    """Encode Parcel.createTypedArray's raw reply, including the exception header."""
+    response = ParcelWriter()
+    response.int(len(items))
+    for item in items:
+        if item is None:
+            response.int(0)
+        else:
+            response.int(1)
+            response.data.extend(item)
+    return response.finish()
 
 
 @dataclass(frozen=True)
@@ -137,6 +151,17 @@ class SystemServices:
         )),
         "appops": ("com.android.internal.app.IAppOpsService", ("checkOperation", "checkOperationRaw", "checkPackage")),
         "mount": ("android.os.storage.IStorageManager", ("getVolumeList",)),
+        "connectivity": ("android.net.IConnectivityManager", (
+            "getActiveNetwork", "getActiveNetworkForUid", "getActiveNetworkInfo", "getActiveNetworkInfoForUid",
+            "getNetworkInfo", "getNetworkInfoForUid", "getAllNetworkInfo", "getNetworkForType", "getAllNetworks",
+            "getDefaultNetworkCapabilitiesForUser", "isNetworkSupported", "getActiveLinkProperties",
+            "getLinkPropertiesForType", "getLinkProperties", "getNetworkCapabilities", "isActiveNetworkMetered",
+            "getDefaultRequest", "isDefaultNetworkActive", "requestNetwork", "releaseNetworkRequest",
+            "listenForNetwork", "pendingRequestForNetwork", "pendingListenForNetwork",
+            "getRestoreDefaultNetworkDelay", "getMultipathPreference", "getCaptivePortalServerUrl",
+            "shouldAvoidBadWifi", "getGlobalProxy", "getProxyForNetwork", "reportNetworkConnectivity",
+            "systemReady", "registerNetworkActivityListener", "unregisterNetworkActivityListener",
+        )),
     }
 
     def __init__(self, domain, j, display, features, settings, android):
@@ -166,6 +191,7 @@ class SystemServices:
             clazz = j.cls("android/content/pm/ConfigurationInfo")
             self.device_configuration = j.parcel_bytes(clazz, j.new(clazz))
             self._prepare_settings(j)
+            self._prepare_connectivity(j, android)
             self.windows = WindowSessions(domain, j, display, configuration)
             self.vsync_pools = {}
             self.input_pools = {}
@@ -198,6 +224,88 @@ class SystemServices:
                     j.call(bundle_class, bundle, "putString", "(Ljava/lang/String;Ljava/lang/String;)V",
                            j.string("value"), j.string(value), kind="Void")
                     self.settings_values[table, name] = j.parcel_bytes(bundle_class, bundle)
+
+    def _prepare_connectivity(self, j, android):
+        """Pre-encode API 33 connectivity Parcelables while the JNI frame is active."""
+        self.network = network_spec(android.env.get("network_info"))
+        self.network_active = bool(self.network and
+                                   (self.network["connected"] or self.network["connecting"]))
+        self.network_id = 100 if self.network is not None else None
+        self.network_bytes = None
+        self.network_info_bytes = None
+        self.link_properties_bytes = None
+        self.next_request_id = 1
+        with j.local_frame(256):
+            caps_class = j.cls("android/net/NetworkCapabilities")
+            caps = j.new(caps_class)
+            if self.network is not None:
+                transport = {0: 0, 1: 1, 7: 2, 9: 3}.get(self.network["type"], 0)
+                j.call(caps_class, caps, "addTransportType",
+                       "(I)Landroid/net/NetworkCapabilities;", transport)
+                capabilities = [12, 13, 14, 15, 18, 21]
+                if self.network["connected"]:
+                    capabilities.extend((16, 20))
+                if not self.network["metered"]:
+                    capabilities.append(11)
+                for capability in capabilities:
+                    j.call(caps_class, caps, "addCapability",
+                           "(I)Landroid/net/NetworkCapabilities;", capability)
+            self.network_caps_bytes = j.parcel_bytes(caps_class, caps)
+
+            if self.network is not None:
+                net_class = j.cls("android/net/Network")
+                net = j.new(net_class, "(I)V", self.network_id)
+                self.network_bytes = j.parcel_bytes(net_class, net)
+
+                info_class = j.cls("android/net/NetworkInfo")
+                info = j.new(info_class, "(IILjava/lang/String;Ljava/lang/String;)V",
+                             self.network["type"], self.network["subtype"],
+                             j.string(self.network["type_name"]), j.string(""))
+                state = ("CONNECTED" if self.network["connected"] else
+                         "CONNECTING" if self.network["connecting"] else "DISCONNECTED")
+                detailed_class = j.cls("android/net/NetworkInfo$DetailedState")
+                detailed = j.static_object(detailed_class, state,
+                                           "Landroid/net/NetworkInfo$DetailedState;")
+                extra = (j.string(self.network["extra_info"])
+                         if self.network["extra_info"] is not None else 0)
+                j.call(info_class, info, "setDetailedState",
+                       "(Landroid/net/NetworkInfo$DetailedState;Ljava/lang/String;Ljava/lang/String;)V",
+                       detailed, 0, extra, kind="Void")
+                j.call(info_class, info, "setIsAvailable", "(Z)V",
+                       int(self.network["available"]), kind="Void")
+                self.network_info_bytes = j.parcel_bytes(info_class, info)
+
+                link_class = j.cls("android/net/LinkProperties")
+                link = j.new(link_class)
+                interface = {0: "rmnet0", 1: "wlan0", 9: "eth0"}.get(self.network["type"], "net0")
+                j.call(link_class, link, "setInterfaceName", "(Ljava/lang/String;)V",
+                       j.string(interface), kind="Void")
+                self.link_properties_bytes = j.parcel_bytes(link_class, link)
+
+            request_class = j.cls("android/net/NetworkRequest")
+            type_class = j.cls("android/net/NetworkRequest$Type")
+            request_type = j.static_object(type_class, "REQUEST", "Landroid/net/NetworkRequest$Type;")
+            request = j.new(request_class,
+                            "(Landroid/net/NetworkCapabilities;IILandroid/net/NetworkRequest$Type;)V",
+                            caps, 0, 1, request_type)
+            template = j.parcel_bytes(request_class, request)
+            alternate = j.new(request_class,
+                              "(Landroid/net/NetworkCapabilities;IILandroid/net/NetworkRequest$Type;)V",
+                              caps, 0, 0x11223344, request_type)
+            changed = j.parcel_bytes(request_class, alternate)
+            differing = [index for index, (left, right) in enumerate(zip(template, changed))
+                         if left != right]
+            if (len(template) != len(changed) or len(differing) != 4 or differing[0] % 4 or
+                    differing != list(range(differing[0], differing[0] + 4))):
+                raise ArtifactError("unexpected API 33 NetworkRequest parcel layout")
+            self.request_template = template
+            self.request_id_offset = differing[0]
+
+    def _request_bytes(self):
+        data = bytearray(self.request_template)
+        struct.pack_into("<i", data, self.request_id_offset, self.next_request_id)
+        self.next_request_id = 1 if self.next_request_id >= 0x7FFFFFFF else self.next_request_id + 1
+        return bytes(data)
 
     def install(self):
         for name, (descriptor, _) in self.INTERFACES.items():
@@ -441,6 +549,94 @@ class SystemServices:
             state = self.tokens.get(reader.binder())
             return response.int(state is not None and state.state != "destroyed").finish()
         return response.int(0).finish()
+
+    def _connectivity(self, process, method, reader):
+        response = ParcelWriter()
+        net = self.network
+        active = self.network_active
+
+        def read_network_id():
+            return reader.int() if reader.int() else None
+
+        if method in ("getActiveNetwork", "getActiveNetworkForUid"):
+            if method == "getActiveNetworkForUid":
+                reader.int()
+                reader.int()
+            return response.typed(self.network_bytes if active else None).finish()
+        if method in ("getActiveNetworkInfo", "getActiveNetworkInfoForUid"):
+            if method == "getActiveNetworkInfoForUid":
+                reader.int()
+                reader.int()
+            return response.typed(self.network_info_bytes if active else None).finish()
+        if method == "getNetworkInfo":
+            kind = reader.int()
+            info = self.network_info_bytes if net is not None and kind == net["type"] else None
+            return response.typed(info).finish()
+        if method == "getNetworkInfoForUid":
+            network_id = read_network_id()
+            reader.int()
+            reader.int()
+            info = (self.network_info_bytes if active and network_id == self.network_id else None)
+            return response.typed(info).finish()
+        if method == "getAllNetworkInfo":
+            return _typed_array_reply([self.network_info_bytes] if net is not None else [])
+        if method == "getNetworkForType":
+            kind = reader.int()
+            selected = (self.network_bytes if active and kind == net["type"] else None)
+            return response.typed(selected).finish()
+        if method == "getAllNetworks":
+            return _typed_array_reply([self.network_bytes] if active else [])
+        if method == "getDefaultNetworkCapabilitiesForUser":
+            reader.int()
+            reader.string()
+            reader.string()
+            return _typed_array_reply([self.network_caps_bytes] if active else [])
+        if method == "isNetworkSupported":
+            kind = reader.int()
+            return response.int(int(net is not None and kind == net["type"])).finish()
+        if method == "getActiveLinkProperties":
+            return response.typed(self.link_properties_bytes if active else None).finish()
+        if method == "getLinkPropertiesForType":
+            kind = reader.int()
+            selected = (self.link_properties_bytes if active and kind == net["type"] else None)
+            return response.typed(selected).finish()
+        if method == "getLinkProperties":
+            network_id = read_network_id()
+            selected = (self.link_properties_bytes if active and network_id == self.network_id else None)
+            return response.typed(selected).finish()
+        if method == "getNetworkCapabilities":
+            network_id = read_network_id()
+            reader.string()
+            reader.string()
+            selected = (self.network_caps_bytes if active and network_id == self.network_id else None)
+            return response.typed(selected).finish()
+        if method == "isActiveNetworkMetered":
+            metered = net is None or not active or bool(net["metered"])
+            return response.int(int(metered)).finish()
+        if method == "isDefaultNetworkActive":
+            return response.int(int(active)).finish()
+        if method == "getDefaultRequest":
+            return response.typed(self._request_bytes()).finish()
+        if method in ("requestNetwork", "listenForNetwork", "pendingRequestForNetwork"):
+            return response.typed(self._request_bytes()).finish()
+        if method in ("releaseNetworkRequest", "pendingListenForNetwork", "reportNetworkConnectivity",
+                      "systemReady", "registerNetworkActivityListener", "unregisterNetworkActivityListener"):
+            return response.finish()
+        if method == "getRestoreDefaultNetworkDelay":
+            reader.int()
+            return response.int(0).finish()
+        if method == "getMultipathPreference":
+            read_network_id()
+            return response.int(0).finish()
+        if method == "getCaptivePortalServerUrl":
+            return response.string("http://connectivitycheck.gstatic.com/generate_204").finish()
+        if method == "shouldAvoidBadWifi":
+            return response.int(0).finish()
+        if method in ("getGlobalProxy", "getProxyForNetwork"):
+            if method == "getProxyForNetwork":
+                read_network_id()
+            return response.typed(None).finish()
+        return response.finish()
 
     def _mount(self, process, method, reader):
         if method == "getVolumeList":
