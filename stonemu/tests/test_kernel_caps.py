@@ -138,6 +138,42 @@ class KernelCapabilityTests(unittest.TestCase):
         self.assertEqual(raw(291, 999, m.alloc(b"t\0"), 0, 0, out), -9)
         self.assertEqual(raw(291, file_fd, m.alloc(b"x\0"), 0, 0, out), -20)
 
+    def test_vfs_read_only_directory_open_and_getdents(self):
+        raw = RawAndroid({"files": {"/d/f": {"text": "x"}}})
+        m = raw.m
+        directory = raw(56, AT_FDCWD, m.alloc(b"/d\0"), 0x80000)
+        self.assertGreaterEqual(directory, 10)
+        buffer = m.alloc(4096)
+        self.assertEqual(raw(63, directory, buffer, 16), -21)
+        self.assertGreater(raw(61, directory, buffer, 4096), 0)
+        self.assertEqual(raw(57, directory), 0)
+        self.assertEqual(raw(56, AT_FDCWD, m.alloc(b"/d\0"), 1), -21)
+        self.assertEqual(raw(56, AT_FDCWD, m.alloc(b"/d\0"), 0x40), -21)
+        self.assertEqual(raw(56, AT_FDCWD, m.alloc(b"/missing\0"), 0x4000), -2)
+        self.assertEqual(raw(56, AT_FDCWD, m.alloc(b"/d/f\0"), 0x4000), -20)
+
+    def test_fchmod_updates_open_vfs_inode_mode(self):
+        raw = RawAndroid({"files": {"/data/p": {"text": "abc"}}})
+        m = raw.m
+        fd = raw(56, AT_FDCWD, m.alloc(b"/data/p\0"), 2)
+        self.assertGreaterEqual(fd, 10)
+        self.assertEqual(raw(52, fd, 0o660), 0)
+        stat = m.alloc(128)
+        self.assertEqual(raw(79, AT_FDCWD, m.alloc(b"/data/p\0"), stat, 0), 0)
+        self.assertEqual(struct.unpack_from("<I", m.read(stat + 16, 4))[0] & 0o7777, 0o660)
+        self.assertEqual(raw(52, fd, 0o1000 | 0o640), 0)
+        self.assertEqual(raw(79, AT_FDCWD, m.alloc(b"/data/p\0"), stat, 0), 0)
+        self.assertEqual(struct.unpack_from("<I", m.read(stat + 16, 4))[0] & 0o7777, 0o1640)
+        self.assertEqual(raw(52, 999, 0o600), -9)
+        path_fd = raw(56, AT_FDCWD, m.alloc(b"/data/p\0"), 0x200000)
+        self.assertEqual(raw(52, path_fd, 0o600), -9)
+
+    def test_process_clone_is_reported_as_unavailable(self):
+        raw = RawAndroid(threaded=True)
+        self.assertEqual(raw(220, 0x4111, 0, 0, 0, 0, 0), -38)
+        self.assertTrue(any(item["kind"] == "clone-process-unavailable"
+                            for item in raw.m.substitutions))
+
     def test_pselect6_pipe_invalid_fd_and_virtual_timeout(self):
         raw = RawAndroid()
         m, a = raw.m, raw.a

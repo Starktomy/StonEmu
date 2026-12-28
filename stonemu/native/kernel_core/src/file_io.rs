@@ -656,14 +656,15 @@ pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
         return fail(a, 40);
     }
     let dirs = a.getattr("directories")?;
-    if flags & O_DIRECTORY != 0 {
-        if flags & (O_CREAT | O_EXCL | O_TRUNC | 0x400) != 0 {
+    let is_dir = dirs.contains(&path)?;
+    if flags & O_DIRECTORY != 0 || is_dir {
+        if flags & O_DIRECTORY != 0 && flags & (O_CREAT | O_EXCL | O_TRUNC | 0x400) != 0 {
             return fail(a, 22);
         }
         if flags & 3 != 0 {
             return fail(a, 21);
         }
-        if !dirs.contains(&path)? {
+        if !is_dir {
             return fail(
                 a,
                 if vfs.call_method1("is_file", (&path,))?.is_truthy()? {
@@ -672,6 +673,9 @@ pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
                     2
                 },
             );
+        }
+        if flags & O_DIRECTORY == 0 && flags & (O_CREAT | O_EXCL | O_TRUNC | 0x400) != 0 {
+            return fail(a, 21);
         }
         let pseudo = PyDict::new(m.py());
         pseudo.set_item("content", PyBytes::new(m.py(), b""))?;
@@ -689,9 +693,6 @@ pub fn open(a: &Obj, m: &Obj, path: &Obj, flags: u64) -> PyResult<i64> {
         return a
             .call_method("_store_open_file", (&path, pseudo, flags), Some(&kw))?
             .extract();
-    }
-    if dirs.contains(&path)? {
-        return fail(a, 21);
     }
     let files = a.getattr("files")?;
     let mut file = vfs.call_method1("lookup", (&path,))?;

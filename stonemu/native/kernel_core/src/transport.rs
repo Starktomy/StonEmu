@@ -183,7 +183,7 @@ fn log_host(m: &Obj, op: &str, fields: &[(&str, String)]) -> PyResult<()> {
     Ok(())
 }
 
-fn pair(a: &Obj, m: &Obj, table: &Obj, ptr: u64, flags: u64, duplex: bool) -> PyResult<i64> {
+fn pair(a: &Obj, m: &Obj, table: &Obj, ptr: u64, flags: u64, duplex: bool, kind: u64) -> PyResult<i64> {
     if flags & !(CLOEXEC | NONBLOCK) != 0 {
         return Ok(-22);
     }
@@ -203,10 +203,11 @@ fn pair(a: &Obj, m: &Obj, table: &Obj, ptr: u64, flags: u64, duplex: bool) -> Py
         }
         (first, second, fds.vacant(second + 1, LIMIT))
     };
-    let forward = Py::new(py, Pipe::new(duplex))?;
+    let packet = kind != 1;
+    let forward = Py::new(py, Pipe::new(duplex && packet))?;
     let (left, right) = if duplex {
-        let reverse = Py::new(py, Pipe::new(true))?;
-        let left = socket(a, 1, 5, 0)?;
+        let reverse = Py::new(py, Pipe::new(packet))?;
+        let left = socket(a, 1, kind, 0)?;
         left.set_item("file", stat(a, 0o140600)?)?;
         left.set_item("duplex", true)?;
         let right = left.copy()?;
@@ -868,6 +869,12 @@ fn connect_syscall(
                 )?;
                 return Ok(0);
             }
+            let event = PyDict::new(m.py());
+            event.set_item("fd", fd)?;
+            event.set_item("path", path.chars().take(128).collect::<String>())?;
+            event.set_item("abstract", abstract_path)?;
+            event.set_item("result", "-ENOENT")?;
+            m.call_method("substitute", ("unix-connect-unmodeled",), Some(&event))?;
         }
         return Ok(-2);
     }
@@ -899,13 +906,14 @@ pub fn dispatch(a: &Obj, m: &Obj, n: u64, args: [u64; 6], explicit: bool) -> PyR
     let table = a.getattr("fds")?;
     let event = PyDict::new(py);
     if n == 59 {
-        return pair(a, m, &table, fd, x & 0xffffffff, false);
+        return pair(a, m, &table, fd, x & 0xffffffff, false, 0);
     }
     if n == 199 {
-        if fd != 1 || x & 15 != 5 || y != 0 {
+        let kind = x & 15;
+        if fd != 1 || !matches!(kind, 1 | 2 | 5) || y != 0 {
             return Ok(-97);
         }
-        return pair(a, m, &table, z, x & !15, true);
+        return pair(a, m, &table, z, x & !15, true, kind);
     }
     if n == 198 {
         let domain = fd as u32;

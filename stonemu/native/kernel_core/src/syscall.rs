@@ -61,7 +61,7 @@ impl Kernel {
         )?;
         m.call_method("substitute", ("syscall",), Some(&meta))?;
         let result = dispatch(android, m, number, args, explicit)?;
-        if matches!(number, 129 | 130 | 131 | 132 | 134 | 135 | 138) {
+        if matches!(number, 129 | 130 | 131 | 132 | 134 | 135 | 138 | 240) {
             let scheduler = android.getattr("scheduler")?;
             if !scheduler.is_none()
                 && scheduler.getattr("action")?.is_none()
@@ -165,6 +165,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         43 => file_io::statfs(a, m, x, y),
         44 => file_io::fstatfs(a, m, x, y),
         46 => vfs::truncate(&a.getattr("vfs")?, &fds.call_method1("get", (x,))?, y),
+        52 => fchmod(m, &fds, x, y),
         57 => file_io::close(a, x),
         59 | 198..=212 | 242 => crate::transport::dispatch(a, m, n, args, explicit),
         61 => file_io::getdents(a, m, x, y, z),
@@ -272,6 +273,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
             a.call_method1("_yield_thread", (m,))?.extract()
         }
         129..=131 if scheduled => wait::signal(&scheduler, a, n, args),
+        240 if scheduled => wait::tgsigqueue(&scheduler, a, m, args),
         132 | 134 | 135 => signals(a, m, n, x, y, z, w),
         136 if scheduled => {
             if y != 8 {
@@ -327,7 +329,7 @@ fn dispatch(a: &Object, m: &Object, n: u64, args: [u64; 6], explicit: bool) -> R
         172 => a.getattr("pid")?.extract(),
         174..=177 => a.getattr("uid")?.extract(),
         178 => a.getattr("_active_tid")?.extract(),
-        215 | 216 | 222 | 226 | 227 | 233 => crate::mapping::dispatch(a, m, n, args),
+        215 | 216 | 222 | 226 | 227 | 232 | 233 => crate::mapping::dispatch(a, m, n, args),
         220 if scheduled => crate::context::clone_thread(&scheduler, a, m, args),
         220 => {
             if !a
@@ -390,8 +392,32 @@ fn fcntl(a: &Object, m: &Object, fds: &Object, fd: u64, op: u64, arg: u64) -> Re
                 0xc03
             }) as i64),
         _ if flags & O_PATH != 0 => Ok(-9),
-        4 if arg & !0xc00 == 0 => {
-            file.set_item("flags", flags & !0xc00 | arg)?;
+        5 => {
+            if !contains(m, arg, 32, 3)? {
+                return Ok(-14);
+            }
+            let mut data: [u8; 32] = m.call_method1("read", (arg, 32))?.extract()?;
+            let kind = i16::from_le_bytes([data[0], data[1]]);
+            let whence = i16::from_le_bytes([data[2], data[3]]);
+            if !matches!(kind, 0 | 1) || !matches!(whence, 0 | 1 | 2) {
+                return Ok(-22);
+            }
+            // Single-process task groups share one POSIX lock owner, so no
+            // other-owner lock can conflict; F_UNLCK reports the query cleanly.
+            data[0] = 2;
+            data[1] = 0;
+            let py = m.py();
+            m.call_method1("write", (arg, PyBytes::new(py, &data)))?;
+            report(
+                m,
+                "fcntl-lock",
+                &[("fd", fd), ("command", op), ("result", 0)],
+            )?;
+            Ok(0)
+        }
+        4 if arg & !0xc03 == 0 => {
+            // F_SETFL ignores the access-mode bits and updates status flags.
+            file.set_item("flags", (flags & !0xc00) | (arg & 0xc00))?;
             Ok(0)
         }
         4 => Ok(-22),
@@ -430,6 +456,30 @@ fn fcntl(a: &Object, m: &Object, fds: &Object, fd: u64, op: u64, arg: u64) -> Re
         ))),
     }
 }
+fn fchmod(m: &Object, fds: &Object, fd: u64, mode: u64) -> ResultCode {
+    if !fds.contains(fd)? {
+        return Ok(-9);
+    }
+    let row = fds.get_item(fd)?;
+    if row.call_method1("get", ("flags", 0))?.extract::<u64>()? & O_PATH != 0 {
+        return Ok(-9);
+    }
+    if !row.contains("file")? {
+        return Ok(-22);
+    }
+    let file = row.get_item("file")?;
+    let current = file
+        .call_method1("get", ("mode", 0))?
+        .extract::<u32>()?;
+    let kind = current & 0o170000;
+    if !matches!(kind, 0o100000 | 0o040000) {
+        return Ok(-22);
+    }
+    file.set_item("mode", kind | (mode as u32 & 0o7777))?;
+    let _ = m;
+    Ok(0)
+}
+
 fn path_call(a: &Object, m: &Object, n: u64, [dir, p, arg, flags, _, _]: [u64; 6]) -> ResultCode {
     if dir as u32 != AT_FDCWD || n == 38 && arg as u32 != AT_FDCWD {
         return Ok(if matches!(n, 53 | 79) { -22 } else { -9 });
@@ -564,9 +614,19 @@ fn scheduling(a: &Object, m: &Object, n: u64, x: u64, y: u64, z: u64) -> ResultC
             return Ok((20 - lowest) as i64);
         }
         let nice = (z as i32).clamp(-20, 19);
-        for &id in &tids {
-            if uid != 0 && nice < priorities.get_item(id)?.extract::<i32>()? {
-                return Ok(-13);
+        if uid != 0 {
+            // RLIMIT_NICE allows lowering nice down to 20 - soft limit.
+            let limit = a.getattr("rlimits")?.call_method1("get", (13u64,))?;
+            let soft: u64 = if limit.is_none() {
+                0
+            } else {
+                limit.extract::<(u64, u64)>()?.0
+            };
+            for &id in &tids {
+                let current = priorities.get_item(id)?.extract::<i32>()?;
+                if nice < current && (20 - nice as i64) as u64 > soft {
+                    return Ok(-13);
+                }
             }
         }
         for id in tids {

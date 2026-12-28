@@ -2,9 +2,13 @@
 //! adapter to bind, split, populate or restore guest pages.
 use crate::{
     memory::{remap, up, PAGE},
-    syscall::{ExecutionError, Unsupported},
+    syscall::{contains, ExecutionError, Unsupported},
 };
-use pyo3::{exceptions::PyMemoryError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyMemoryError,
+    prelude::*,
+    types::{PyBytes, PyDict},
+};
 
 type Obj<'p> = Bound<'p, PyAny>;
 const MAX_LENGTH: u64 = 1 << 40;
@@ -58,9 +62,41 @@ pub fn dispatch(
         222 => map(a, m, [addr, len, arg, flags, fd, offset]),
         226 => protect(a, m, addr, len, arg),
         227 => sync(a, m, addr, len, arg),
+        232 => mincore(a, m, addr, len, arg),
         233 => advise(m, addr, len, arg as u32),
         _ => unreachable!(),
     }
+}
+
+fn mincore(a: &Obj, m: &Obj, addr: u64, len: u64, vec: u64) -> PyResult<i64> {
+    if !addr.is_multiple_of(PAGE) {
+        return Ok(-22);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let Some(size) = up(len) else {
+        return Ok(-12);
+    };
+    let pages = size / PAGE;
+    let limit = m.getattr("max_memory")?.extract::<u64>()? / PAGE;
+    if pages == 0 || pages > limit {
+        return Ok(-12);
+    }
+    if vec.checked_add(pages).is_none() || !contains(m, vec, pages, 2)? {
+        return Ok(-14);
+    }
+    let mut bits = vec![0u8; pages as usize];
+    for index in 0..pages {
+        let page = addr.saturating_add(index.saturating_mul(PAGE));
+        if page >= addr && contains(m, page, PAGE, 0)? {
+            bits[index as usize] = 1;
+        } else {
+            return Ok(-12);
+        }
+    }
+    m.call_method1("write", (vec, PyBytes::new(a.py(), &bits)))?;
+    Ok(0)
 }
 
 fn sync_file(a: &Obj, addr: u64, end: u64) -> PyResult<()> {

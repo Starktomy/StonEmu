@@ -56,6 +56,21 @@ class MappingTests(unittest.TestCase):
         m.unmap(base + 2 * PAGE, size - 2 * PAGE)
         self.assertEqual(m.reservations, [])
 
+    def test_mincore_reports_committed_pages_and_rejects_holes(self):
+        m = self.m
+        base = m.mmap_anonymous(2 * PAGE, 0)
+        vec = m.alloc(bytes(4))
+        self.assertEqual(self.raw(232, base, PAGE, vec), -12)
+        self.assertEqual(self.raw(226, base, PAGE, 3), 0)
+        self.assertEqual(self.raw(232, base + 1, PAGE, vec), -22)
+        self.assertEqual(self.raw(232, base, PAGE, 0), -14)
+        self.assertEqual(self.raw(232, base, PAGE, vec), 0)
+        self.assertEqual(m.read(vec, 1), b"\x01")
+        self.assertEqual(self.raw(232, base, PAGE, vec + 1), 0)
+        self.assertEqual(m.read(vec + 1, 1), b"\x01")
+        self.assertEqual(self.raw(232, base, 2 * PAGE, m.alloc(bytes(4))), -12)
+        self.assertEqual(self.raw(232, base, 0, 0), 0)
+
     def test_guest_store_observes_mprotect_immediately_inside_one_call(self):
         m = self.m
         m.map(0x100000, PAGE, 5, "store-protect-store")

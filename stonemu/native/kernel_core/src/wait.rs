@@ -196,6 +196,42 @@ fn accepts(wait: &Obj, bit: u64) -> PyResult<bool> {
         && wait.get_item("kind")?.eq("signal")?
         && wait.get_item("mask")?.extract::<u64>()? & bit != 0)
 }
+fn queue_to_task(
+    s: &Obj,
+    a: &Obj,
+    task: &Obj,
+    signal: u64,
+    code: i32,
+) -> PyResult<i64> {
+    let action = a.getattr("sigactions")?.call_method1("get", (signal,))?;
+    let handler = if action.is_none() {
+        0
+    } else {
+        let data = action.extract::<Vec<u8>>()?;
+        if data.len() < 8 {
+            0
+        } else {
+            u64::from_le_bytes(data[..8].try_into().unwrap())
+        }
+    };
+    if handler == 1 && signal != 9 && signal != 19 {
+        return Ok(0);
+    }
+    let queued = crate::signal::queue_pending(s, a, task, signal as u32, code)?;
+    if queued < 0 {
+        return Ok(queued);
+    }
+    let current = s.getattr("current")?;
+    if !task.is(&current) {
+        let mask = task.getattr("sigmask")?.extract::<u64>()?;
+        let deliverable = signal == 9 || signal == 19 || mask & (1u64 << (signal - 1)) == 0;
+        if deliverable {
+            crate::signal::interruptible_wake(s, task)?;
+        }
+    }
+    Ok(0)
+}
+
 pub fn signal(s: &Obj, a: &Obj, n: u64, [x, y, z, _, _, _]: [u64; 6]) -> PyResult<i64> {
     let pid = a.getattr("pid")?.extract::<u64>()?;
     if (n == 129 && x != 0 || n == 131) && x != pid {
@@ -255,37 +291,45 @@ pub fn signal(s: &Obj, a: &Obj, n: u64, [x, y, z, _, _, _]: [u64; 6]) -> PyResul
         }
         task = selected.or(fallback).unwrap_or(current);
     }
-    let action = a.getattr("sigactions")?.call_method1("get", (signal,))?;
-    let handler = if action.is_none() {
-        0
-    } else {
-        let data = action.extract::<Vec<u8>>()?;
-        if data.len() < 8 {
-            0
-        } else {
-            u64::from_le_bytes(data[..8].try_into().unwrap())
-        }
-    };
-    if handler == 1 && signal != 9 && signal != 19 {
+    queue_to_task(s, a, &task, signal, code)
+}
+
+pub fn tgsigqueue(s: &Obj, a: &Obj, m: &Obj, [tgid, tid, signal, uinfo, _, _]: [u64; 6]) -> PyResult<i64> {
+    let pid = a.getattr("pid")?.extract::<u64>()?;
+    if tgid != pid {
+        return Ok(-3);
+    }
+    let tasks = s.getattr("tasks")?;
+    let task = tasks.call_method1("get", (tid,))?;
+    if task.is_none() {
+        return Ok(-3);
+    }
+    if signal > 64 {
+        return Ok(-22);
+    }
+    if signal == 0 {
         return Ok(0);
     }
-    let queued = crate::signal::queue_pending(s, a, &task, signal as u32, code)?;
-    if queued < 0 {
-        return Ok(queued);
+    if uinfo == 0 || !contains(m, uinfo, 128, 1)? {
+        return Ok(-14);
     }
-    let current = s.getattr("current")?;
-    if !task.is(&current) {
-        let mask = if task.is(&current) {
-            a.getattr("sigmask")?.extract::<u64>()?
-        } else {
-            task.getattr("sigmask")?.extract::<u64>()?
-        };
-        let deliverable = signal == 9 || signal == 19 || mask & bit == 0;
-        if deliverable {
-            crate::signal::interruptible_wake(s, &task)?;
-        }
+    let data = m.call_method1("read", (uinfo, 128))?.extract::<Vec<u8>>()?;
+    if data.len() != 128 {
+        return Ok(-14);
     }
-    Ok(0)
+    let signo = i32::from_le_bytes(data[..4].try_into().unwrap());
+    let code = i32::from_le_bytes(data[8..12].try_into().unwrap());
+    if signo != signal as i32 || code > 0 {
+        return Ok(-22);
+    }
+    let bit = 1u64 << (signal - 1);
+    let wait = task.getattr("wait")?;
+    if accepts(&wait, bit)? {
+        let value = signal_info(s, wait.get_item("info")?.extract()?, signal as u32, code)?;
+        resume(s, &task, value)?;
+        return Ok(0);
+    }
+    queue_to_task(s, a, &task, signal, code)
 }
 
 fn clocks(s: &Obj) -> PyResult<[u128; 3]> {

@@ -59,6 +59,8 @@ class ProcFS:
             android.directories.add(root + "/task")
         android.directories.update(("/proc", "/sys", "/sys/devices", "/sys/devices/system",
                                     "/sys/devices/system/cpu"))
+        for index in range(android.cpus):
+            android.directories.add(f"/sys/devices/system/cpu/cpu{index}")
 
     def add_thread(self, tid):
         if not isinstance(tid, int) or tid <= 0 or tid in self.threads:

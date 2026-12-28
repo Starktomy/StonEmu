@@ -152,6 +152,29 @@ class SignalFrameTests(unittest.TestCase):
         self.assertTrue(any(item["kind"] == "signal-delivered" and item["signum"] == 10
                             for item in self.m.substitutions))
 
+    def test_rt_tgsigqueueinfo_queues_siginfo_code(self):
+        self.install(10, self.handler, SA_SIGINFO)
+        blocked = self.m.alloc(struct.pack("<Q", 1 << 9))
+        self.assertEqual(self.raw(135, 0, blocked, 0, 8), 0)
+        info = self.m.alloc(bytearray(128))
+        self.m.write(info, struct.pack("<iii", 10, 0, -1))
+        tid = self.android.scheduler.main.tid
+        self.assertEqual(self.raw(240, self.android.pid, tid, 10, info), 0)
+        self.assertEqual(self.android.scheduler.main.signals, [(10, -1)])
+        bad_signo = self.m.alloc(bytearray(128))
+        self.m.write(bad_signo, struct.pack("<iii", 11, 0, -1))
+        self.assertEqual(self.raw(240, self.android.pid, tid, 10, bad_signo), -22)
+        bad_code = self.m.alloc(bytearray(128))
+        self.m.write(bad_code, struct.pack("<iii", 10, 0, 1))
+        self.assertEqual(self.raw(240, self.android.pid, tid, 10, bad_code), -22)
+        self.assertEqual(self.raw(240, self.android.pid, tid, 10, 0), -14)
+        self.assertEqual(self.raw(240, self.android.pid + 1, tid, 10, info), -3)
+        self.assertEqual(self.raw(240, self.android.pid, 99999, 10, info), -3)
+        self.assertEqual(self.raw(135, 1, blocked, 0, 8), 10)
+        self.assertEqual(self.android.scheduler.main.signals, [])
+        delivered = [item for item in self.m.substitutions if item["kind"] == "signal-delivered"]
+        self.assertEqual(delivered[-1]["signum"], 10)
+
     def test_fpsimd_context_survives_handler_clobber(self):
         program = 0x103000
         self.m.map(program, PAGE, 5, "signal-fp-program")

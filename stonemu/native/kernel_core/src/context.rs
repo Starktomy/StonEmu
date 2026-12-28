@@ -218,7 +218,8 @@ const PARENT_SETTID: u64 = 0x100000;
 const CHILD_CLEARTID: u64 = 0x200000;
 const CHILD_SETTID: u64 = 0x1000000;
 // Bionic pthreads share VM, fs, fd table, signals and thread group. TLS is mandatory.
-const REQUIRED: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x80000;
+const CLONE_THREAD: u64 = 0x10000;
+const REQUIRED: u64 = 0x100 | 0x200 | 0x400 | 0x800 | CLONE_THREAD | 0x80000;
 const ALLOWED: u64 = REQUIRED | 0x40000 | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID;
 
 pub fn clone_thread(
@@ -234,6 +235,13 @@ pub fn clone_thread(
         ));
     }
     if flags & !ALLOWED != 0 || flags & REQUIRED != REQUIRED {
+        if flags & CLONE_THREAD == 0 {
+            let event = PyDict::new(py);
+            event.set_item("flags", format!("{flags:#x}"))?;
+            event.set_item("result", "-ENOSYS")?;
+            m.call_method("substitute", ("clone-process-unavailable",), Some(&event))?;
+            return Ok(-38);
+        }
         return Err(Unsupported::new_err(format!(
             "non-thread clone flags {flags:#x}"
         )));
